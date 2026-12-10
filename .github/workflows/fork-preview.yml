@@ -45,12 +45,14 @@ jobs:
         run: pnpm ensure:built
 
       - name: Publish commit-pinned packages
+        id: publish
         run: node .github/pkg-preview/publish.mjs
 
       - name: Verify the provider from a fresh consumer
         run: node .github/pkg-preview/verify.mjs
 
       - name: Keep the install URLs
+        if: always() && steps.publish.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: package-preview-urls
