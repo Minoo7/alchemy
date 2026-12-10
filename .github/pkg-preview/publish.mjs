@@ -3,8 +3,11 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 const target = process.env.PREVIEW_PACKAGE;
-if (!target || !["@alchemy.run/braintrust", "@alchemy.run/daytona"].includes(target)) {
-  throw new Error("PREVIEW_PACKAGE must name the Braintrust or Daytona provider");
+if (
+  !target ||
+  !["@alchemy.run/braintrust", "@alchemy.run/daytona", "@alchemy.run/depot"].includes(target)
+) {
+  throw new Error("PREVIEW_PACKAGE must name the Braintrust, Daytona, or Depot provider");
 }
 
 const projects = JSON.parse(

@@ -2,7 +2,7 @@ name: Fork Package Preview
 
 on:
   push:
-    branches: [preview/braintrust, preview/daytona]
+    branches: [preview/braintrust, preview/daytona, preview/depot]
   workflow_dispatch:
 
 permissions:
@@ -14,12 +14,15 @@ concurrency:
 
 jobs:
   publish:
-    if: github.repository == 'Minoo7/alchemy' && (github.ref_name == 'preview/braintrust' || github.ref_name == 'preview/daytona')
+    if: >-
+      github.repository == 'Minoo7/alchemy' &&
+      contains(fromJSON('["preview/braintrust", "preview/daytona", "preview/depot"]'), github.ref_name)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      PREVIEW_PACKAGE: ${{ github.ref_name == 'preview/daytona' && '@alchemy.run/daytona' || '@alchemy.run/braintrust' }}
     steps:
+      - name: Select the provider
+        run: echo "PREVIEW_PACKAGE=@alchemy.run/${GITHUB_REF_NAME#preview/}" >> "$GITHUB_ENV"
+
       - name: Checkout the preview commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
