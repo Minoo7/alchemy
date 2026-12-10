@@ -1,0 +1,59 @@
+name: Fork Package Preview
+
+on:
+  push:
+    branches: [preview/braintrust, preview/daytona]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    if: github.repository == 'Minoo7/alchemy' && (github.ref_name == 'preview/braintrust' || github.ref_name == 'preview/daytona')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PREVIEW_PACKAGE: ${{ github.ref_name == 'preview/daytona' && '@alchemy.run/daytona' || '@alchemy.run/braintrust' }}
+    steps:
+      - name: Checkout the preview commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the pinned Distilled SDK
+        run: git submodule update --init --depth=1 --checkout -- submodules/distilled
+
+      - name: Setup tools and install workspace dependencies
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          cache: true
+          install: true
+          require-lockfile: true
+
+      - name: Install the pinned preview publisher
+        run: pnpm --dir .github/pkg-preview install --ignore-workspace --frozen-lockfile --ignore-scripts
+
+      - name: Build the provider and its workspace dependencies
+        run: pnpm --recursive --filter "$PREVIEW_PACKAGE..." run build:package
+
+      - name: Bundle Distilled output
+        run: pnpm ensure:built
+
+      - name: Publish commit-pinned packages
+        run: node .github/pkg-preview/publish.mjs
+
+      - name: Verify the provider from a fresh consumer
+        run: node .github/pkg-preview/verify.mjs
+
+      - name: Keep the install URLs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-preview-urls
+          path: .pkg-preview.json
+          include-hidden-files: true
+          if-no-files-found: error
