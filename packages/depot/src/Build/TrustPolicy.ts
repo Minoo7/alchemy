@@ -143,19 +143,20 @@ export const TrustPolicyProvider = () =>
         replacementIdentity: "trustPolicyId",
         lookup: find,
         diff: Effect.fn(function* ({ olds, news }) {
-          if (!("projectId" in news) || !isResolved(news.projectId))
-            return { action: "replace", deleteFirst: true } as const;
-          if (news.projectId !== olds.projectId) return { action: "replace" } as const;
-          if (!("provider" in news.source))
-            return { action: "replace", deleteFirst: true } as const;
+          if (
+            !("projectId" in news) ||
+            !isResolved(news.projectId) ||
+            news.projectId !== olds.projectId ||
+            !("provider" in news.source)
+          )
+            return { action: "replace", deleteFirst: false } as const;
           const identity = {
             ...news.source,
             allowPublicPullRequests: undefined,
             protectedRefsOnly: undefined,
           };
-          if (!isResolved<TrustSource>(identity))
-            return { action: "replace", deleteFirst: true } as const;
-          if (sourceKey(olds.source) !== sourceKey(identity)) return { action: "replace" } as const;
+          if (!isResolved<TrustSource>(identity) || sourceKey(olds.source) !== sourceKey(identity))
+            return { action: "replace", deleteFirst: false } as const;
         }),
         read: Effect.fn(function* ({ olds, output, previous }) {
           const current = yield* find(olds);

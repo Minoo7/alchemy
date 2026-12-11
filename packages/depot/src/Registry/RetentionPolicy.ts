@@ -30,6 +30,7 @@ export type RetentionPolicy = Resource<
 /**
  * Controls how Depot Registry retains tagged images in one repository.
  * Destroying the policy restores repository inheritance.
+ * Manage each repository's policy from one stack and stage.
  *
  * ### Managing image retention
  * **Example:** Keep tagged images for thirty days
@@ -61,12 +62,19 @@ export const RetentionPolicyProvider = () =>
         );
       return {
         stables: ["repository"],
+        uniqueKey: (props) =>
+          props && "repository" in props && isResolved(props.repository)
+            ? props.repository
+            : undefined,
         replacementIdentity: { attribute: "repository", prop: "repository" },
         lookup: find,
         diff: Effect.fn(function* ({ olds, news }) {
-          if (!("repository" in news) || !isResolved(news.repository))
-            return { action: "replace", deleteFirst: true } as const;
-          if (olds.repository !== news.repository) return { action: "replace" } as const;
+          if (
+            !("repository" in news) ||
+            !isResolved(news.repository) ||
+            olds.repository !== news.repository
+          )
+            return { action: "replace", deleteFirst: false } as const;
         }),
         read: Effect.fn(function* ({ olds, output, previous }) {
           const policy = yield* find(olds);

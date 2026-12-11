@@ -82,15 +82,12 @@ export const RulesetProvider = () =>
         replacementIdentity: "rulesetId",
         lookup: find,
         diff: Effect.fn(function* ({ olds, news }) {
-          if (!("repositoryId" in news) || !isResolved(news.repositoryId)) {
-            // The output may resolve to the original repository. An explicit
-            // ruleset name there could match the generation being replaced.
-            return {
-              action: "replace",
-              deleteFirst: !("repositoryId" in news) || news.name !== undefined,
-            } as const;
-          }
-          if (news.repositoryId !== olds.repositoryId) return { action: "replace" } as const;
+          if (
+            !("repositoryId" in news) ||
+            !isResolved(news.repositoryId) ||
+            news.repositoryId !== olds.repositoryId
+          )
+            return { action: "replace", deleteFirst: false } as const;
         }),
         read: Effect.fn(function* ({ id, olds, output, previous }) {
           if (output) return yield* find(output);
