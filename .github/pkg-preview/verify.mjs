@@ -7,7 +7,11 @@ import { join } from "node:path";
 const target = process.env.PREVIEW_PACKAGE;
 const metadata = JSON.parse(readFileSync(".pkg-preview.json", "utf8"));
 const dependencies = {};
-for (const name of [target, "alchemy"]) {
+const consumerPackages = [target, "alchemy"];
+if (target === "@alchemy.run/cloudflare") {
+  consumerPackages.push("@alchemy.run/daytona", "@distilled.cloud/cloudflare");
+}
+for (const name of consumerPackages) {
   const published = metadata.packages.find((pkg) => pkg.name === name);
   if (!published) throw new Error(`Missing published URL for ${name}`);
   dependencies[name] = published.url;
@@ -31,7 +35,43 @@ writeFileSync(
     overrides: Object.fromEntries(metadata.packages.map(({ name, url }) => [name, url])),
   }),
 );
-const check = `await import(${JSON.stringify(target)}); console.log("Provider import passed")`;
+const expectedExports = { [target]: [] };
+if (target === "@alchemy.run/cloudflare") {
+  Object.assign(expectedExports, {
+    "@alchemy.run/cloudflare/R2": [
+      "TempCredentials",
+      "TempCredentialsHttp",
+      "MountBucket",
+      "MountBucketLive",
+    ],
+    "@alchemy.run/cloudflare/Artifacts": [
+      "CloneRepo",
+      "PushRepo",
+      "GitTokens",
+      "CloneRepoHttp",
+      "PushRepoHttp",
+      "GitTokensHttp",
+    ],
+    "@alchemy.run/daytona": ["Image", "Sandbox", "CreateSandboxHttp"],
+    "@distilled.cloud/cloudflare/artifacts": [
+      "createRepo",
+      "getRepo",
+      "listRepos",
+      "deleteRepo",
+      "createToken",
+      "revokeToken",
+    ],
+  });
+}
+const check = `
+for (const [specifier, names] of Object.entries(${JSON.stringify(expectedExports)})) {
+  const module = await import(specifier);
+  for (const name of names) {
+    if (!(name in module)) throw new Error(specifier + " is missing " + name);
+  }
+  console.log("Package imports passed: " + specifier);
+}
+`;
 execFileSync("pnpm", ["install", "--ignore-scripts", "--no-frozen-lockfile"], {
   cwd: directory,
   stdio: "inherit",

@@ -2,7 +2,7 @@ name: Fork Package Preview
 
 on:
   push:
-    branches: [preview/braintrust, preview/daytona, preview/depot]
+    branches: [preview/braintrust, preview/daytona, preview/depot, preview/cloudflare]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ jobs:
   publish:
     if: >-
       github.repository == 'Minoo7/alchemy' &&
-      contains(fromJSON('["preview/braintrust", "preview/daytona", "preview/depot"]'), github.ref_name)
+      contains(fromJSON('["preview/braintrust", "preview/daytona", "preview/depot", "preview/cloudflare"]'), github.ref_name)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -42,7 +42,12 @@ jobs:
         run: pnpm --dir .github/pkg-preview install --ignore-workspace --frozen-lockfile --ignore-scripts
 
       - name: Build the provider and its workspace dependencies
-        run: pnpm --recursive --filter "$PREVIEW_PACKAGE..." run build:package
+        run: |
+          filters=(--filter "$PREVIEW_PACKAGE...")
+          if [[ "$PREVIEW_PACKAGE" == "@alchemy.run/cloudflare" ]]; then
+            filters+=(--filter "@alchemy.run/daytona...")
+          fi
+          pnpm --recursive "${filters[@]}" run build:package
 
       - name: Bundle Distilled output
         run: pnpm ensure:built

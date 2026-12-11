@@ -5,17 +5,28 @@ import { join, relative } from "node:path";
 const target = process.env.PREVIEW_PACKAGE;
 if (
   !target ||
-  !["@alchemy.run/braintrust", "@alchemy.run/daytona", "@alchemy.run/depot"].includes(target)
+  ![
+    "@alchemy.run/braintrust",
+    "@alchemy.run/daytona",
+    "@alchemy.run/depot",
+    "@alchemy.run/cloudflare",
+  ].includes(target)
 ) {
-  throw new Error("PREVIEW_PACKAGE must name the Braintrust, Daytona, or Depot provider");
+  throw new Error(
+    "PREVIEW_PACKAGE must name the Braintrust, Daytona, Depot, or Cloudflare provider",
+  );
+}
+
+const filters = ["--filter", `${target}...`];
+if (target === "@alchemy.run/cloudflare") {
+  filters.push("--filter", "@alchemy.run/daytona...");
 }
 
 const projects = JSON.parse(
-  execFileSync(
-    "pnpm",
-    ["--recursive", "--filter", `${target}...`, "list", "--depth", "-1", "--json"],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-  ),
+  execFileSync("pnpm", ["--recursive", ...filters, "list", "--depth", "-1", "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "inherit"],
+  }),
 ).filter((project) => !project.private);
 
 if (!projects.some((project) => project.name === target)) {
