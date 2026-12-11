@@ -1,0 +1,8 @@
+{
+  "name": "alchemy-fork-preview-tools",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pkg-pr-new": "0.0.95"
+  }
+}
