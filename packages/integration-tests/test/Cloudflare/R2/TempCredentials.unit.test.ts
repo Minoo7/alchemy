@@ -1,6 +1,8 @@
+import { createHash, createHmac } from "node:crypto";
 import type { Bucket } from "@alchemy.run/cloudflare/R2/Bucket";
 import { makeTempCredentialsClient } from "@alchemy.run/cloudflare/R2/internal/TempCredentials";
 import { s3CredentialsPolicy } from "@alchemy.run/cloudflare/R2/S3CredentialsBinding";
+import { signTempCredentials } from "@alchemy.run/cloudflare/R2/SignTempCredentials";
 import { tempCredentialsPolicy } from "@alchemy.run/cloudflare/R2/TempCredentialsHttp";
 import { expect, it } from "@alchemy.run/test";
 import { fromApiToken } from "@distilled.cloud/cloudflare/Credentials";
@@ -244,6 +246,70 @@ it.effect(
         permissionGroups: ["Workers R2 Storage Write"],
         resources: { "com.cloudflare.api.account.acct123": "*" },
       });
+    }),
+  { tags: unitTags },
+);
+
+const parent = {
+  endpoint: "https://acct123.eu.r2.cloudflarestorage.com",
+  bucketName: "documents",
+  region: "auto",
+  accessKeyId: "parent-id",
+  secretAccessKey: "test-secret",
+} as const;
+
+it.effect(
+  "signs a prefix-limited EU R2 session offline with the bucket key",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_800_000_000_999);
+      const creds = yield* signTempCredentials(parent, {
+        permission: "object-read-only",
+        prefix: "Å/inputs/",
+        ttlSeconds: 120,
+      });
+      const token = Buffer.from(Redacted.value(creds.sessionToken), "base64").toString();
+      expect(token.startsWith("jwt/")).toBe(true);
+      const jwt = token.slice(4);
+      const [header, claims, signature] = jwt.split(".");
+      expect(JSON.parse(Buffer.from(claims, "base64url").toString())).toEqual({
+        bucket: "documents",
+        scope: "object-read-only",
+        paths: { prefixPaths: ["Å/inputs/"], objectPaths: [] },
+        sub: "acct123",
+        iss: "parent-id",
+        aud: "acct123.eu.r2.cloudflarestorage.com",
+        iat: 1800000000,
+        exp: 1800000120,
+      });
+      expect(signature).toBe(
+        createHmac("sha256", parent.secretAccessKey)
+          .update(`${header}.${claims}`)
+          .digest("base64url"),
+      );
+      expect(Redacted.value(creds.secretAccessKey)).toBe(
+        createHash("sha256").update(jwt).digest("hex"),
+      );
+      expect(Date.parse(creds.expiresAt)).toBe(1800000120000);
+      expect(creds.jurisdiction).toBe("eu");
+    }),
+  { tags: unitTags },
+);
+
+it.effect(
+  "rejects empty prefixes and invalid lifetimes before signing",
+  () =>
+    Effect.gen(function* () {
+      for (const request of [
+        { prefix: "" },
+        { prefix: "x/", ttlSeconds: 0 },
+        { prefix: "x/", ttlSeconds: 604801 },
+      ]) {
+        const error = yield* Effect.flip(
+          signTempCredentials(parent, { ...request, permission: "object-read-write" }),
+        );
+        expect(error._tag).toBe("Cloudflare.R2.InvalidTempCredentialsRequest");
+      }
     }),
   { tags: unitTags },
 );
