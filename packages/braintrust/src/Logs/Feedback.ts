@@ -11,6 +11,8 @@ export type FeedbackProjectLogsRequest = Omit<Logs.CreateProjectLogFeedbackReque
 /**
  * Runtime capability to attach feedback/scores to log events in a bound Braintrust {@link Project}.
  *
+ * An externally managed project can supply just its `id` output. No project lookup is required.
+ *
  * @binding
  * @product Logs
  */
@@ -18,7 +20,7 @@ export interface Feedback extends Binding.Service<
   Feedback,
   "Braintrust.Logs.Feedback",
   (
-    project: Project,
+    project: Pick<Project, "id">,
   ) => Effect.Effect<
     (
       request: FeedbackProjectLogsRequest,
@@ -35,7 +37,7 @@ export const FeedbackHttp = Layer.effect(
   Feedback,
   Effect.gen(function* () {
     const auth = yield* bindBraintrust;
-    return Effect.fn(function* (project: Project) {
+    return Effect.fn(function* (project: Pick<Project, "id">) {
       const projectId = yield* project.id.asEffect();
       return (request: FeedbackProjectLogsRequest) =>
         Effect.gen(function* () {
