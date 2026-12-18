@@ -1,0 +1,253 @@
+import { isCodeMode, type CodeModeConvention, type CodeModeGroup } from "@alchemy.run/ai/CodeMode";
+import { Harness as Registry, HarnessError, type EngineSession } from "@alchemy.run/ai/Harness";
+import { isMcpServer, type AnyMcpServer, type McpServerClass } from "@alchemy.run/ai/McpServer";
+import type { AnyModel } from "@alchemy.run/ai/Model";
+import { guardTools, stateIn, storedAs } from "@alchemy.run/ai/Process";
+import {
+  threadStateStoreOf,
+  type AnyThreadState,
+  type ThreadStateOf,
+} from "@alchemy.run/ai/ThreadState";
+import {
+  isToolGroup,
+  isTool,
+  isToolTag,
+  type AnyTool,
+  type AnyToolTag,
+  type InlineTool,
+  type ChecksOf,
+  type SandboxesFor,
+  type ToolClass,
+  type ToolGroup,
+  type ToolTagClass,
+} from "@alchemy.run/ai/Tool";
+import * as RequestContext from "alchemy/RequestContext";
+import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+
+type Tool = AnyTool | AnyToolTag | ToolGroup | AnyMcpServer;
+export type Listed = Tool | CodeModeGroup<ReadonlyArray<Tool>>;
+type Requirements<T> =
+  T extends CodeModeGroup<infer Inner>
+    ? CodeModeConvention | Requirements<Inner[number]>
+    : T extends McpServerClass<infer Self, any>
+      ? Self
+      : T extends ToolGroup<infer Inner>
+        ? Requirements<Inner[number]>
+        : T extends ToolTagClass<infer Self, any>
+          ? Self
+          : T extends ToolClass<any, any, any, infer R>
+            ? R
+            : T extends InlineTool<any, infer Spec, infer Uses>
+              ? SandboxesFor<Uses> | ChecksOf<Spec>
+              : never;
+type ModelsOf<M extends ReadonlyArray<AnyModel>> = M[number] extends infer T
+  ? T extends Context.Key<infer I, any>
+    ? I
+    : never
+  : never;
+
+function signature(tool: unknown): string {
+  if (isTool(tool)) return "tool:" + tool.toolName;
+  if (isToolTag(tool)) return "tag:" + tool.toolName;
+  if (isMcpServer(tool)) return "mcp:" + tool.serverName;
+  if (isCodeMode(tool) || isToolGroup(tool))
+    return JSON.stringify([isCodeMode(tool) ? "code" : "group", tool.tools.map(signature)]);
+  throw new Error("Unsupported Nanocode tool");
+}
+
+type Defaults<M, T> = {
+  readonly as?: Context.Context<never>;
+  readonly model?: M;
+  readonly tools?: ReadonlyArray<T>;
+  readonly instructions?: string;
+};
+
+export interface StandaloneSession extends Pick<
+  EngineSession,
+  "exists" | "steer" | "withdraw" | "interrupt" | "history" | "events" | "delete"
+> {
+  state<S extends AnyThreadState>(declared: S): ThreadStateOf<S["spec"]["initial"], HarnessError>;
+  readonly status: NonNullable<EngineSession["state"]>;
+  open(): ReturnType<EngineSession["open"]>;
+  send(text: string, options?: { requestId?: string }): ReturnType<EngineSession["send"]>;
+  prompt(text: string, options?: { requestId?: string }): ReturnType<EngineSession["prompt"]>;
+}
+
+export interface Harness<M, T> {
+  session(name: string, defaults?: Defaults<M, T>): StandaloneSession;
+}
+
+const registered = new WeakMap<Registry["Service"], Set<string>>();
+
+interface Selection {
+  model: string;
+  tools: string[];
+  instructions: string;
+}
+
+/**
+ * Open named sessions without declaring an AI.Process. Provide HarnessLive,
+ * storage and the listed model and tool layers at initialization. Reuse the
+ * same name and selection after eviction. Delete a session to change its tools.
+ */
+export const Harness = <
+  const M extends readonly [AnyModel, ...AnyModel[]],
+  const T extends ReadonlyArray<Listed> = readonly [],
+>(options: {
+  readonly models: M;
+  readonly tools?: T;
+  readonly name?: string;
+}): Effect.Effect<
+  Harness<M[number], T[number]>,
+  never,
+  Registry | ModelsOf<M> | Requirements<T[number]>
+> =>
+  Effect.gen(function* () {
+    const registry = yield* Registry;
+    if (registry.engine !== "nanocode")
+      return yield* Effect.die(new Error("Provide Nanocode.HarnessLive"));
+    const context = yield* Effect.context<ModelsOf<M> | Requirements<T[number]>>();
+    const tools: ReadonlyArray<Listed> = options.tools ?? [];
+    const needsIdentity = new Set<string>();
+    const byName = new Map<string, unknown>();
+    const cache = new WeakMap<object, unknown>();
+    for (const tool of tools) {
+      const key = signature(tool);
+      const guard = guardTools(registry, context, cache, () => needsIdentity.add(key));
+      byName.set(key, yield* guard(tool));
+    }
+    if (
+      byName.size !== tools.length ||
+      new Set(options.models.map((m) => m.modelName)).size !== options.models.length
+    )
+      return yield* Effect.die(new Error("Duplicate Nanocode model or tool"));
+    const prefix = "standalone/" + encodeURIComponent(options.name ?? "default") + "/";
+    const names = registered.get(registry) ?? new Set<string>();
+    if (names.has(prefix))
+      return yield* Effect.die(new Error("Give each Nanocode harness a distinct name"));
+    names.add(prefix);
+    registered.set(registry, names);
+    const lock = yield* Semaphore.make(1);
+    type Options = Defaults<M[number], T[number]>;
+    const configKey = (name: string) => "config:" + prefix + name;
+    const getUnlocked = (
+      name: string,
+      requested?: Options,
+    ): Effect.Effect<EngineSession, HarnessError, RuntimeContext> =>
+      Effect.gen(function* () {
+        const engine = yield* registry.open;
+        const stored = yield* engine.values.get(configKey(name));
+        if (
+          (requested?.model && !options.models.includes(requested.model)) ||
+          requested?.tools?.some((tool) => !tools.includes(tool))
+        )
+          return yield* new HarnessError({
+            message: "Model or tool is not listed on this harness",
+          });
+        const selected: Selection = stored
+          ? JSON.parse(stored)
+          : {
+              model: (requested?.model ?? options.models[0]).modelName,
+              tools: (requested?.tools ?? tools).map(signature),
+              instructions: requested?.instructions ?? "",
+            };
+        const model = options.models.find((m) => m.modelName === selected.model);
+        if (
+          !model ||
+          selected.tools.some((key) => !byName.has(key)) ||
+          (requested?.model && requested.model !== model) ||
+          (requested?.instructions !== undefined &&
+            requested.instructions !== selected.instructions) ||
+          (requested?.tools &&
+            JSON.stringify(requested.tools.map(signature)) !== JSON.stringify(selected.tools))
+        )
+          return yield* new HarnessError({
+            message: "Nanocode session configuration changed. Choose a new session name.",
+          });
+        const identity = yield* storedAs(engine.values, prefix + name);
+        const given =
+          requested?.as &&
+          (yield* RequestContext.capture.pipe(Effect.provideContext(requested.as)));
+        if (given && identity && !Equal.equals(given, identity))
+          return yield* new HarnessError({ message: "Nanocode session identity changed" });
+        if (
+          Context.get(context, model).needsAs ||
+          selected.tools.some((key) => needsIdentity.has(key))
+        ) {
+          if (!Object.keys(identity ?? given ?? {}).length)
+            return yield* new HarnessError({
+              message: "Open this Nanocode session with an acting identity (as)",
+            });
+        }
+        if (!stored) {
+          if (given) yield* engine.values.put("as:" + prefix + name, JSON.stringify(given));
+          yield* engine.values.put(configKey(name), JSON.stringify(selected));
+        } else if (given && !identity) {
+          return yield* new HarnessError({ message: "Nanocode session identity changed" });
+        }
+        return engine.session(prefix + name, {
+          model,
+          tools: selected.tools.map((key) => byName.get(key)!),
+          instructions: selected.instructions,
+        });
+      });
+    const sessionFrom = (name: string, requested?: Options) =>
+      getUnlocked(name, requested).pipe(lock.withPermits(1));
+    yield* registry.add({
+      models: options.models,
+      tools: [...byName.values()],
+      context,
+      sessions: { prefix, get: (name) => sessionFrom(name) },
+    });
+    return {
+      session: (name: string, defaults?: Options) => {
+        const get = sessionFrom(name, defaults);
+        return {
+          exists: Effect.gen(function* () {
+            const engine = yield* registry.open;
+            if (!(yield* engine.values.get(configKey(name)))) return false;
+            return yield* (yield* get).exists;
+          }),
+          open: () => Effect.flatMap(get, (s) => s.open()),
+          prompt: (text: string, opts?: { requestId?: string }) =>
+            Effect.flatMap(get, (s) => s.prompt(text, { requestId: opts?.requestId })),
+          send: (text: string, opts?: { requestId?: string }) =>
+            Effect.flatMap(get, (s) => s.send(text, { requestId: opts?.requestId })),
+          steer: (...args: Parameters<EngineSession["steer"]>) =>
+            Effect.flatMap(get, (s) => s.steer(...args)),
+          withdraw: (id: string) => Effect.flatMap(get, (s) => s.withdraw(id)),
+          interrupt: Effect.flatMap(get, (s) => s.interrupt),
+          state: (declared) =>
+            stateIn(
+              declared,
+              Effect.gen(function* () {
+                const id = yield* (yield* get).open();
+                return threadStateStoreOf((yield* registry.open).values, id);
+              }),
+            ),
+          status: Effect.flatMap(get, (s) => s.state!),
+          history: (...args: Parameters<EngineSession["history"]>) =>
+            Effect.flatMap(get, (s) => s.history(...args)),
+          events: (...args: Parameters<EngineSession["events"]>) =>
+            Stream.unwrap(Effect.map(get, (s) => s.events(...args))),
+          delete: Effect.gen(function* () {
+            const engine = yield* registry.open;
+            if (defaults?.as && (yield* engine.values.get(configKey(name))))
+              yield* getUnlocked(name, defaults);
+            yield* engine.session(prefix + name, {
+              model: options.models[0],
+              tools: [],
+              instructions: "",
+            }).delete;
+            yield* engine.values.delete("as:" + prefix + name);
+            yield* engine.values.delete(configKey(name));
+          }).pipe(lock.withPermits(1)),
+        };
+      },
+    };
+  });

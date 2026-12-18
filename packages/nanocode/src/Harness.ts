@@ -21,6 +21,7 @@ import { isTool, isToolTag } from "@alchemy.run/ai/Tool";
 import { makeCallback, type Callback } from "alchemy/Callback";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import { InstanceSetup } from "alchemy/Workers/InstanceSetup";
+import * as Context from "effect/Context";
 import { SecureRandom } from "effect/crypto";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
@@ -51,6 +52,8 @@ interface Identity {
   cancelling?: string;
   size?: number;
   historyVersion?: number;
+  usage?: SessionState["usage"];
+  stopReason?: SessionState["stopReason"];
   error?: string;
   paused?: boolean;
   cwd?: string;
@@ -122,7 +125,8 @@ function makeEngine(
   pool: Pool,
 ) {
   return Effect.gen(function* () {
-    const storage = yield* Storage;
+    const base = yield* Storage;
+    const storage = base.harness ? { ...base, ...(yield* Effect.promise(base.harness)) } : base;
     const { waitUntil } = storage;
     const sql = yield* sqlHost(storage);
     const { tables, values } = store(sql);
@@ -239,6 +243,8 @@ function makeEngine(
             current = JSON.parse(raw) as Identity;
             if (current.historyVersion !== 2) current.size = undefined;
             if (current.error) state = { ...idle, stopReason: "error", error: current.error };
+            else if (current.stopReason)
+              state = { ...idle, stopReason: current.stopReason, usage: current.usage };
           }
         }
         return current;
@@ -540,18 +546,17 @@ function makeEngine(
         { runtime, entry, receipts }: Session,
         report: Contracts.TurnReport,
       ) => {
-        const calls: Metric[] = [];
+        const calls: Extract<Metric, { type: "model" }>[] = [];
         const entries = await transcript(
           runtime,
           name,
           entry.size === undefined ? undefined : report.request_id,
           entry.size,
-          metered &&
-            ((event) => {
-              if (event.request_id !== report.request_id) return;
-              const call = modelCall(event, pricing?.[entry.model]);
-              if (call) calls.push(call);
-            }),
+          (event) => {
+            if (event.request_id !== report.request_id) return;
+            const call = modelCall(event, pricing?.[entry.model]);
+            if (call) calls.push(call);
+          },
         );
         const answer =
           entry.size === undefined && waiters.has(report.request_id)
@@ -563,7 +568,22 @@ function makeEngine(
           report.status === "completed" || report.status === "cancelled"
             ? undefined
             : JSON.stringify(report.error ?? report.status);
+        const last = calls.at(-1);
+        const used = last && last.inputTokens + last.outputTokens;
+        const model = models.find((m) => m.modelName === entry.model);
+        const selected = model && Option.getOrUndefined(Context.getOption(context, model));
+        const usage = used
+          ? { used, size: selected?.options.contextWindow ?? entry.usage?.size ?? 128_000 }
+          : entry.usage;
+        const stopReason: SessionState["stopReason"] =
+          error !== undefined
+            ? "error"
+            : report.status === "cancelled" || entry.cancelling === report.request_id
+              ? "cancelled"
+              : "end_turn";
         const checkpoint = {
+          stopReason,
+          usage,
           size,
           active: undefined,
           cancelling: undefined,
@@ -592,15 +612,7 @@ function makeEngine(
           }
         }
         live({ text: "", tools: [] });
-        return report.status === "completed"
-          ? { ...idle, stopReason: "end_turn" as const }
-          : report.status === "cancelled"
-            ? { ...idle, stopReason: "cancelled" as const }
-            : {
-                ...idle,
-                stopReason: "error" as const,
-                error,
-              };
+        return { ...idle, stopReason, usage, ...(error === undefined ? {} : { error }) };
       };
       const drain = async () => {
         let stopped = idle;
@@ -860,11 +872,12 @@ function makeEngine(
             await save(entry);
             await continueQueue(session, { ...idle, stopReason: "cancelled" });
           }
-        } else if (!driving && !deleted && result.turn?.cancel_requested) {
+        } else if (!deleted && result.turn?.cancel_requested && result.turn.last_seq == null) {
           entry.cancelling = entry.active;
           entry.paused = undefined;
           entry.error = undefined;
           await save(entry);
+          if (driving) return;
           if (alarm) await run(alarm.schedule(name, { every: "10 seconds", payload: name }));
           start();
         }
@@ -933,7 +946,10 @@ function makeEngine(
           ),
         delete: task(async () => {
           const row = await identity();
-          if (!row) return;
+          if (!row) {
+            sessions.delete(name);
+            return;
+          }
           deleted = true;
           try {
             if (pool.idle?.entry === row) {

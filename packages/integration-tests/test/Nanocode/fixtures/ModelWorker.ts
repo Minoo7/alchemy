@@ -1,7 +1,12 @@
 export default {
   async fetch(request?: Request) {
-    if (request && (await request.text()).includes("hold-for-interrupt"))
-      await new Promise((resolve) => setTimeout(resolve, 5000));
+    const body = (await request?.text()) ?? "";
+    const tool =
+      !body.includes("check-private-tools") || body.includes("confirmed-record")
+        ? undefined
+        : body.includes("found-record")
+          ? "confirm"
+          : "mcp__catalog__lookup";
     const events = [
       {
         type: "message_start",
@@ -14,23 +19,47 @@ export default {
           usage: { input_tokens: 1, output_tokens: 0 },
         },
       },
-      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: tool
+          ? { type: "tool_use", id: "toolu_" + tool, name: tool, input: {} }
+          : { type: "text", text: "" },
+      },
       {
         type: "content_block_delta",
         index: 0,
-        delta: { type: "text_delta", text: "split-ok" },
+        delta: tool
+          ? { type: "input_json_delta", partial_json: "{}" }
+          : { type: "text_delta", text: "split-ok" },
       },
       { type: "content_block_stop", index: 0 },
       {
         type: "message_delta",
-        delta: { stop_reason: "end_turn" },
+        delta: { stop_reason: tool ? "tool_use" : "end_turn" },
         usage: { output_tokens: 1 },
       },
       { type: "message_stop" },
     ];
+    const frames = events.map(
+      (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+    );
+    const headers = { "content-type": "text/event-stream" };
+    if (!body.includes("hold-for-interrupt")) return new Response(frames.join(""), { headers });
+    // Let the client observe a real model delta before it cancels this turn.
+    const encode = (s: string) => new TextEncoder().encode(s);
     return new Response(
-      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-      { headers: { "content-type": "text/event-stream" } },
+      new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encode(frames.slice(0, 3).join("")));
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          if (controller.desiredSize !== null) {
+            controller.enqueue(encode(frames.slice(3).join("")));
+            controller.close();
+          }
+        },
+      }),
+      { headers },
     );
   },
 };
