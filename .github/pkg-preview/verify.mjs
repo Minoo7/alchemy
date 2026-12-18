@@ -25,11 +25,15 @@ writeFileSync(
 );
 writeFileSync(
   join(directory, "pnpm-workspace.yaml"),
-  JSON.stringify({
+  // Block style: pnpm edits this file during install (minimumReleaseAgeExclude)
+  // and refuses to edit inline JSON-style YAML.
+  [
     // Published preview siblings intentionally depend on commit-pinned tarball URLs.
-    blockExoticSubdeps: false,
-    overrides: Object.fromEntries(metadata.packages.map(({ name, url }) => [name, url])),
-  }),
+    "blockExoticSubdeps: false",
+    "overrides:",
+    ...metadata.packages.map(({ name, url }) => `  ${JSON.stringify(name)}: ${JSON.stringify(url)}`),
+    "",
+  ].join("\n"),
 );
 const check = `await import(${JSON.stringify(target)}); console.log("Provider import passed")`;
 execFileSync("pnpm", ["install", "--ignore-scripts", "--no-frozen-lockfile"], {
