@@ -38,3 +38,9 @@ export default Alchemy.Stack(
 ```
 
 See the [Braintrust provider documentation](https://alchemy.run/docs/braintrust) for setup, resources, and runtime bindings.
+
+## Runtime access to an existing project
+
+Pass a project or an object with its `id` output to `Traces.Export`, `Logs.Insert`, `Logs.Feedback`, `Prompts.Get` and `Parameters.Get`. No project lookup is required. The exporter forwards Effect OTLP trace data as protobuf and returns `"accepted"` or `"partial"`. Only a full acknowledgement confirms every span.
+
+Give each group of HTTP bindings its own `runtimeCredentials` layer. For example, use `{ apiKey: writer, apiKeyBinding: "TRACE_WRITER", apiBaseUrl }` for traces and logs and `{ apiKey: reader, apiKeyBinding: "PROMPT_READER", apiBaseUrl }` for reads. Use distinct uppercase binding names. Each custom name reserves a companion endpoint binding ending in `_URL`. Omitting the name keeps `BRAINTRUST_API_KEY` and `BRAINTRUST_API_URL`.

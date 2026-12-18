@@ -4,7 +4,7 @@
  * Braintrust authenticates with a bearer credential and has no workload identity
  * federation, so `bindBraintrust`
  * captures the resolved API key (still `Redacted`) and API base URL as named
- * runtime outputs on the host (`BRAINTRUST_API_KEY`, `BRAINTRUST_API_URL`).
+ * runtime outputs on the host (defaulting to `BRAINTRUST_API_KEY` and `BRAINTRUST_API_URL`).
  * Inside the deployed host they are read back from `RuntimeContext` and wired
  * into `@distilled.cloud/braintrust/Credentials`, so nothing reads
  * `process.env` at runtime.
@@ -44,10 +44,13 @@ type RuntimeAuth =
       readonly orgName?: string;
       readonly expiresInSeconds?: number;
       readonly apiKey?: never;
+      readonly apiKeyBinding?: never;
       readonly apiBaseUrl?: never;
     }
   | {
       readonly apiKey: Redacted.Redacted<string>;
+      /** Unique uppercase host secret name. Custom names reserve the suffix _URL for the endpoint. */
+      readonly apiKeyBinding?: string;
       readonly apiBaseUrl?: string;
       readonly serviceAccountId?: never;
     };
@@ -57,7 +60,7 @@ class HostCredentials extends Context.Service<HostCredentials, RuntimeAuth>()(
 ) {}
 
 /**
- * Supply one credential policy to all bindings on a host. A service account
+ * Supply a credential policy to a group of bindings. A service account
  * must already have the required project permissions. Its token is created
  * and deleted with the host. A supplied key remains externally managed.
  */
@@ -72,8 +75,12 @@ export const bindBraintrust = Effect.gen(function* () {
   let apiKey: Output.Output<Redacted.Redacted<string>, never> = output(Redacted.make(""));
   let apiBaseUrl = DEFAULT_API_BASE_URL;
 
+  const policy = yield* Effect.serviceOption(HostCredentials);
+  const name = Option.getOrUndefined(policy)?.apiKeyBinding ?? "BRAINTRUST_API_KEY";
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name) || name.endsWith("_URL")) {
+    return yield* Effect.die(new Error("Invalid Braintrust API key binding name"));
+  }
   if (!globalThis.__ALCHEMY_RUNTIME__) {
-    const policy = yield* Effect.serviceOption(HostCredentials);
     const config: RuntimeAuth = Option.isSome(policy)
       ? policy.value
       : {
@@ -117,15 +124,18 @@ export const bindBraintrust = Effect.gen(function* () {
     }
   }
 
-  const boundKey = yield* Output.named(apiKey, "BRAINTRUST_API_KEY").asEffect();
-  const boundBaseUrl = yield* Output.named(output(apiBaseUrl), "BRAINTRUST_API_URL").asEffect();
+  const boundKey = yield* Output.named(apiKey, name).asEffect();
+  const boundBaseUrl = yield* Output.named(
+    output(apiBaseUrl),
+    name === "BRAINTRUST_API_KEY" ? "BRAINTRUST_API_URL" : name + "_URL",
+  ).asEffect();
 
   const credentials = Effect.gen(function* () {
     const resolvedBaseUrl = yield* boundBaseUrl;
     const rawKey = yield* boundKey;
     return yield* validateCredentials({
       apiKey: Redacted.isRedacted(rawKey) ? rawKey : Redacted.make(rawKey ?? ""),
-      apiBaseUrl: resolvedBaseUrl || DEFAULT_API_BASE_URL,
+      apiBaseUrl: resolvedBaseUrl || (name === "BRAINTRUST_API_KEY" ? DEFAULT_API_BASE_URL : ""),
     }).pipe(Effect.orDie);
   });
 

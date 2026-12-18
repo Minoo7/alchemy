@@ -20,8 +20,18 @@ test.effect("a scoped credential overrides the deployment key on the host", () =
         }),
       ),
     );
-    yield* Braintrust.Logs.Insert.pipe(
-      Effect.provide(writer),
+    const readerKey = Redacted.make("reader");
+    const reader = Braintrust.Prompts.GetHttp.pipe(
+      Layer.provide(
+        Braintrust.runtimeCredentials({
+          apiKey: readerKey,
+          apiKeyBinding: "PROMPT_READER",
+          apiBaseUrl: "https://api.braintrust.dev",
+        }),
+      ),
+    );
+    yield* Effect.all([Braintrust.Logs.Insert, Braintrust.Prompts.Get]).pipe(
+      Effect.provide(Layer.merge(writer, reader)),
       Effect.provide(Braintrust.fromApiKey({ apiKey: Redacted.make("deploy") })),
       Effect.provideService(RuntimeContext, {
         Type: "Test",
@@ -37,6 +47,8 @@ test.effect("a scoped credential overrides the deployment key on the host", () =
         get: <A>(key: string) => Effect.succeed(env[key] as A | undefined),
       }),
     );
+    expect(env.PROMPT_READER).toBe(readerKey);
+    expect(env.PROMPT_READER_URL).toBe("https://api.braintrust.dev");
     expect(env.BRAINTRUST_API_KEY).toBe(scoped);
     expect(env.BRAINTRUST_API_URL).toBe("https://api-eu.braintrust.dev");
   }),
