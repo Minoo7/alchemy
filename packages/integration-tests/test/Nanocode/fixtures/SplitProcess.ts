@@ -14,6 +14,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import declared, { Interview, Owner, Restricted } from "./Declared.ts";
 
 export const token = Redacted.make(globalThis.__ALCHEMY_RUNTIME__ ? "" : crypto.randomUUID());
 
@@ -56,6 +57,7 @@ export default class SplitProcess extends Worker<SplitProcess>()(
   "SplitProcess",
   { main: import.meta.url, env: { SPLIT_PROCESS_TOKEN: token } },
   Effect.gen(function* () {
+    const interview = yield* Interview;
     const notes = yield* Notes;
     const chat = yield* Chat;
     const dynamic = yield* Dynamic;
@@ -68,6 +70,33 @@ export default class SplitProcess extends Worker<SplitProcess>()(
             allow: path === "/socket" ? ["send"] : [],
             origins: ["https://example.com"],
           });
+        if (path === "/declared") {
+          const key = crypto.randomUUID();
+          const session = interview.get(key);
+          return yield* Effect.gen(function* () {
+            const missing = yield* Effect.flip(session.prompt("too early"));
+            yield* interview.start(key, { as: Owner.context("alice") });
+            yield* interview.start(key, { as: Owner.context("alice") });
+            const conflict = yield* Effect.flip(interview.start(key, { as: Owner.context("bob") }));
+            const reply = yield* session.prompt("who");
+            const switched = yield* Effect.result(session.prompt("again", { model: Restricted }));
+            const previous = yield* session.history();
+            yield* interview.delete(key);
+            yield* interview.start(key, { as: Owner.context("bob") });
+            const fresh = yield* session.history();
+            const other = crypto.randomUUID();
+            yield* interview.start(other, { as: Owner.context("blocked") });
+            const denied = yield* Effect.result(interview.get(other).prompt("who"));
+            return yield* HttpServerResponse.json({
+              missing: missing._tag,
+              conflict: conflict._tag,
+              reply: reply.text,
+              denied: denied._tag,
+              switched: switched._tag,
+              cleared: previous.items.length > 0 && fresh.items.length === 0,
+            });
+          }).pipe(Effect.catch((error) => HttpServerResponse.json({ error: String(error) })));
+        }
         if (path === "/state") {
           const bearer = yield* Config.Redacted("SPLIT_PROCESS_TOKEN");
           const key = crypto.randomUUID();
@@ -83,8 +112,16 @@ export default class SplitProcess extends Worker<SplitProcess>()(
             concurrency: 2,
           }).pipe(authorized);
           yield* session.prompt("hello").pipe(authorized);
+          const first = yield* session.history({ take: 1 }).pipe(authorized);
+          yield* session.prompt("again").pipe(authorized);
+          const second = yield* session.history({ after: first.next, take: 2 }).pipe(authorized);
+          const last = yield* session.history({ order: "desc", take: 1 }).pipe(authorized);
           const status = yield* session.status.pipe(authorized);
           return yield* HttpServerResponse.json({
+            full: (yield* session.history().pipe(authorized)).items.map(({ item }) =>
+              "text" in item ? item.text : item.type,
+            ),
+            pages: [first, second, last].map((page) => page.items.map((entry) => entry.seq)),
             count: yield* count.pipe(authorized),
             size: status.usage?.size,
             tags: [denied, missing, model].map((error) => (error.cause as { _tag: string })._tag),
@@ -98,7 +135,7 @@ export default class SplitProcess extends Worker<SplitProcess>()(
             Effect.timeout("12 seconds"),
             Effect.forkChild,
           );
-          yield* Effect.sleep("350 millis");
+          yield* Effect.sleep("900 millis");
           const reply = yield* session
             .prompt("hold-for-interrupt", { requestId: "stop-me" })
             .pipe(Effect.result, Effect.forkChild);
@@ -128,5 +165,12 @@ export default class SplitProcess extends Worker<SplitProcess>()(
         return yield* HttpServerResponse.json({ text: reply.text, items });
       }).pipe(Effect.orDie),
     };
-  }).pipe(Effect.provide([Sessions, ChatLive, DynamicLive])),
+  }).pipe(
+    Effect.provide([
+      Sessions,
+      ChatLive,
+      DynamicLive,
+      declared.sessions({ turn: { claude_orchestration: "direct" } }),
+    ]),
+  ),
 ) {}

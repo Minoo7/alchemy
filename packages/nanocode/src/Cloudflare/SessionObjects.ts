@@ -1,8 +1,10 @@
+import { sameValue } from "alchemy/Util/equal";
 import type { NativeDurableObjectState } from "alchemy/Workers/Workerd/DurableObjectState";
 import type { App } from "nanocode-ts/cloudflare";
 import * as Objects from "nanocode-ts/cloudflare/objects";
 import { active } from "../internal/authority.ts";
 import type { Operation } from "../internal/sessionState.ts";
+import { index, type Append } from "../internal/splitIndex.ts";
 
 const { AgentSession: Base } = Objects.create<{
   RUNNER: Objects.Runner;
@@ -15,10 +17,46 @@ const { AgentSession: Base } = Objects.create<{
 });
 
 export class AgentSession extends Base {
+  private readonly state: NativeDurableObjectState;
   private readonly storage: NativeDurableObjectState["storage"];
   constructor(...args: ConstructorParameters<typeof Base>) {
     super(...args);
-    this.storage = (args[0] as NativeDurableObjectState).storage;
+    this.state = args[0] as NativeDurableObjectState;
+    this.storage = this.state.storage;
+  }
+  async alchemyResetDeleted() {
+    // The pinned SDK keeps a tombstone in memory after deleting all storage.
+    // Discard that instance only after deleteSession has evicted the runner.
+    if ((this as unknown as { deleted: boolean }).deleted)
+      this.state.abort("Nanocode session deleted");
+  }
+  async alchemyStart(actor: Record<string, unknown>, model: string) {
+    return this.storage.transaction(async (tx) => {
+      const current = await tx.get<string>("alchemy:actor");
+      if (current !== undefined) return sameValue(JSON.parse(current), actor);
+      await tx.put("alchemy:actor", JSON.stringify(actor));
+      await tx.put("alchemy:model", model);
+      return true;
+    });
+  }
+  async alchemyActor(): Promise<Record<string, unknown> | undefined> {
+    const actor = await this.storage.get<string>("alchemy:actor");
+    return actor === undefined ? undefined : JSON.parse(actor);
+  }
+  async alchemyWorkspace(sessionId: string) {
+    // The pinned SDK owns the lease. Its sandbox checks this epoch on SQL writes.
+    const session = this as unknown as {
+      leaseEpoch: number;
+      deleted: boolean;
+      describeRead(request: { scope: string }): { lease_fresh: boolean; session_id?: string };
+    };
+    const meta = session.describeRead({ scope: "owner" });
+    if (session.deleted || !meta.lease_fresh || meta.session_id !== sessionId)
+      throw new Error("Inactive Nanocode workspace");
+    return session.leaseEpoch;
+  }
+  async alchemyIndex(page?: Append) {
+    return index(this.storage, page);
   }
   async alchemyState(action: Operation) {
     const key =

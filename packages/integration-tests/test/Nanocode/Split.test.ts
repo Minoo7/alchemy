@@ -11,6 +11,7 @@ import * as Schedule from "effect/Schedule";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import { requestWorker, waitUntilStable } from "../Cloudflare/Utils/WorkerRequest.ts";
+import declared from "./fixtures/Declared.ts";
 import SplitProcess, { token, assistant } from "./fixtures/SplitProcess.ts";
 
 const providers = Cloudflare.providers();
@@ -29,6 +30,7 @@ const stack = Alchemy.Stack(
       workersDev: false,
     });
     yield* assistant;
+    yield* declared.agent;
     const client = yield* SplitProcess;
     return { url: runner.url.as<string>(), client: client.url.as<string>() };
   }),
@@ -185,10 +187,29 @@ test(
     const { client } = yield* deployed;
     const result = yield* requestWorker(HttpClientRequest.get(client + "/state"));
     expect(yield* result.json).toEqual({
+      full: ["hello", "split-ok", "again", "split-ok"],
+      pages: [[1], [2, 3], [4]],
       count: 2,
       size: 200000,
       tags: ["AuthorizationError", "AuthorizationError", "ModelUnavailable"],
     });
   }),
   { timeout: 30000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
+);
+
+test(
+  "a declared process pins its owner and guards native model rounds and tools",
+  Effect.gen(function* () {
+    const { client } = yield* deployed;
+    const response = yield* requestWorker(HttpClientRequest.get(client + "/declared"));
+    expect(yield* response.json).toEqual({
+      missing: "NotStarted",
+      conflict: "HarnessError",
+      reply: "verified",
+      denied: "Failure",
+      switched: "Failure",
+      cleared: true,
+    });
+  }),
+  { timeout: 40000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
 );
