@@ -59,9 +59,12 @@ for (const file of [...files, join(source, "LICENSE-APACHE"), join(source, "LICE
 // exports exactly what `src` imports, plus the assets the SDK imports by name.
 const entries = new Set(assets.map((asset) => "./" + asset));
 for (const file of await readdir(join(root, "src"), { recursive: true })) {
-  if (!file.endsWith(".ts")) continue;
+  if (!file.endsWith(".ts") || file.endsWith(".d.ts")) continue;
   const text = await readFile(join(root, "src", file), "utf8");
-  for (const [, path = ""] of text.matchAll(/["']nanocode-ts(\/[^"']+)?["']/g))
+  // Module specifiers only: `from "…"`, `import "…"` and `import("…")`.
+  for (const [, path = ""] of text.matchAll(
+    /(?:\bfrom|\bimport)\s*\(?\s*["']nanocode-ts(\/[^"']+)?["']/g,
+  ))
     entries.add("." + path);
 }
 const exports = Object.fromEntries(
