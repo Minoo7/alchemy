@@ -31,7 +31,9 @@ writeFileSync(
     // Published preview siblings intentionally depend on commit-pinned tarball URLs.
     "blockExoticSubdeps: false",
     "overrides:",
-    ...metadata.packages.map(({ name, url }) => `  ${JSON.stringify(name)}: ${JSON.stringify(url)}`),
+    ...metadata.packages.map(
+      ({ name, url }) => `  ${JSON.stringify(name)}: ${JSON.stringify(url)}`,
+    ),
     "",
   ].join("\n"),
 );

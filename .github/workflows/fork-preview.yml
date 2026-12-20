@@ -19,6 +19,10 @@ jobs:
       contains(fromJSON('["preview/braintrust", "preview/daytona", "preview/depot", "preview/nanocode"]'), github.ref_name)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # Nanocode's preview is too large for pkg.pr.new, so it is published as a
+    # GitHub Release of this repo.
+    permissions:
+      contents: write
     steps:
       - name: Select the provider
         run: echo "PREVIEW_PACKAGE=@alchemy.run/${GITHUB_REF_NAME#preview/}" >> "$GITHUB_ENV"
@@ -38,9 +42,6 @@ jobs:
           install: true
           require-lockfile: true
 
-      - name: Install the pinned preview publisher
-        run: pnpm --dir .github/pkg-preview install --ignore-workspace --frozen-lockfile --ignore-scripts
-
       - name: Build the provider and its workspace dependencies
         run: pnpm --recursive --filter "$PREVIEW_PACKAGE..." run build:package
 
@@ -49,7 +50,9 @@ jobs:
 
       - name: Publish commit-pinned packages
         id: publish
-        run: node .github/pkg-preview/publish.mjs
+        run: node .github/pkg-preview/release.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Verify the provider from a fresh consumer
         run: node .github/pkg-preview/verify.mjs
