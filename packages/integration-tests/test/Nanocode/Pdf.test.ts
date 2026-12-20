@@ -8,7 +8,7 @@ import type * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
-import { report, reportBase64 } from "./fixtures/Pdf.ts";
+import { report } from "./fixtures/Pdf.ts";
 import PdfAnthropic from "./fixtures/PdfAnthropic.ts";
 import PdfOpenAI from "./fixtures/PdfOpenAI.ts";
 import { AnthropicPdf, OpenAiPdf, PdfReader, token, WorkersAiPdf } from "./fixtures/PdfReader.ts";
@@ -184,14 +184,14 @@ const question =
   "What is the revenue on page 1 of the report, and which invoice is overdue on page 2? " +
   "Reply on one line as: revenue; invoice number.";
 
-const ask = Effect.fn(function* (row: Row, session: string, prompt: string, images?: string[]) {
+const ask = Effect.fn(function* (row: Row, session: string, prompt: string, files?: string[]) {
   yield* Api.createTurn({
     session,
     provider: row.provider,
     model: row.model,
     request_id: "ask",
     prompt,
-    images,
+    files,
     ...(row.provider === "codex"
       ? { codex_orchestration: "direct" as const }
       : { claude_orchestration: "direct" as const }),
@@ -218,19 +218,25 @@ describe(
             // A process runner only opens sessions named after its process.
             const session =
               (row.agent ? PdfReader.processName + "/" : "") + row.id.toLowerCase() + "-" + mode;
-            const turn = yield* (
-              mode === "prompt"
-                ? ask(row, session, question, ["data:application/pdf;base64," + reportBase64])
-                : Api.uploadFile({ session, name: "report.pdf", replace: "1", body: report }).pipe(
-                    Effect.flatMap((file) =>
-                      ask(
+            // A turn attaches a PDF by its workspace path, so both modes upload it first.
+            const turn = yield* Api.uploadFile({
+              session,
+              name: "report.pdf",
+              replace: "1",
+              body: report,
+            })
+              .pipe(
+                Effect.flatMap((file) =>
+                  mode === "prompt"
+                    ? ask(row, session, question, [file.path])
+                    : ask(
                         row,
                         session,
                         `Read the PDF at ${file.path} with your tools. ${question}`,
                       ),
-                    ),
-                  )
-            ).pipe(Effect.provide(Api.fromToken({ baseUrl: urls[row.id]!, token })));
+                ),
+              )
+              .pipe(Effect.provide(Api.fromToken({ baseUrl: urls[row.id]!, token })));
             const text = JSON.stringify(turn);
             expect(turn.status, text).toBe("completed");
             const reply = (turn.ok as { message?: string } | null | undefined)?.message ?? "";
