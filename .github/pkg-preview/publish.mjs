@@ -10,17 +10,38 @@ if (
   throw new Error("PREVIEW_PACKAGE must name the Braintrust, Daytona, Depot, or Nanocode provider");
 }
 
-const projects = JSON.parse(
-  execFileSync(
-    "pnpm",
-    ["--recursive", "--filter", `${target}...`, "list", "--depth", "-1", "--json"],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-  ),
-).filter((project) => !project.private);
+const workspace = new Map(
+  JSON.parse(
+    execFileSync("pnpm", ["--recursive", "list", "--depth", "-1", "--json"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+    }),
+  ).map((project) => [project.name, project]),
+);
+const manifestOf = (project) => JSON.parse(readFileSync(join(project.path, "package.json"), "utf8"));
+const workspaceDeps = (deps) =>
+  Object.entries(deps ?? {})
+    .filter(([, spec]) => String(spec).startsWith("workspace:"))
+    .map(([name]) => name);
 
-if (!projects.some((project) => project.name === target)) {
+if (!workspace.has(target)) {
   throw new Error(`${target} was not found in the checked-out workspace`);
 }
+
+// The target, the workspace packages it peers on, and everything those need
+// at runtime. Dev dependencies and the optional peers of dependencies (every
+// provider @alchemy.run/ai can drive) stay out: pkg.pr.new rejects an upload
+// that large.
+const selected = new Set();
+const visit = (name) => {
+  const project = workspace.get(name);
+  if (!project || selected.has(name)) return;
+  selected.add(name);
+  for (const dep of workspaceDeps(manifestOf(project).dependencies)) visit(dep);
+};
+visit(target);
+for (const peer of workspaceDeps(manifestOf(workspace.get(target)).peerDependencies)) visit(peer);
+const projects = [...selected].map((name) => workspace.get(name)).filter((project) => !project.private);
 
 const directories = projects.map((project) => `./${relative(process.cwd(), project.path)}`);
 if (process.argv.includes("--dry-run")) {
@@ -32,6 +53,16 @@ if (process.argv.includes("--dry-run")) {
     ),
   );
   process.exit(0);
+}
+
+// A package that stages its publish directory in prepack (Nanocode) is staged
+// once here, so pkg.pr.new can rewrite that manifest's workspace dependencies
+// to preview URLs. Scripts are then off while it packs: a second prepack would
+// restage the directory and drop the rewrite.
+for (const project of projects) {
+  if (manifestOf(project).scripts?.prepack) {
+    execFileSync("pnpm", ["run", "prepack"], { cwd: project.path, stdio: "inherit" });
+  }
 }
 
 const result = spawnSync(
@@ -46,7 +77,7 @@ const result = spawnSync(
     "--json=.pkg-preview.json",
     ...directories,
   ],
-  { stdio: "inherit" },
+  { stdio: "inherit", env: { ...process.env, PNPM_CONFIG_IGNORE_SCRIPTS: "true" } },
 );
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
