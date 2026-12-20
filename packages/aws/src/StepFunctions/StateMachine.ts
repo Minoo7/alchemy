@@ -7,13 +7,14 @@ import * as Provider from "alchemy/Provider";
 import { Resource, type ResourceBinding } from "alchemy/Resource";
 import { createInternalTags, diffTags, hasAlchemyTags } from "alchemy/Tags";
 import { reveal } from "alchemy/Util/Redaction";
+import { stableJsonDocument } from "alchemy/Util/stable";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { AWSEnvironment } from "../Environment.ts";
-import type { PolicyStatement } from "../IAM/Policy.ts";
+import type { PolicyDocument, PolicyStatement } from "../IAM/Policy.ts";
 import { partitionOf } from "../Partition.ts";
 import type { Providers } from "../Providers.ts";
 import { compileProgram, SfnCompileError } from "./Asl/compile.ts";
@@ -149,7 +150,7 @@ export interface StateMachine extends Resource<
       };
       tracingEnabled: boolean;
       tags: Record<string, string>;
-      executionRolePolicy?: unknown;
+      executionRolePolicy?: PolicyDocument;
     };
   },
   {
@@ -425,28 +426,6 @@ const serializeDefinition = (props: {
     definition = definition.replaceAll(`\${${key}}`, value);
   }
   return definition;
-};
-
-/**
- * Canonicalize an ASL JSON string for drift comparison (whitespace/key-order
- * insensitive). Falls back to the raw string when unparsable.
- */
-const normalizeDefinition = (definition: string): string => {
-  try {
-    const stable = (value: unknown): unknown =>
-      Array.isArray(value)
-        ? value.map(stable)
-        : value !== null && typeof value === "object"
-          ? Object.fromEntries(
-              Object.entries(value as Record<string, unknown>)
-                .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-                .map(([k, v]) => [k, stable(v)]),
-            )
-          : value;
-    return JSON.stringify(stable(JSON.parse(definition)));
-  } catch {
-    return definition;
-  }
 };
 
 /**
@@ -726,8 +705,9 @@ export const StateMachineProvider = () =>
                   PolicyName: yield* createPolicyName(id),
                 })
                 .pipe(
-                  Effect.map((policy): unknown =>
-                    JSON.parse(decodeURIComponent(policy.PolicyDocument)),
+                  Effect.map(
+                    (policy) =>
+                      JSON.parse(decodeURIComponent(policy.PolicyDocument)) as PolicyDocument,
                   ),
                   Effect.catchTag("NoSuchEntityException", () => Effect.undefined),
                 );
@@ -736,7 +716,9 @@ export const StateMachineProvider = () =>
           { concurrency: "unbounded" },
         );
         return {
-          definition: machine.definition.pipe(Redacted.value, normalizeDefinition),
+          definition: machine.definition.pipe(Redacted.value, (definition) =>
+            stableJsonDocument(definition),
+          ),
           logging:
             level === "OFF"
               ? { level }
@@ -903,8 +885,9 @@ export const StateMachineProvider = () =>
             // 3. SYNC — diff OBSERVED cloud state against desired and issue
             //    a single update only when something actually drifted.
             const drifted =
-              observed.definition.pipe(Redacted.value, normalizeDefinition) !==
-                normalizeDefinition(definition) ||
+              observed.definition.pipe(Redacted.value, (definition) =>
+                stableJsonDocument(definition),
+              ) !== stableJsonDocument(definition) ||
               observed.roleArn !== roleArn ||
               loggingDrifted(observed.loggingConfiguration, desiredLogging) ||
               (observed.tracingConfiguration?.enabled ?? false) !== desiredTracing.enabled;
@@ -926,8 +909,9 @@ export const StateMachineProvider = () =>
                   schedule: Schedule.fixed("1 second"),
                   until: (machine) =>
                     machine === undefined ||
-                    machine.definition.pipe(Redacted.value, normalizeDefinition) ===
-                      normalizeDefinition(definition),
+                    machine.definition.pipe(Redacted.value, (definition) =>
+                      stableJsonDocument(definition),
+                    ) === stableJsonDocument(definition),
                   times: 20,
                 }),
               );

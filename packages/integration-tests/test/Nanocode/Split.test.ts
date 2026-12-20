@@ -10,6 +10,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
+import { cuttable } from "../AI/fixtures/cuttable.ts";
 import { requestWorker, waitUntilStable } from "../Cloudflare/Utils/WorkerRequest.ts";
 import declared from "./fixtures/Declared.ts";
 import SplitProcess, { token, assistant } from "./fixtures/SplitProcess.ts";
@@ -135,11 +136,13 @@ test(
   Effect.gen(function* () {
     const { client, url } = yield* deployed;
     const control = yield* requestWorker(HttpClientRequest.get(new URL("/control", client).href));
-    expect(yield* control.json).toMatchObject({
+    const observed = (yield* control.json) as { reason?: string };
+    expect(observed).toMatchObject({
       state: { status: "working", queued: [] },
       outcome: "Failure",
       item: { type: "item", seq: 1, item: { text: "hold-for-interrupt" } },
     });
+    expect(observed.reason).toContain("cancel");
     const report = HttpClientRequest.bearerToken(
       HttpClientRequest.get(url + "/sessions/SplitNotes%2Fcontrol/turns/stop-me"),
       token,
@@ -161,6 +164,17 @@ test(
   "AI.SessionClient can send, follow and resume a split session with read-only permissions",
   Effect.gen(function* () {
     const { client } = yield* deployed;
+    const rejected = yield* Effect.flip(
+      Effect.gen(function* () {
+        const denied = yield* SessionClient.connect(new URL("/unauthorized", client).href);
+        yield* Stream.runDrain(denied.events);
+      }),
+    );
+    expect(rejected).toMatchObject({
+      _tag: "SessionSocketClosed",
+      code: 1008,
+      reason: "Session access denied",
+    });
     const chat = yield* SessionClient.connect(new URL("/socket", client).href);
     yield* chat.send("Socket", { requestId: "socket-first" });
     const finished = yield* chat.events.pipe(
@@ -168,16 +182,38 @@ test(
       Stream.runHead,
     );
     expect(finished).toMatchObject({ value: { status: "idle", usage: { size: 1000000 } } });
-    const reader = yield* SessionClient.connect(new URL("/watch", client).href, { tail: 1 });
+    const proxy = yield* cuttable(new URL(client).origin);
+    const closes: number[] = [];
+    const reader = yield* SessionClient.connect(proxy.url + "/watch", {
+      tail: 1,
+      reconnect: ({ code }) => {
+        closes.push(code);
+        return code === 1012 && closes.length === 1 ? "100 millis" : undefined;
+      },
+    });
     const latest = yield* reader.events.pipe(
       Stream.filter((e) => e.type === "item"),
       Stream.runHead,
     );
     expect(latest).toMatchObject({ value: { seq: 2, item: { text: "split-ok" } } });
+    proxy.cut();
+    yield* chat.send("Continue", { requestId: "socket-second" });
+    const resumed = yield* reader.events.pipe(
+      Stream.filter((e) => e.type === "item"),
+      Stream.take(2),
+      Stream.runCollect,
+    );
+    expect(closes).toEqual([1012]);
+    expect(Array.from(resumed, (event) => event.seq)).toEqual([3, 4]);
     expect(yield* Effect.flip(reader.send("refused"))).toMatchObject({
       _tag: "SessionRequestFailed",
     });
-  }).pipe(Effect.scoped),
+  }).pipe(
+    Effect.scoped,
+    Effect.catchTag("SessionSocketClosed", ({ code, reason }) =>
+      Effect.fail(new Error(`Split session socket closed (${code}): ${reason}`)),
+    ),
+  ),
   { timeout: 30000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
 );
 

@@ -65,6 +65,7 @@ export default class SplitProcess extends Worker<SplitProcess>()(
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
         const path = new URL(request.url, "http://client").pathname;
+        if (path === "/unauthorized") return yield* dynamic.get("socket").serve(request);
         if (path === "/socket" || path === "/watch")
           return yield* chat.get("socket").serve(request, {
             allow: path === "/socket" ? ["send"] : [],
@@ -150,7 +151,12 @@ export default class SplitProcess extends Worker<SplitProcess>()(
           );
           yield* session.interrupt;
           const outcome = yield* Fiber.join(reply);
-          return yield* HttpServerResponse.json({ item, state, outcome: outcome._tag });
+          return yield* HttpServerResponse.json({
+            item,
+            state,
+            outcome: outcome._tag,
+            reason: outcome._tag === "Failure" ? outcome.failure.message : undefined,
+          });
         }
         const session = notes.get("process");
         const reply = yield* session.prompt("Hello", { requestId: "process-first" });

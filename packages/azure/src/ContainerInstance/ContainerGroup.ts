@@ -14,7 +14,7 @@ import * as Provider from "alchemy/Provider";
 import type { Resource, ResourceBinding } from "alchemy/Resource";
 import { createContainerRuntimeContext, type HostRuntimeContext } from "alchemy/Runtime/Process";
 import type { ServerHost } from "alchemy/Runtime/ServerHost";
-import { packEnvValue, unpackEnvValue, type RuntimeContext } from "alchemy/RuntimeContext";
+import { splitEnvStrings, type RuntimeContext } from "alchemy/RuntimeContext";
 import { Stack } from "alchemy/Stack";
 import { sha256, sha256Object } from "alchemy/Util/sha256";
 import { tarGzipDirectory } from "alchemy/Util/tarGzip";
@@ -22,7 +22,6 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import type { Scope } from "effect/Scope";
 import {
@@ -43,6 +42,7 @@ import { managedIdentityHostBundle } from "../AzureBindings.ts";
 import { syncBindingAssignments } from "../ContainerApps/ContainerApp.ts";
 import { Registry } from "../ContainerRegistry/Registry.ts";
 import { AzureEnvironment } from "../Environment.ts";
+import { replaceOnMove } from "../internal/Diff.ts";
 import type { Providers } from "../Providers.ts";
 import { stackResourceGroup } from "../StackResourceGroup.ts";
 import {
@@ -1134,23 +1134,6 @@ const pushProgramImage = Effect.fn(function* (options: {
   return image;
 });
 
-/** An env value as a string; a secret (or a packed secret) goes to secure env. */
-const splitEnv = (values: Record<string, unknown>) => {
-  const plain: Record<string, string> = {};
-  // Secure environment values are sensitive in the API.
-  const secure: Record<string, Redacted.Redacted<string>> = {};
-  for (const [key, value] of Object.entries(values)) {
-    if (value === undefined) continue;
-    const packed = typeof value === "string" ? value : packEnvValue(value);
-    const secret =
-      Redacted.isRedacted(value) ||
-      (typeof value === "string" && Redacted.isRedacted(unpackEnvValue(value)));
-    if (secret) secure[key] = Redacted.make(packed);
-    else plain[key] = packed;
-  }
-  return { plain, secure };
-};
-
 const collectBindings = (bindings: ResourceBinding<ContainerGroupBinding>[]) => {
   const env: Record<string, unknown> = {};
   const grants = new Map<string, ContainerGroupRoleAssignment>();
@@ -1190,7 +1173,8 @@ export const ContainerGroupProvider = () =>
 
         diff: Effect.fn(function* ({ news: desired, olds, output }) {
           const news = stripExportEffects(desired);
-          if (!isResolved(news) || output === undefined) return undefined;
+          if (output === undefined) return undefined;
+          if (!isResolved(news)) return replaceOnMove(news, output, ["resourceGroup", "location"]);
           const props = news as ContainerGroupProps;
           const ip = props.ipAddress;
           const oldIp = olds.ipAddress;
@@ -1294,7 +1278,8 @@ export const ContainerGroupProvider = () =>
               },
             ];
             const stack = yield* Stack;
-            const { plain, secure } = splitEnv({
+            // A secret goes to secure env, which the API keeps hidden.
+            const { plain, secrets } = splitEnvStrings({
               ALCHEMY_STACK_NAME: stack.name,
               ALCHEMY_STAGE: stack.stage,
               ALCHEMY_PHASE: "runtime",
@@ -1310,7 +1295,7 @@ export const ContainerGroupProvider = () =>
                 memoryInGB: news.memoryInGB ?? 1.5,
                 ports: [{ port, protocol: "TCP" }],
                 environment: plain,
-                secureEnvironment: secure,
+                secureEnvironment: secrets,
               },
               ...containers,
             ];

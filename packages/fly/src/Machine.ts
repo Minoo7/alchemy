@@ -8,7 +8,7 @@ import type {
   FlyMachineService,
   Machine as FlyMachine,
 } from "@distilled.cloud/fly-io/machines";
-import { deepEqual, isResolved } from "alchemy/Diff";
+import { deepEqual, diffBindings, isResolved } from "alchemy/Diff";
 import type { Input } from "alchemy/Input";
 import * as Provider from "alchemy/Provider";
 import { Resource, type ResourceBinding } from "alchemy/Resource";
@@ -24,6 +24,7 @@ import {
 } from "./Deployment.ts";
 import { toEnvRecord } from "./hosted.ts";
 import {
+  canonicalContainers,
   sameContainerWorkload,
   toFlyContainers,
   validateMachineContainers,
@@ -77,10 +78,6 @@ export interface MachineGuest {
    * @default 256
    */
   memoryMb?: number;
-  /** GPU kind, if this Machine should have a GPU. */
-  gpuKind?: string;
-  /** Number of GPUs. */
-  gpus?: number;
 }
 
 export interface MachineInit {
@@ -242,7 +239,7 @@ export interface MachineContainer {
   entrypoint?: string[];
   /** Per-container environment variables; Fly applies these over Machine env. */
   env?: Record<string, string>;
-  /** Other named containers that must reach a startup condition first. */
+  /** Other named containers that must reach a startup condition first. Self-dependencies and cycles are rejected. */
   dependsOn?: MachineContainerDependency[];
   /** Native Pilot checks for this container. Deployment readiness is configured separately. */
   healthChecks?: MachineContainerHealthCheck[];
@@ -266,8 +263,8 @@ export interface MachinePropsBase {
    */
   name?: string;
   /**
-   * Region to start the Machine in (`iad`, `ewr`, `ord`, …). Changing it
-   * replaces the Machine.
+   * Region to start the Machine in (`iad`, `fra`, `sjc`, …). Changing it,
+   * including removing it from a Machine outside `iad`, replaces the Machine.
    *
    * @default "iad"
    */
@@ -463,7 +460,7 @@ export interface MachineLookup {
  * Each replica contains the entire group. Container checks and dependencies
  * control Pilot startup; configure Machine or service checks for deployment
  * readiness. Rolling updates can restart the entire group when one image
- * changes. Blue/green requires every named image to use an immutable
+ * changes. Blue/green requires every named image to use an immutable lowercase
  * `repository@sha256:` digest and cannot attach volumes. Alchemy replaces
  * the entire group and applies readiness policy before retiring predecessors.
  *
@@ -505,13 +502,14 @@ export interface MachineLookup {
  * ```typescript
  * const web = yield* Fly.Machine("Web", {
  *   app: Site,
- *   region: "ewr",
+ *   region: "lhr",
  *   image: "nginx:alpine",
  * });
  * ```
  *
  * :::caution[Changing `region` replaces the Machine]
- * The Machine is created in the new region. The old one is deleted.
+ * Unpinned Machines are created in the new region before the old one is deleted.
+ * Keeping the same explicit `name` in the same `App` deletes the old Machine first.
  * :::
  *
  * ### Guest size
@@ -526,26 +524,6 @@ export interface MachineLookup {
  *   region: "iad",
  *   image: "nginx:alpine",
  *   guest: { cpuKind: "shared", cpus: 1, memoryMb: 256 },
- * });
- * ```
- *
- * ### GPU
- * Set `gpuKind` and `gpus` on `guest` when the Machine should have a
- * GPU.
- *
- * **Example:** GPU guest
- * ```typescript
- * const worker = yield* Fly.Machine("Worker", {
- *   app: Site,
- *   region: "iad",
- *   image: "my-gpu-image:tag",
- *   guest: {
- *     cpuKind: "performance",
- *     cpus: 2,
- *     memoryMb: 4096,
- *     gpuKind: "a10",
- *     gpus: 1,
- *   },
  * });
  * ```
  *
@@ -886,7 +864,8 @@ export interface MachineLookup {
  * });
  * ```
  *
- * Every published service needs its own service check. Before promotion, a
+ * Every published TCP service needs its own service check; published UDP
+ * services rely on Machine or sibling TCP readiness checks. Before promotion, a
  * failed candidate leaves the old generation serving. After possible promotion,
  * potentially serving replacements are preserved rather than blindly deleted.
  * Retry an interrupted deploy to finish promotion or retirement; destroy
@@ -962,16 +941,11 @@ const mergeDisks = (props: DiskSpec[] | undefined, bindingMounts: DiskSpec[]): D
   return [...byPath.values()];
 };
 
-const toFlyGuest = (guest: MachineGuest | undefined): FlyMachineGuest => {
-  const fly: FlyMachineGuest = {
-    cpu_kind: guest?.cpuKind ?? DEFAULT_CPU_KIND,
-    cpus: guest?.cpus ?? DEFAULT_CPUS,
-    memory_mb: guest?.memoryMb ?? DEFAULT_MEMORY_MB,
-  };
-  if (guest?.gpuKind !== undefined) fly.gpu_kind = guest.gpuKind;
-  if (guest?.gpus !== undefined) fly.gpus = guest.gpus;
-  return fly;
-};
+const toFlyGuest = (guest: MachineGuest | undefined): FlyMachineGuest => ({
+  cpu_kind: guest?.cpuKind ?? DEFAULT_CPU_KIND,
+  cpus: guest?.cpus ?? DEFAULT_CPUS,
+  memory_mb: guest?.memoryMb ?? DEFAULT_MEMORY_MB,
+});
 
 const toFlyInit = (init: MachineInit): FlyMachineInit => ({
   cmd: init.cmd,
@@ -1042,9 +1016,7 @@ const sameImage = (machine: FlyMachine, image: string) => {
 const sameGuest = (observed: FlyMachineGuest | undefined, desired: FlyMachineGuest) =>
   (observed?.cpu_kind ?? DEFAULT_CPU_KIND) === desired.cpu_kind &&
   (observed?.cpus ?? DEFAULT_CPUS) === desired.cpus &&
-  (observed?.memory_mb ?? DEFAULT_MEMORY_MB) === desired.memory_mb &&
-  observed?.gpu_kind === desired.gpu_kind &&
-  observed?.gpus === desired.gpus;
+  (observed?.memory_mb ?? DEFAULT_MEMORY_MB) === desired.memory_mb;
 
 const sameEnv = (
   observed: Record<string, string | undefined> | undefined,
@@ -1071,8 +1043,22 @@ const sameRestart = (
 const sameInit = (observed: FlyMachineInit | undefined, desired: FlyMachineInit | undefined) =>
   deepEqual(observed ?? {}, desired ?? {}, { stripNullish: true });
 
+const canonicalFiles = (files: FlyFile[] | undefined) =>
+  [...(files ?? [])].sort((a, b) => (a.guest_path ?? "").localeCompare(b.guest_path ?? ""));
+
 const sameFiles = (observed: FlyFile[] | undefined, desired: FlyFile[] | undefined) =>
-  deepEqual(observed ?? [], desired ?? [], { stripNullish: true });
+  deepEqual(canonicalFiles(observed), canonicalFiles(desired), { stripNullish: true });
+
+const canonicalMachineProps = (props: MachineProps) => ({
+  ...props,
+  app: appNameOf(props.app),
+  region: props.region ?? DEFAULT_REGION,
+  files: props.files === undefined ? undefined : canonicalFiles(toFlyFiles(props.files)),
+  containers:
+    props.containers === undefined
+      ? undefined
+      : canonicalContainers(toFlyContainers(props.containers)),
+});
 
 const metadataChanged = (
   observed: Record<string, string | undefined> | undefined,
@@ -1144,7 +1130,7 @@ export const MachineProvider = () =>
     stables: ["region", "appName"],
     nuke: { dependsOn: ["Fly.App"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
+    diff: Effect.fn(function* ({ olds, news, output, oldBindings, newBindings }) {
       if (news === undefined) return;
       if ("app" in news) {
         const imageMode = {
@@ -1214,25 +1200,45 @@ export const MachineProvider = () =>
           );
         }
       }
-      if (!isResolved(news))
-        return output?.rolloutPending ? { action: "update" as const } : undefined;
-      yield* validateMachineContainers(news);
       if (output === undefined) return undefined;
-      const desiredAppName = appNameOf(news.app);
-      const appChanged = desiredAppName !== undefined && desiredAppName !== output.appName;
-      const desiredName =
-        news.name !== undefined ? sanitizeFlyAppName(news.name) : (output.baseName ?? output.name);
-      const nameChanged = desiredName !== (output.baseName ?? output.name);
-      const desiredRegion = news.region ?? DEFAULT_REGION;
-      const regionChanged = desiredRegion !== output.region;
+      const fields = news as {
+        app?: Input<App | undefined>;
+        name?: Input<string | undefined>;
+        region?: Input<string | undefined>;
+      };
+      // A new or replaced App is unknown at plan time; either way the Machine moves.
+      const appChanged =
+        !isResolved(fields.app) || (appNameOf(fields.app) ?? output.appName) !== output.appName;
+      // A name or region that is still an Output is unknown, not changed: only
+      // a resolved value plans a replacement.
+      const nextName = isResolved(fields.name) ? fields.name : undefined;
+      const nameChanged =
+        nextName !== undefined && sanitizeFlyAppName(nextName) !== (output.baseName ?? output.name);
+      // An omitted region means the default, never the deployed one: the
+      // desired state comes from props alone.
+      const nextRegion = isResolved(fields.region) ? (fields.region ?? DEFAULT_REGION) : undefined;
+      const regionChanged = nextRegion !== undefined && nextRegion !== output.region;
       if (appChanged || nameChanged || regionChanged) {
         return {
           action: "replace" as const,
-          // Name is unique per App — same name in a new region cannot coexist.
-          deleteFirst: nameChanged === false && appChanged === false,
+          // Machine names are unique per App: delete first only when the
+          // replacement keeps (or may keep) a pinned name in the same App.
+          deleteFirst: !appChanged && fields.name !== undefined && !nameChanged,
         };
       }
-      return output.rolloutPending ? { action: "update" as const } : undefined;
+      if (output.rolloutPending) return { action: "update" as const };
+      if (
+        olds !== undefined &&
+        isResolved(news) &&
+        isResolved(newBindings) &&
+        deepEqual(canonicalMachineProps(olds), canonicalMachineProps(news)) &&
+        diffBindings(oldBindings ?? [], newBindings ?? []).every(
+          (binding) => binding.action === "noop",
+        )
+      ) {
+        return { action: "noop" as const };
+      }
+      return undefined;
     }),
 
     lookup: Effect.fn(function* ({ appName, name }) {
@@ -1272,7 +1278,7 @@ export const MachineProvider = () =>
         });
       }
       const name = yield* resolveMachineName(id, props.name, output?.baseName ?? output?.name);
-      const region = props.region ?? output?.region ?? DEFAULT_REGION;
+      const region = props.region ?? DEFAULT_REGION;
       const count = resolveCount(props.count);
       const skipLaunch = props.skipLaunch === true;
       const bound = mergeBindings(bindings ?? []);

@@ -35,7 +35,13 @@ export function store(sql: Contracts.SqlHost, entity = "") {
   const run = async (...statements: Contracts.Statement[]) => {
     if (!sql.sole_writer)
       throw new Error("Nanocode.HarnessLive requires exclusive database ownership");
-    if (postgres) return sql.transaction("store", "alchemy", statements);
+    if (postgres)
+      return sql.transaction(
+        "store",
+        "alchemy",
+        statements,
+        statements.length === 1 && statements[0]![0].startsWith("SELECT ") ? "read" : undefined,
+      );
     return sql.transaction("store", "alchemy", [
       ["CREATE TABLE IF NOT EXISTS alchemy_nanocode (key TEXT PRIMARY KEY, value TEXT NOT NULL)"],
       ...statements,
@@ -131,11 +137,21 @@ export function store(sql: Contracts.SqlHost, entity = "") {
           ];
         },
         execute: async (operation: string, statement: Contracts.Statement) =>
-          (await sql.transaction("store", operation, [...init, statement])).at(-1)!,
+          (
+            await sql.transaction(
+              "store",
+              operation,
+              [...init, statement],
+              postgres && statement[0].startsWith("SELECT ") ? "read" : undefined,
+            )
+          ).at(-1)!,
       };
     }
     const historyRows = rows("history", "seq INTEGER PRIMARY KEY, item TEXT NOT NULL");
-    const messages = rows("inbox", "id TEXT UNIQUE, prompt TEXT, model TEXT");
+    const messages = rows(
+      "inbox",
+      "id TEXT UNIQUE, prompt TEXT, model TEXT, images TEXT, files TEXT",
+    );
     const receipts = rows(
       "calls",
       "id TEXT PRIMARY KEY, turn TEXT, name TEXT, context TEXT, receipt TEXT",
@@ -281,25 +297,43 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       const execute = (statement: Contracts.Statement) => messages.execute("inbox", statement);
       return {
         pending: async () => (await execute(messages.select("1", "", " LIMIT 1"))).length > 0,
-        add: (request: string, text: string, model?: string) =>
+        add: (
+          request: string,
+          text: string,
+          model?: string,
+          images?: string[],
+          files?: Contracts.PromptFile[],
+        ) =>
           execute(
             messages.insert(
-              "id,prompt,model",
+              "id,prompt,model,images,files",
               " ON CONFLICT DO NOTHING",
               request,
               text,
               model ?? null,
+              images ? JSON.stringify(images) : null,
+              files ? JSON.stringify(files) : null,
             ),
           ),
         clear: (request: string) => execute(messages.remove("id=?", request)),
-        list: async () =>
-          (await execute(messages.select("id,prompt,model", "", " ORDER BY rowid"))).map(
-            ([id, text, model]) => ({
-              id: id as string,
-              text: text as string,
-              model: typeof model === "string" ? model : undefined,
-            }),
-          ),
+        list: async () => {
+          if (!postgres) {
+            const columns = await execute(["PRAGMA table_info(" + prefix + "inbox)"]);
+            for (const column of ["images", "files"])
+              if (!columns.some((existing) => existing[1] === column))
+                await execute(["ALTER TABLE " + prefix + "inbox ADD COLUMN " + column + " TEXT"]);
+          }
+          return (
+            await execute(messages.select("id,prompt,model,images,files", "", " ORDER BY rowid"))
+          ).map(([id, text, model, images, files]) => ({
+            images: typeof images === "string" ? (JSON.parse(images) as string[]) : undefined,
+            files:
+              typeof files === "string" ? (JSON.parse(files) as Contracts.PromptFile[]) : undefined,
+            id: id as string,
+            text: text as string,
+            model: typeof model === "string" ? model : undefined,
+          }));
+        },
       };
     }
   };

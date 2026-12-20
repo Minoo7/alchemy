@@ -48,6 +48,9 @@ choose another route. If the stack declares a Cloudflare AI Gateway, pass
 `egress` for an external gateway or a custom route.
 
 - `{ type: "bedrock", region: "us-east-1" }` uses a Bedrock API key for Claude.
+- `{ type: "azure", account, deployment }` sends the Responses API to an
+  `Azure.CognitiveServices` deployment with `AZURE_OPENAI_API_KEY`. One
+  deployment serves one model, so leave `models` out.
 - `{ type: "gateway", id: "my-gateway" }` binds Workers AI and uses the SDK's
   Cloudflare AI Gateway. Supply `token` for an authenticated gateway. For
   `@cf/` models use the `codex` provider and set `accountId` or `CLOUDFLARE_ACCOUNT_ID`.
@@ -110,10 +113,27 @@ It omits prompts, responses and tool arguments.
 
 Use `workspace: { bucket, externalThresholdBytes: 65536 }` to store larger
 files in R2 under `nanocode/<encoded account>/`. The bucket retains shared
-content after session deletion. Set `workspace.python` to a separate Worker
-exporting the SDK's `PythonRunner` entrypoint. This keeps Python assets out of
-the default deployment. Set `workerLoader: true` to isolate JavaScript cells
-in dynamic Workers.
+content after session deletion. Set `workerLoader: true` to isolate JavaScript
+cells in dynamic Workers.
+
+To run Python in the shell, deploy the SDK's private Python Worker in the same stack.
+It loads the matching standard library from its own static assets. Only the sandbox
+receives the service binding.
+
+```ts
+import { Agent, Python } from "@alchemy.run/nanocode/Cloudflare";
+
+const python = yield* Python("Python");
+const assistant = yield* Agent("Assistant", {
+  token,
+  provider: "claude",
+  model: "claude-haiku-5-5",
+  workspace: { python, pythonCpuMs: 1000 },
+});
+```
+
+You can reuse a Worker that exports the SDK's `PythonRunner` entrypoint.
+Omit `workspace.python` to leave the Python module and data out of the deployment.
 
 Set `subagents: { durable: true, concurrency: 2, budgets: true }` to enable
 native subagents on Claude or Codex. Use `yield* Nanocode.subagents(client).agents`
@@ -277,8 +297,51 @@ export default AgentSessions("NotesAgent", NotesLive, {
 Import the default export as `notes` and yield `notes.agent` in the stack.
 On the API Worker provide `notes.sessions({ credential })`. Supply tool
 handlers and middleware checks in the last argument to `AgentSessions`.
-The full `AI.CodingTools` group enables the workspace. A partial group is
-rejected because the native workspace exposes all its tools together.
+The private Worker compiles the process and serves its tool schemas and
+instructions to the runner. Repeated Domain mentions yield one tool. Inline
+processes supply instructions through `follow_*`. Provide a process tag's
+client layer to start it or send it messages. With token authentication,
+`AI.Self` supplies `start_*` and `send_*` for the same process. Authority
+grants do not include a bearer for recursive calls, so `AI.Self` requires
+token authentication.
+
+Bind each `AI.McpServer` mention by its server name in `mcp`, for example
+`mcp: { art: Worker.ref("Art") }`. The native runner discovers and calls
+the tools through that private Worker. The local harness uses the server's
+Effect client layer.
+
+The full `AI.CodingTools` group uses the native workspace. Mentioning only
+`AI.Read` and `AI.Grep` exposes those two handlers and keeps the workspace
+private, including when you configure a workspace root. To use an external
+sandbox, pass its `AI.Sandboxes` layer as `sandboxes` and omit `workspace`.
+A binding such as `GitHub.PushRepository` requires external sandboxes.
+Provide the binding and its gateway in the tool Worker's layers. The
+binding's public description goes into the instructions. Each command
+receives fresh environment variables from the grant. Deleting the session
+also removes its external sandbox.
+
+Choose `provider: "effect"` to run a logical model such as `Smart` through
+its `AI.Model` layer. Supply that layer for each model in the process.
+The private Worker adapts Nanocode's Claude Messages stream to Effect AI
+and applies the model's middleware with the session identity. The runner
+needs no provider key or gateway in this mode. If the SDK would infer the
+OpenAI Responses protocol from a logical name such as `gpt-5`, the runner
+uses a `claude-effect-` alias in native requests and logs. Keep the original
+name on the Alchemy model.
+
+```ts
+export default AgentSessions("ReviewAgent", ReviewLive, {
+  main: import.meta.url,
+  provider: "effect",
+  model: Smart,
+  sandboxes: SandboxLive,
+  token,
+}, SmartLive);
+```
+
+For external writes, pass `recover` to `AgentSessions`. Look up the
+original receipt using the account, session and call ID. The Worker
+checks a confirmed receipt against the tool's success schema.
 
 For a process declared with `as: [Owner]`, call
 `yield* process.start(key, { as: Owner.context(owner) })` from trusted API
@@ -330,7 +393,9 @@ log events. Keep them separate when reconnecting. Status shows only inputs
 already in the native log. The runner has no atomic queue-only cancellation,
 so `withdraw` is unavailable. The adapter checks for missed entries once
 after connecting and replays the log on reconnect. An idle connection does
-not poll the log continuously.
+not poll the log continuously. The session object keeps native event publication
+enabled across watcher changes so a warm runner can deliver the next turn.
+A denied stream closes with code `1008`. Restore access before reconnecting.
 After authorizing the caller, return `yield* session.serve(request, {
 allow: ["send"], origins: ["https://example.com"] })` from the API Worker
 to connect `AI.SessionClient`. Omitting `allow` makes the socket read-only.
@@ -354,7 +419,9 @@ const client = socket({
 ```
 
 Use a trusted client with a WebSocket-compatible bearer token. Reconnecting
-retains the native cursor and sends no commands automatically. Use
+retains the native cursor and sends no commands automatically. Only a new
+persisted sequence resets the retry budget. A policy violation (1008) ends
+the connection immediately. Use
 `client.cancel(requestId)` to interrupt a turn and `client.close()` to
 disconnect. For SDK streaming, attachments, hands and subagent controls,
 import `create` from the same module. Supply `url`, `headers()`, `model()`

@@ -1,5 +1,6 @@
 import { sameValue } from "alchemy/Util/equal";
 import type { NativeDurableObjectState } from "alchemy/Workers/Workerd/DurableObjectState";
+import type { Contracts } from "nanocode-ts";
 import type { App } from "nanocode-ts/cloudflare";
 import * as Objects from "nanocode-ts/cloudflare/objects";
 import { active } from "../internal/authority.ts";
@@ -16,7 +17,17 @@ const { AgentSession: Base } = Objects.create<{
   runner: (env) => env.RUNNER,
 });
 
+// The SDK detects a published override when it creates the object. This keeps
+// warm runners publishing even while SSE readers disconnect and reattach.
+// As in nanocode-ts/bench/resume/worker.ts, the hook is absent from Objects' types.
+type Published = (scope: string, events: Contracts.LoggedEvent[], bytes: number[]) => void;
+const publish = (Base.prototype as unknown as { published: Published }).published;
+
 export class AgentSession extends Base {
+  published(...args: Parameters<Published>) {
+    publish.call(this, ...args);
+  }
+
   private readonly state: NativeDurableObjectState;
   private readonly storage: NativeDurableObjectState["storage"];
   constructor(...args: ConstructorParameters<typeof Base>) {
@@ -27,8 +38,7 @@ export class AgentSession extends Base {
   async alchemyResetDeleted() {
     // The pinned SDK keeps a tombstone in memory after deleting all storage.
     // Discard that instance only after deleteSession has evicted the runner.
-    if ((this as unknown as { deleted: boolean }).deleted)
-      this.state.abort("Nanocode session deleted");
+    if (this.#workspaceLease().deleted) this.state.abort("Nanocode session deleted");
   }
   async alchemyStart(actor: Record<string, unknown>, model: string) {
     return this.storage.transaction(async (tx) => {
@@ -43,17 +53,35 @@ export class AgentSession extends Base {
     const actor = await this.storage.get<string>("alchemy:actor");
     return actor === undefined ? undefined : JSON.parse(actor);
   }
-  async alchemyWorkspace(sessionId: string) {
-    // The pinned SDK owns the lease. Its sandbox checks this epoch on SQL writes.
-    const session = this as unknown as {
+  // Nanocode 1.0 does not expose lease metadata on Objects.SessionObject.
+  // Keep the SDK adapter here and fail closed when a restarted object has no lease.
+  #workspaceLease() {
+    return this as unknown as {
       leaseEpoch: number;
       deleted: boolean;
       describeRead(request: { scope: string }): { lease_fresh: boolean; session_id?: string };
     };
+  }
+  async alchemySessionId() {
+    const session = this.#workspaceLease();
+    return session.deleted ? undefined : session.describeRead({ scope: "owner" }).session_id;
+  }
+  async alchemyWorkspace(sessionId: string) {
+    // The pinned SDK owns the lease. Its sandbox checks this epoch on SQL writes.
+    const session = this.#workspaceLease();
     const meta = session.describeRead({ scope: "owner" });
     if (session.deleted || !meta.lease_fresh || meta.session_id !== sessionId)
       throw new Error("Inactive Nanocode workspace");
     return session.leaseEpoch;
+  }
+  // Backs the runner's Contracts.McpStore. Each listing key has its own object.
+  async alchemyMcpGet() {
+    const entry = await this.storage.get<{ value: string; expires: number }>("alchemy:mcp");
+    if (!entry || entry.expires > Date.now()) return entry?.value;
+    await this.storage.delete("alchemy:mcp");
+  }
+  async alchemyMcpPut(value: string, ttlMs: number) {
+    await this.storage.put("alchemy:mcp", { value, expires: Date.now() + ttlMs });
   }
   async alchemyIndex(page?: Append) {
     return index(this.storage, page);

@@ -18,6 +18,14 @@ export interface ModelOptions {
   readonly maxTokens?: number;
   /** Whether the model accepts images. @default false */
   readonly images?: boolean;
+  /** Whether the model accepts PDF documents. @default false */
+  readonly pdfs?: boolean;
+  /**
+   * The LLM's id at its provider. A harness whose agent loop runs at the
+   * provider (Claude Managed Agents on Bedrock) names the model by it. The
+   * provider's own Layer (`AIAWS.Model`) sets it.
+   */
+  readonly id?: string;
 }
 
 /**

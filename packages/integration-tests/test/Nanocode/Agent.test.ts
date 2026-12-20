@@ -1,16 +1,20 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { CloudflareApiLive } from "@alchemy.run/cloudflare/Providers";
-import { Remote, Models, subagents } from "@alchemy.run/nanocode";
+import { Api, Remote, Models, subagents } from "@alchemy.run/nanocode";
 import { create, socket, type SocketFrame } from "@alchemy.run/nanocode/Client";
-import { Agent } from "@alchemy.run/nanocode/Cloudflare";
+import { Agent, Python } from "@alchemy.run/nanocode/Cloudflare";
 import { expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import * as r2 from "@distilled.cloud/cloudflare/r2";
 import * as workers from "@distilled.cloud/cloudflare/workers";
 import * as Alchemy from "alchemy";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
+import * as Stream from "effect/Stream";
 import { requestWorker, waitUntilStable } from "../Cloudflare/Utils/WorkerRequest.ts";
 import Tools from "./fixtures/AgentTools.ts";
 
@@ -32,6 +36,7 @@ const stack = Alchemy.Stack(
       workersDev: false,
       env: { TOKEN: token, FILES: bucket },
     });
+    const python = yield* Python("Python");
     const { runner } = yield* Agent("Assistant", {
       authority,
       mcp: { catalog: authority },
@@ -40,6 +45,7 @@ const stack = Alchemy.Stack(
       model: Models.claude["claude-haiku-5-5"],
       autoCompactWindowTokens: 200000,
       workspace: {
+        python,
         bucket,
         externalThresholdBytes: 1,
         limits: { maxCommands: 100 },
@@ -62,7 +68,15 @@ const stack = Alchemy.Stack(
       gateway: Cloudflare.AI.Gateway("Gateway"),
     });
     const gateway = yield* Cloudflare.AI.Gateway.ref("Gateway");
+    const tuned = yield* Agent("Tuned", {
+      token,
+      model: Models.claude["claude-haiku-5-5"],
+      egress: { type: "service", worker },
+      workersDev: true,
+      runtime: { isolateMemoryBudgetBytes: 1 },
+    });
     return {
+      tuned: tuned.runner.url.as<string>(),
       probe: probe.url.as<string>(),
       gatewayId: gateway.gatewayId,
       gatewayRunner: gatewayAgent.runner.workerName,
@@ -171,7 +185,40 @@ test(
       expect(await (await transport.files!.read(file.path)).text()).toBe("attachment");
       expect(await transport.hands()).toEqual([]);
     });
-    expect(Array.isArray(yield* subagents(transport).agents)).toBe(true);
+    yield* Effect.gen(function* () {
+      const session = "one/two";
+      expect(yield* Api.getTurn({ session, request_id: "first" })).toMatchObject({
+        status: "completed",
+      });
+      expect((yield* Api.listEvents({ session })).events.length).toBeGreaterThan(0);
+      expect((yield* Api.listHands({ session })).hands).toEqual([]);
+      expect((yield* Api.listSubagents({ session, limit: 1 })).agents).toEqual([]);
+      expect((yield* Api.askSideQuestion({ session, question: "Summarize" })).text).toBe(
+        "split-ok",
+      );
+      const bytes = new TextEncoder().encode("shared attachment");
+      const file = yield* Api.uploadFile({ session, name: "shared.txt", body: bytes });
+      expect(
+        yield* Api.getFile({ session, path: file.path }).pipe(
+          Effect.flatMap(({ body }) => Stream.mkUint8Array(body)),
+        ),
+      ).toEqual(bytes);
+      expect(
+        (yield* Api.listFiles({
+          session,
+          path: file.path.slice(0, file.path.lastIndexOf("/")),
+          list: "1",
+        })).entries.some((entry) => entry.name === file.name),
+      ).toBe(true);
+      expect(
+        yield* Effect.promise(async () => (await transport.files!.read(file.path)).text()),
+      ).toBe("shared attachment");
+    }).pipe(Effect.provide(Api.fromToken({ baseUrl: url, token })));
+    expect(
+      Array.isArray(
+        yield* subagents(transport).agents.pipe(Effect.provide(RuntimeContext.phantom)),
+      ),
+    ).toBe(true);
     const attach = (hand: { url: string; token: string }) =>
       Effect.callback<string | number>((resume) => {
         const client = new WebSocket(hand.url, Remote.wireProtocols(hand.token));
@@ -185,8 +232,13 @@ test(
       }).pipe(Effect.timeout("10 seconds"));
     const hand = yield* Effect.promise(() => transport.hand());
     expect(yield* attach(hand!)).toBe(Remote.handAccepted);
-    yield* Effect.promise(() => transport.handToken());
+    const rotated = yield* Api.createHandToken({ session: "one/two" }).pipe(
+      Effect.provide(Api.fromToken({ baseUrl: url, token })),
+    );
     expect(yield* attach(hand!)).toBe(1008);
+    expect(yield* attach({ url: hand!.url, token: Redacted.value(rotated.token) })).toBe(
+      Remote.handAccepted,
+    );
     const files = yield* r2
       .listObjects({ accountId, bucketName })
       .pipe(Effect.provide(CloudflareApiLive()));
@@ -254,4 +306,129 @@ test(
     expect((yield* requestWorker(read)).status).toBe(410);
   }),
   { timeout: 90000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
+);
+
+test(
+  "the native shell runs Python and the runner exposes child history",
+  Effect.gen(function* () {
+    const { url } = yield* deployed;
+    const turn = Effect.fn(function* (session: string) {
+      const request_id = session + "-check";
+      yield* Api.createTurn({
+        session,
+        provider: "claude",
+        model: "claude-haiku-5-5",
+        request_id,
+        prompt: "check-" + session + "-runner",
+        claude_orchestration: "direct",
+      });
+      return yield* Api.getTurn({ session, request_id }).pipe(
+        Effect.repeat({
+          while: ({ status }) => ["queued", "running", "waiting"].includes(status),
+          times: 8,
+          schedule: Schedule.spaced("1 second"),
+        }),
+      );
+    });
+    yield* Effect.gen(function* () {
+      expect(yield* turn("python")).toMatchObject({
+        status: "completed",
+        ok: { message: "python-ok" },
+      });
+      const session = "child";
+      expect(yield* turn(session)).toMatchObject({
+        status: "completed",
+        ok: { message: "spawned" },
+      });
+      const { agents } = yield* Api.listSubagents({ session });
+      expect(agents).toHaveLength(1);
+      const child = { session, agent_id: agents[0].agent_id };
+      expect(yield* Api.getSubagent(child)).toMatchObject({
+        agent_id: child.agent_id,
+        role: "worker",
+      });
+      expect((yield* Api.listSubagentEvents(child)).events.length).toBeGreaterThan(0);
+    }).pipe(Effect.provide(Api.fromToken({ baseUrl: url, token })));
+  }),
+  { timeout: 60000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
+);
+
+const runTurn = Effect.fn(function* (session: string, prompt: string) {
+  const request_id = session + "-turn";
+  yield* Api.createTurn({
+    session,
+    provider: "claude",
+    model: "claude-haiku-5-5",
+    request_id,
+    prompt,
+    claude_orchestration: "direct",
+  });
+  return yield* Api.getTurn({ session, request_id }).pipe(
+    Effect.repeat({
+      while: ({ status }) => ["queued", "running", "waiting"].includes(status),
+      times: 8,
+      schedule: Schedule.spaced("1 second"),
+    }),
+  );
+});
+
+test(
+  "MCP tool discovery is reused within an account and repeated for another",
+  Effect.gen(function* () {
+    const { url, accountId, bucketName } = yield* deployed;
+    // A retry must meet accounts whose listing is not cached yet.
+    const run = crypto.randomUUID().slice(0, 8);
+    const [first, second] = ["tenant-a" + run, "tenant-b" + run];
+    const turnAs = (account: string, session: string) =>
+      runTurn(session, "check-mcp-discovery").pipe(
+        Effect.provide(
+          Api.fromToken({
+            baseUrl: url,
+            token: Redacted.make(Redacted.value(token) + "." + account),
+          }),
+        ),
+      );
+    const discoveries = (account: string) =>
+      r2
+        .listObjects({ accountId, bucketName, prefix: "mcp/" + account + "/" })
+        .pipe(Effect.map((listed) => listed.result?.length ?? 0));
+    for (const [account, session] of [
+      [first, "mcp-one"],
+      [first, "mcp-two"],
+      [second, "mcp-one"],
+    ])
+      expect(yield* turnAs(account, session)).toMatchObject({
+        status: "completed",
+        ok: { message: "mcp-ok" },
+      });
+    expect({
+      first: yield* discoveries(first),
+      second: yield* discoveries(second),
+    }).toEqual({ first: 1, second: 1 });
+  }).pipe(Effect.provide(CloudflareApiLive())),
+  { timeout: 90000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
+);
+
+test(
+  "a runtime memory budget reaches the runner and keeps it from starting turns",
+  Effect.gen(function* () {
+    const { tuned } = yield* deployed;
+    yield* waitUntilStable(
+      "Tuned runner",
+      requestWorker(
+        HttpClientRequest.bearerToken(
+          HttpClientRequest.get(new URL("/sessions/budget/hands", tuned).href),
+          token,
+        ),
+      ).pipe(Effect.map((response) => response.status === 200)),
+      { timeout: "20 seconds" },
+    );
+    const result = yield* runTurn("budget", "check-budget").pipe(
+      Effect.provide(Api.fromToken({ baseUrl: tuned, token })),
+      Effect.result,
+    );
+    // Admission needs more than one byte, so the SDK never opens a runtime for the turn.
+    expect(Result.isSuccess(result) && result.success.status).not.toBe("completed");
+  }),
+  { timeout: 60000, tags: ["provider:cloudflare", "provider:nanocode", "live"] },
 );

@@ -2,14 +2,18 @@ import * as AI from "@alchemy.run/ai";
 import { Worker, WorkerEnvironment } from "@alchemy.run/cloudflare/Workers/Worker";
 import { AgentSessions } from "@alchemy.run/nanocode/Cloudflare/AgentSessions";
 import { SplitSessions } from "@alchemy.run/nanocode/Cloudflare/SplitSessions";
+import { subagents } from "@alchemy.run/nanocode/Subagents";
 import { describe, expect, test } from "@alchemy.run/test";
 import * as Output from "alchemy/Output";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
+import { TestClock } from "effect/testing";
 
 class Notes extends AI.Process<Notes>()("team-notes.v1", {}) {}
 
@@ -33,16 +37,28 @@ describe("SplitSessions", { tags: ["unit", "provider:nanocode"] }, () => {
       expect(path).toBe("/sessions/team-notes.v1%2Ffirst/turns");
     }).pipe(
       Effect.provide(
-        SplitSessions(Notes, { runner: Worker, provider: "claude", model: "claude-sonnet-5-5" }),
+        SplitSessions(Notes, {
+          runner: Worker,
+          provider: "claude",
+          model: "claude-sonnet-5-5",
+          credential: Effect.succeed(Redacted.make("bound-token")),
+        }),
       ),
       Effect.provideService(WorkerEnvironment, {
         team_notes_v1NanocodeRunner: {
           async fetch(request: Request) {
+            expect(request.headers.get("authorization")).toBe("Bearer bound-token");
             path = new URL(request.url).pathname;
-            return Response.json({ status: "queued" }, { status: 202 });
+            return Response.json({ request_id: "queued", status: "queued" }, { status: 202 });
           },
         },
       }),
+      Effect.provideService(
+        FetchHttpClient.Fetch,
+        Object.assign(async () => new Response(null, { status: 403 }), {
+          preconnect: fetch.preconnect,
+        }),
+      ),
       Effect.provide([worker, RuntimeContext.phantom]),
     );
   });
@@ -79,6 +95,24 @@ const sse = (body: string) =>
   new Response(body, { headers: { "content-type": "text/event-stream" } });
 
 describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () => {
+  test.effect("queued image prompts show the text without embedded data", () => {
+    const input = [
+      { type: "text", text: "Describe" },
+      { type: "image", image_url: "data:image/png;base64,AAAA" },
+    ];
+    const page = {
+      events: [logged(100, "input.accepted", { kind: "prompt", input })],
+      next_cursor: 100,
+      has_more: false,
+    };
+    return Effect.gen(function* () {
+      const session = (yield* Notes).get("one");
+      expect((yield* session.status).queued).toEqual([
+        { id: "turn/a", text: "Describe", delivery: "queue" },
+      ]);
+      expect((yield* session.history()).items[0]?.item).toEqual({ type: "user", text: "Describe" });
+    }).pipe(Effect.provide(client(async () => Response.json(page))));
+  });
   test.effect("status reports the last call's usage, failures and cancellation", () => {
     let terminal = logged(190, "run.failed", { error: "model offline" });
     return Effect.gen(function* () {
@@ -104,6 +138,7 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
               }),
               terminal,
             ],
+            next_cursor: terminal.seq,
             has_more: false,
           }),
         ),
@@ -117,13 +152,19 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
       expect(yield* session.status).toMatchObject({ status: "working", queued: [] });
       const events = yield* session
         .events({ after: 1 })
-        .pipe(Stream.take(6), Stream.runCollect, Effect.timeout("5 seconds"));
+        .pipe(Stream.take(9), Stream.runCollect, Effect.timeout("30 seconds"));
       expect(cursors).toEqual(["140", "180"]);
-      expect(events).toMatchObject([
+      // The persisted item can reach the stream from the catch-up read before the last delta.
+      expect(events.filter((event) => event.type === "item")).toMatchObject([
+        { seq: 2, item: { text: "ok" } },
+      ]);
+      expect(events.filter((event) => event.type !== "item")).toMatchObject([
         { type: "status", status: "working" },
         { type: "live", text: "" },
+        { type: "live", text: "o" },
         { type: "live", text: "ok" },
-        { type: "item", seq: 2, item: { text: "ok" } },
+        { type: "live", tools: [{ input: "ab" }] },
+        { type: "live", tools: [{ input: "abc" }] },
         { type: "live", text: "" },
         { type: "status", status: "idle" },
       ]);
@@ -145,15 +186,75 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
             "data: " + JSON.stringify(logged(180, "assistant.message", { text: "ok" })) + "\n\n";
           if (cursors.length === 1)
             return sse(
-              "event: live\ndata: " +
-                JSON.stringify(logged(0, "assistant.delta", { text: "ok" })) +
-                "\n\n",
+              [
+                logged(0, "assistant.delta", { item_id: "a", text: "o", offset: 0 }),
+                logged(0, "assistant.delta", { item_id: "a", text: "ok", offset: 0 }),
+                logged(0, "assistant.delta", { item_id: "a", text: "ok", offset: 0 }),
+                logged(0, "tool.input.delta", { call_id: "t", text: "ab", offset: 0 }),
+                logged(0, "tool.input.delta", { call_id: "t", text: "bc", offset: 1 }),
+              ]
+                .map(
+                  ({ seq: _, ...event }) => "event: live\ndata: " + JSON.stringify(event) + "\n\n",
+                )
+                .join(""),
             );
           return sse(message + "data: " + JSON.stringify(logged(190, "run.completed")) + "\n\n");
         }),
       ),
     );
   });
+  test.live(
+    "late input cannot revert a running tool and offsets reset across model calls and turns",
+    () => {
+      const delta = logged(0, "assistant.delta", { item_id: "0", text: "hi", offset: 0 });
+      const frames = [
+        delta,
+        logged(150, "tool.call", { tool: "read", call_id: "t", arguments: { path: "file" } }),
+        logged(0, "tool.input.delta", { call_id: "t", text: "late", offset: 0 }),
+        logged(155, "model.call.started"),
+        delta,
+        logged(160, "run.completed"),
+        { ...logged(170, "run.started"), request_id: "turn/b" },
+        { ...delta, request_id: "turn/b" },
+      ];
+      return Effect.gen(function* () {
+        const session = (yield* Notes).get("one");
+        const events = yield* session.events({ after: 1 }).pipe(
+          Stream.filter((event) => event.type === "live"),
+          Stream.take(7),
+          Stream.runCollect,
+          Effect.timeout("30 seconds"),
+        );
+        expect(events).toMatchObject([
+          { text: "" },
+          { text: "hi" },
+          { tools: [{ status: "in_progress", input: { path: "file" } }] },
+          { text: "", tools: [] },
+          { text: "hi", tools: [] },
+          { text: "", tools: [] },
+          { text: "hi", tools: [] },
+        ]);
+      }).pipe(
+        Effect.provide(
+          client(async (request) =>
+            new URL(request.url).searchParams.has("live")
+              ? sse(
+                  frames
+                    .map(
+                      (event) =>
+                        (event.seq === 0 ? "event: live\n" : "") +
+                        "data: " +
+                        JSON.stringify(event) +
+                        "\n\n",
+                    )
+                    .join(""),
+                )
+              : Response.json({ events: running, next_cursor: 140, has_more: false }),
+          ),
+        ),
+      );
+    },
+  );
   test.effect("a fresh client interrupts only the running ID and refuses unsafe withdrawal", () => {
     const calls: string[] = [];
     let active = true;
@@ -168,9 +269,10 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
       Effect.provide(
         client(async (request) => {
           const path = new URL(request.url).pathname.split("/").slice(3).join("/");
-          if (path === "events") return Response.json({ events: running, has_more: false });
+          if (path === "events")
+            return Response.json({ events: running, next_cursor: 140, has_more: false });
           if (request.method === "POST") calls.push(path);
-          return Response.json({ status: active ? "running" : "completed" });
+          return Response.json({ request_id: "turn/a", status: active ? "running" : "completed" });
         }),
       ),
     );
@@ -199,9 +301,10 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
             if (request.method === "DELETE")
               return new Response(null, { status: allow ? 204 : 403 });
             if (request.method === "GET")
-              return Response.json({ events: running, has_more: false });
+              return Response.json({ events: running, next_cursor: 140, has_more: false });
             bodies.push(await request.json());
-            if (bodies.length === 2) return Response.json({ status: "queued" }, { status: 202 });
+            if (bodies.length === 2)
+              return Response.json({ request_id: "queued", status: "queued" }, { status: 202 });
             return Response.json(
               {
                 error:
@@ -213,6 +316,149 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
             );
           }),
         ),
+      );
+    },
+  );
+  test.effect("controls children through the runner's subagent routes", () => {
+    const summary = (agent_id: number) => ({
+      agent_id,
+      role: "worker",
+      task: "Return the child marker.",
+      parent_agent_id: null,
+      status: { state: "completed", output: "child-ok" },
+      reasoning_mode: "standard",
+    });
+    const child = (agent_id: number) => ({
+      ...summary(agent_id),
+      can_manage: true,
+      can_message: true,
+    });
+    const directory = [child(1), child(2)];
+    const childEvents = {
+      events: [{ seq: 7, request_id: "c", created_at: 0, event: { source: "subagent" } }],
+      has_more: true,
+      next_cursor: 7,
+    };
+    const requests: string[] = [];
+    let busy = 1;
+    return Effect.gen(function* () {
+      const kids = subagents((yield* Notes).get("one"));
+      const paging = yield* kids.agentsPage({ limit: 1 }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* Fiber.join(paging)).toEqual({ agents: [child(1)], next_after_agent_id: 1 });
+      expect(yield* kids.agents).toEqual(directory);
+      expect(yield* kids.events(1, { after: 5, limit: 1, subtree: true })).toEqual(childEvents);
+      expect(yield* kids.setBudget(2, 0.25)).toEqual({ ...summary(2), budget_usd: 0.25 });
+
+      busy = 1;
+      const message = yield* kids
+        .sendUserMessage(2, "work-more")
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("60 seconds");
+      expect((yield* Fiber.join(message))._tag).toBe("HarnessError");
+      expect(requests).toEqual([
+        "GET /subagents?limit=1",
+        "GET /subagents?limit=1",
+        "GET /subagents?limit=100",
+        "GET /subagents/1/events?after=5&limit=1&subtree=1",
+        'POST /subagents/2/budget {"budget_usd":0.25}',
+        'POST /subagents/2/messages {"message":"work-more"}',
+      ]);
+    }).pipe(
+      Effect.provide(
+        client(async (request) => {
+          const url = new URL(request.url);
+          const path = url.pathname.replace("/sessions/team-notes.v1%2Fone", "");
+          const body = request.method === "POST" ? " " + (await request.text()) : "";
+          requests.push(`${request.method} ${path}${url.search}${body}`);
+          if (busy-- > 0) return new Response("busy", { status: 503 });
+          if (path === "/subagents") {
+            const after = Number(url.searchParams.get("after") ?? 0);
+            const limit = Number(url.searchParams.get("limit"));
+            const rest = directory.filter((agent) => agent.agent_id > after);
+            const agents = rest.slice(0, limit);
+            return Response.json({
+              agents,
+              next_after_agent_id: rest.length > limit ? (agents.at(-1)?.agent_id ?? null) : null,
+            });
+          }
+          if (path === "/subagents/1/events") return Response.json(childEvents);
+          if (path === "/subagents/2/budget")
+            return Response.json({ agent: { ...summary(2), budget_usd: 0.25 } });
+          return new Response("unexpected", { status: 500 });
+        }),
+      ),
+      Effect.provide(TestClock.layer()),
+    );
+  });
+  test.effect("a steer sent again as a turn retries a busy runner and stops on a refusal", () => {
+    const bodies: Array<{ steer?: boolean }> = [];
+    let fallback: Response[] = [];
+    return Effect.gen(function* () {
+      const session = (yield* Notes).get("one");
+      fallback = [
+        new Response("busy", { status: 503 }),
+        Response.json({ request_id: "s", status: "queued" }, { status: 202 }),
+      ];
+      const steered = yield* session.steer("hi", { requestId: "s" }).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(steered);
+      expect(bodies.map((body) => body.steer)).toEqual([true, false, false]);
+
+      bodies.length = 0;
+      fallback = [Response.json({ error: "session provider is immutable" }, { status: 409 })];
+      const refused = yield* session
+        .steer("hi", { requestId: "t" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("60 seconds");
+      expect((yield* Fiber.join(refused))._tag).toBe("HarnessError");
+      expect(bodies.map((body) => body.steer)).toEqual([true, false]);
+    }).pipe(
+      Effect.provide(
+        client(async (request) => {
+          if (request.method === "GET")
+            return Response.json({ events: running, next_cursor: 140, has_more: false });
+          const body = (await request.json()) as { steer?: boolean };
+          bodies.push(body);
+          if (body.steer)
+            return Response.json(
+              { error: "no running turn takes steering; submit the message as a turn" },
+              { status: 409 },
+            );
+          return fallback.shift() ?? new Response("unexpected", { status: 500 });
+        }),
+      ),
+      Effect.provide(TestClock.layer()),
+    );
+  });
+  test.effect(
+    "a cancelled turn completes the prompt while its response stream is still open",
+    () => {
+      const methods: string[] = [];
+      return Effect.gen(function* () {
+        const session = (yield* Notes).get("one");
+        const reply = yield* session
+          .prompt("hold", { requestId: "turn/a" })
+          .pipe(Effect.flip, Effect.timeout("12 seconds"), Effect.forkChild);
+        yield* TestClock.adjust("13 seconds");
+        const failure = yield* Fiber.join(reply);
+        expect(failure.message).toContain("cancelled");
+        expect(methods).toEqual(["POST", "GET"]);
+      }).pipe(
+        Effect.provide(
+          client(async (request) => {
+            methods.push(request.method);
+            if (request.method === "POST")
+              return new Response(new ReadableStream(), {
+                headers: { "content-type": "text/event-stream" },
+              });
+            expect(new URL(request.url).pathname).toBe(
+              "/sessions/team-notes.v1%2Fone/turns/turn%2Fa",
+            );
+            return Response.json({ request_id: "turn/a", status: "cancelled" });
+          }),
+        ),
+        Effect.provide(TestClock.layer()),
       );
     },
   );
@@ -228,10 +474,10 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
       }).pipe(
         Effect.provide(
           client(async (request) => {
-            methods.push(request.method + " " + request.headers.get("accept"));
+            methods.push(request.method + " " + (request.headers.get("accept") ?? "any"));
             return request.method === "POST"
               ? sse("")
-              : Response.json({ status: "completed", ok: { message: "done" } });
+              : Response.json({ request_id: "a", status: "completed", ok: { message: "done" } });
           }),
         ),
       );
@@ -248,12 +494,27 @@ describe("AgentSessions", { tags: ["unit", "provider:nanocode"] }, () => {
     token: Redacted.make("test"),
   };
   const notes = Notes.toLayer({ description: "Notes" });
-  test.effect("requires the whole workspace group and one policy per model ID", () =>
+  test.effect("keeps a partial workspace private and requires one policy per model ID", () =>
     Effect.sync(() => {
       class Other extends AI.Model<Other>()("claude-haiku-5-5") {}
-      expect(() => AgentSessions("Notes", notes`Use ${AI.Read}.`, options, Layer.empty)).toThrow(
-        "AI.CodingTools",
-      );
+      const reader = AgentSessions("Notes", notes`Use ${AI.Read}.`, options, Layer.empty);
+      expect(reader.declaration?.nativeWorkspace).toBe(false);
+      expect(() =>
+        AgentSessions(
+          "Notes",
+          notes`Use ${AI.Read} and ${AI.CodeMode(AI.Grep)}.`,
+          options,
+          Layer.empty,
+        ),
+      ).toThrow("whole session");
+      expect(() =>
+        AgentSessions(
+          "Notes",
+          notes`Read.`,
+          { ...options, mcp: { hidden: Worker.ref("Hidden") } },
+          Layer.empty,
+        ),
+      ).toThrow("Undeclared MCP server: hidden");
       expect(() => AgentSessions("Notes", notes`Use ${Other}.`, options, Layer.empty)).toThrow(
         "Conflicting Nanocode model",
       );
@@ -273,5 +534,34 @@ describe("AgentSessions", { tags: ["unit", "provider:nanocode"] }, () => {
       );
       expect(declared.definitions).toEqual([]);
     }),
+  );
+
+  test.effect(
+    "prompt waits for the configured deadline when a queued turn needs more polls",
+    () => {
+      let polls = 0;
+      return Effect.gen(function* () {
+        const notes = yield* Notes;
+        const pending = yield* notes
+          .get("slow")
+          .prompt("hello", { requestId: "queued" })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("45 seconds");
+        expect(yield* Fiber.join(pending)).toEqual({ text: "finished" });
+      }).pipe(
+        Effect.provide(
+          client(async (request) =>
+            request.method === "POST"
+              ? Response.json({ request_id: "queued", status: "queued" }, { status: 202 })
+              : Response.json(
+                  ++polls < 11
+                    ? { request_id: "queued", status: "running" }
+                    : { request_id: "queued", status: "completed", ok: { message: "finished" } },
+                ),
+          ),
+        ),
+        Effect.provide(TestClock.layer()),
+      );
+    },
   );
 });

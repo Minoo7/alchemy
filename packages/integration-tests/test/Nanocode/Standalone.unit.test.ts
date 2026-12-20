@@ -1,10 +1,18 @@
 import * as AI from "@alchemy.run/ai";
-import { Harness, HarnessLive } from "@alchemy.run/nanocode";
+import {
+  type Contracts,
+  Harness,
+  HarnessLive,
+  nativeModel,
+  subagents,
+} from "@alchemy.run/nanocode";
 import { SqliteStorage } from "@alchemy.run/nanocode/Bun";
 import { test, expect, describe } from "@alchemy.run/test";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { make as RequestContext } from "alchemy/RequestContext";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { base64ToBytes } from "alchemy/Util/base64";
+import type { Response } from "effect/ai";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -12,10 +20,146 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { children } from "./fixtures/Children.ts";
 import { Scripted, scripted } from "./fixtures/Editor.ts";
+import modelWorker from "./fixtures/ModelWorker.ts";
 import { Canned, cannedLive } from "./fixtures/Notes.ts";
+import { Vision, vision, pixel, usage } from "./fixtures/Vision.ts";
 
 describe("Standalone Nanocode", { tags: ["unit", "provider:nanocode"] }, () => {
+  test.effect("sends images and existing workspace file references once", () => {
+    let calls = 0;
+    const live = Layer.mergeAll(
+      HarnessLive,
+      RuntimeContext.phantom,
+      vision((options) => {
+        calls++;
+        const content = options.prompt.content.flatMap((m) => (m.role === "user" ? m.content : []));
+        expect(content).toContainEqual(
+          expect.objectContaining({ type: "file", mediaType: "image/png", data: pixel }),
+        );
+        expect(content).toContainEqual(
+          expect.objectContaining({
+            type: "text",
+            text: expect.stringContaining("Attached: /workspace/report"),
+          }),
+        );
+        return Stream.make<Array<Response.StreamPartEncoded>>(
+          { type: "text-start", id: "answer" },
+          { type: "text-delta", id: "answer", delta: "received" },
+          { type: "text-end", id: "answer" },
+          { type: "finish", reason: "stop", usage },
+        );
+      }),
+    ).pipe(Layer.provide(SqliteStorage(":memory:")));
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Vision] })).session("images");
+      const opts = {
+        requestId: "once",
+        attachments: [
+          { mediaType: "image/png", data: base64ToBytes(pixel) },
+          { name: "report", path: "/workspace/report", type: "text/plain", size: 10 },
+        ],
+      } as const;
+      yield* session.send("Describe", opts);
+      expect((yield* session.prompt("Describe", opts)).text).toBe("received");
+      expect(calls).toBe(1);
+      expect((yield* session.history()).items[0]?.item).toEqual({
+        type: "user",
+        text: "Describe\n\nAttached: /workspace/report (text/plain, 10 B)",
+      });
+    }).pipe(Effect.provide(live));
+  });
+  test.effect(
+    "retains native settings before the first turn and keeps side questions out of history",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* fs.makeTempFileScoped();
+        const efforts: string[] = [];
+        const model = nativeModel(Canned, {
+          provider: "claude",
+          model: "claude-haiku-5-5",
+          code_mode: false,
+          claude_orchestration: "direct",
+          dispatch: async (request) => {
+            const body = (await new globalThis.Response(
+              request.body instanceof Uint8Array ? request.body.slice() : request.body,
+            ).json()) as { output_config: { effort: string }; messages: unknown };
+            if (JSON.stringify(body.messages).includes("reject-turn")) {
+              return globalThis.Response.json(
+                { error: { type: "invalid_request_error", message: "Invalid input" } },
+                { status: 400 },
+              );
+            }
+            efforts.push(body.output_config.effort);
+            return modelWorker.fetch();
+          },
+        });
+        const live = () =>
+          Layer.mergeAll(HarnessLive, RuntimeContext.phantom, model).pipe(
+            Layer.provide(SqliteStorage(path)),
+          );
+        yield* Effect.gen(function* () {
+          const harness = yield* Harness({ models: [Canned] });
+          const failed = harness.session("failed");
+          expect(yield* Effect.flip(failed.prompt("reject-turn"))).toMatchObject({
+            _tag: "HarnessError",
+          });
+          const session = harness.session("settings");
+          yield* session.open();
+          yield* session.settings({ thinking: "medium" });
+          yield* session.settings({ thinking: "low" });
+          expect(yield* Effect.flip(session.settings({ service_tier: "priority" }))).toMatchObject({
+            _tag: "HarnessError",
+          });
+        }).pipe(Effect.provide(live()));
+        yield* Effect.gen(function* () {
+          const harness = yield* Harness({ models: [Canned] });
+          expect(
+            (yield* Effect.flip(harness.session("failed").settings({ thinking: "low" }))).message,
+          ).toContain("before the first turn");
+          const session = harness.session("settings");
+          yield* session.preconnect;
+          expect((yield* session.prompt("first")).text).toBe("split-ok");
+          expect(efforts).toEqual(["low"]);
+          expect((yield* Effect.flip(session.settings({ thinking: "high" }))).message).toContain(
+            "before the first turn",
+          );
+          const history = yield* session.history();
+          expect((yield* session.sideQuestion("What did you say?")).text).toBe("split-ok");
+          expect(yield* session.history()).toEqual(history);
+          expect(yield* session.compact).toEqual({ compacted: true });
+          expect((yield* session.prompt("after compaction")).text).toBe("split-ok");
+        }).pipe(Effect.provide(live()));
+      }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
+  );
+  test.effect("reports busy controls while the model owns the runtime", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const wait = Effect.andThen(Deferred.succeed(entered, undefined), Deferred.await(release));
+      const live = Layer.mergeAll(HarnessLive, RuntimeContext.phantom, cannedLive(wait)).pipe(
+        Layer.provide(SqliteStorage(":memory:")),
+      );
+      yield* Effect.gen(function* () {
+        const session = (yield* Harness({ models: [Canned] })).session("busy");
+        const reply = yield* session.prompt("first-marker").pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        expect(yield* session.compact).toEqual({ busy: true });
+        expect((yield* Effect.flip(session.sideQuestion("busy"))).message).toContain("busy");
+        expect((yield* Effect.flip(session.preconnect)).message).toContain("busy");
+        expect((yield* Effect.flip(session.settings({ thinking: "low" }))).message).toContain(
+          "busy",
+        );
+        expect(
+          yield* session.snapshot.pipe(Effect.ensuring(Deferred.succeed(release, undefined))),
+        ).toEqual({ busy: true });
+        expect((yield* Fiber.join(reply)).text).toBe("first-marker");
+      }).pipe(Effect.provide(live));
+    }).pipe(Effect.timeout("7 seconds")),
+  );
   test.effect("runs grouped tools as the session owner and shares state with the caller", () => {
     class Owner extends RequestContext<Owner>()("Nanocode/Owner", Schema.String) {}
     class Identity extends RpcMiddleware.Service<Identity, { provides: Owner }>()("NanoIdentity") {}
@@ -56,6 +200,17 @@ describe("Standalone Nanocode", { tags: ["unit", "provider:nanocode"] }, () => {
       expect(
         yield* Effect.flip(harness.session("issue", { as: Owner.context("bob") }).open()),
       ).toMatchObject({ _tag: "HarnessError" });
+      expect((yield* Effect.flip(session.preconnect)).message).toContain("cannot retain");
+      const other = harness.session("issue", { as: Owner.context("bob") });
+      for (const control of [
+        Effect.asVoid(other.snapshot),
+        Effect.asVoid(other.compact),
+        other.preconnect,
+        Effect.asVoid(other.sideQuestion("who")),
+        other.settings({ thinking: "low" }),
+      ]) {
+        expect((yield* Effect.flip(control)).message).toContain("identity");
+      }
       yield* session.delete;
       const next = harness.session("issue", { as: Owner.context("bob") });
       expect(yield* next.state(Calls)).toBe(0);
@@ -73,14 +228,32 @@ describe("Standalone Nanocode", { tags: ["unit", "provider:nanocode"] }, () => {
           );
         yield* Effect.gen(function* () {
           const harness = yield* Harness({ models: [Canned] });
+          const unopened = harness.session("issue");
+          expect(yield* unopened.snapshot).toEqual({ snapshot: false });
+          for (const control of [
+            Effect.asVoid(unopened.compact),
+            Effect.asVoid(unopened.sideQuestion(" ")),
+            Effect.asVoid(unopened.sideQuestion("Anything?")),
+            unopened.preconnect,
+            unopened.settings({ thinking: "low" }),
+          ]) {
+            expect((yield* Effect.flip(control)).message).toContain("Open the session first");
+          }
+          expect(yield* unopened.exists).toBe(false);
           const session = harness.session("issue", {
             model: Canned,
             instructions: "Remember this.",
           });
           expect(yield* session.exists).toBe(false);
+          yield* session.open();
+          expect((yield* Effect.flip(session.settings({ thinking: "low" }))).message).toContain(
+            "native model",
+          );
           expect((yield* session.prompt("first-marker", { requestId: "one" })).text).toBe(
             "first-marker",
           );
+          expect((yield* session.sideQuestion("Repeat second-marker")).text).toBe("second-marker");
+          expect(yield* session.snapshot).toEqual({ snapshot: true });
         }).pipe(Effect.provide(live()));
         yield* Effect.gen(function* () {
           const harness = yield* Harness({ models: [Canned] });
@@ -98,33 +271,88 @@ describe("Standalone Nanocode", { tags: ["unit", "provider:nanocode"] }, () => {
       }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
     { timeout: 20000 },
   );
-});
 
-test.effect("deleting a sandbox blocks only another open of that session", () =>
-  Effect.gen(function* () {
-    const removing = yield* Deferred.make<void>();
-    const release = yield* Deferred.make<void>();
-    const sandboxes = Layer.succeed(AI.Sandboxes, {
-      open: () => Effect.die("No sandbox tools"),
-      suspend: () => Effect.void,
-      remove: () => Effect.andThen(Deferred.succeed(removing, undefined), Deferred.await(release)),
-    });
-    const live = Layer.mergeAll(HarnessLive, RuntimeContext.phantom, cannedLive(Effect.void)).pipe(
-      Layer.provideMerge(Layer.merge(SqliteStorage(":memory:"), sandboxes)),
-    );
-    yield* Effect.gen(function* () {
-      const harness = yield* Harness({ models: [Canned] });
-      const previous = harness.session("old");
-      yield* previous.open();
-      const deleting = yield* previous.delete.pipe(Effect.forkChild);
-      yield* Deferred.await(removing);
-      const waiting = yield* previous.open().pipe(Effect.forkChild);
-      yield* harness
-        .session("new")
-        .open()
-        .pipe(Effect.timeout("2 seconds"), Effect.ensuring(Deferred.succeed(release, undefined)));
-      yield* Fiber.join(deleting);
-      yield* Fiber.join(waiting);
-    }).pipe(Effect.provide(live));
-  }).pipe(Effect.timeout("7 seconds")),
-);
+  test.effect(
+    "pages, caps and messages a session's children through the session",
+    () => {
+      const sent: Array<Contracts.Subagent | null> = [];
+      const model = nativeModel(Canned, {
+        provider: "claude",
+        model: "claude-haiku-5-5",
+        code_mode: true,
+        claude_orchestration: "code_mode",
+        subagents: true,
+        subagent_budgets: true,
+        dispatch: (request, signal, timing) => {
+          sent.push(request.subagent);
+          return children(request, signal, timing);
+        },
+      });
+      const live = Layer.mergeAll(HarnessLive, RuntimeContext.phantom, model).pipe(
+        Layer.provide(SqliteStorage(":memory:")),
+      );
+      return Effect.gen(function* () {
+        const session = (yield* Harness({ models: [Canned] })).session("children");
+        const kids = subagents(session);
+        expect((yield* Effect.flip(kids.agentsPage())).message).toContain("Open the session first");
+
+        yield* session.prompt("spawn-child");
+        yield* session.prompt("spawn-child");
+        const first = yield* kids.agentsPage({ limit: 1 });
+        expect(first.agents.map((agent) => agent.agent_id)).toEqual([1]);
+        expect(first.next_after_agent_id).toBe(1);
+        const second = yield* kids.agentsPage({ after: 1, limit: 1 });
+        expect(second.agents.map((agent) => agent.agent_id)).toEqual([2]);
+        expect(second.next_after_agent_id).toBeNull();
+        expect(yield* kids.agents).toEqual([...first.agents, ...second.agents]);
+        expect(first.agents[0]?.status).toEqual({ state: "completed", output: "child-ok" });
+
+        expect((yield* kids.setBudget(1, 0.25)).budget_usd).toBe(0.25);
+        sent.length = 0;
+        expect((yield* kids.sendUserMessage(1, "work-more")).to_agent_id).toBe(1);
+        expect(sent.length).toBeGreaterThan(0);
+        for (const subagent of sent)
+          expect(subagent).toMatchObject({ id: 1, budgets: [{ id: 1, usd: 0.25 }] });
+        expect((yield* kids.agents)[0]).toMatchObject({
+          budget_usd: 0.25,
+          status: { state: "completed", output: "more" },
+        });
+        expect((yield* Effect.flip(kids.events(1))).message).toContain("no subagent events");
+        expect((yield* Effect.flip(kids.setBudget(9, 1))).message).toContain("unknown agent_id");
+      }).pipe(Effect.provide(live));
+    },
+    { timeout: 30000 },
+  );
+
+  test.effect("deleting a sandbox blocks only another open of that session", () =>
+    Effect.gen(function* () {
+      const removing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const sandboxes = Layer.succeed(AI.Sandboxes, {
+        open: () => Effect.die("No sandbox tools"),
+        suspend: () => Effect.void,
+        remove: () =>
+          Effect.andThen(Deferred.succeed(removing, undefined), Deferred.await(release)),
+      });
+      const live = Layer.mergeAll(
+        HarnessLive,
+        RuntimeContext.phantom,
+        cannedLive(Effect.void),
+      ).pipe(Layer.provideMerge(Layer.merge(SqliteStorage(":memory:"), sandboxes)));
+      yield* Effect.gen(function* () {
+        const harness = yield* Harness({ models: [Canned] });
+        const previous = harness.session("old");
+        yield* previous.open();
+        const deleting = yield* previous.delete.pipe(Effect.forkChild);
+        yield* Deferred.await(removing);
+        const waiting = yield* previous.open().pipe(Effect.forkChild);
+        yield* harness
+          .session("new")
+          .open()
+          .pipe(Effect.timeout("2 seconds"), Effect.ensuring(Deferred.succeed(release, undefined)));
+        yield* Fiber.join(deleting);
+        yield* Fiber.join(waiting);
+      }).pipe(Effect.provide(live));
+    }).pipe(Effect.timeout("7 seconds")),
+  );
+});

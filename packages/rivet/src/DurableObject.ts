@@ -13,9 +13,8 @@ import * as Provider from "alchemy/Provider";
 import type { Resource } from "alchemy/Resource";
 import { makeFetchRpcStub, type RpcCallError } from "alchemy/Rpc";
 import { createHostRuntimeContext, type HostRuntimeContext } from "alchemy/Runtime/Process";
-import { packEnvValueKeepRedacted, RuntimeContext, sanitizeKey } from "alchemy/RuntimeContext";
+import { RuntimeContext, sanitizeKey } from "alchemy/RuntimeContext";
 import type { Self } from "alchemy/Self";
-import { reveal } from "alchemy/Util/Redaction";
 import type * as ConfigError from "effect/Config";
 import * as Config from "effect/Config";
 import type * as Context from "effect/Context";
@@ -434,14 +433,6 @@ const createRuntimeContext = (id: string): DurableObjectRuntimeContext => {
   const ctx: DurableObjectRuntimeContext = {
     ...base,
     Type: DurableObjectTypeId,
-    // A Redacted the class reads stays Redacted in the pool's env, so a host
-    // that keeps secrets apart (a Kubernetes Secret, Secret Manager) can.
-    set: (bindingId: string, output: Output.Output) =>
-      Effect.sync(() => {
-        const key = bindingId.replaceAll(/[^a-zA-Z0-9]/g, "_");
-        base.env[key] = output.pipe(Output.map(packEnvValueKeepRedacted));
-        return key;
-      }),
     // The class phase returns the instance constructor rather than a
     // handler shape: always hand it to `serve`.
     alwaysServe: true,
@@ -806,12 +797,12 @@ const namespaceOf = (name: string, declaration: Effect.Effect<DurableObject, nev
           Output.isOutput(value) ? value : Output.literal(value),
         )
         .pipe(Effect.flatMap((bound) => ctx.get<T>(bound)));
-    const token = yield* bind<Redacted.Redacted<string> | string>("TOKEN", object?.token);
+    const token = yield* bind<Redacted.Redacted<string>>("TOKEN", object?.token);
     return makeNamespace(name, {
       endpoint: (yield* bind<string>("ENDPOINT", object?.endpoint)) ?? "",
       namespace: (yield* bind<string>("NAMESPACE", object?.namespace)) ?? "",
       pool: (yield* bind<string>("POOL", object?.pool)) ?? "",
-      token: token === undefined ? "" : reveal(token),
+      token: token === undefined ? "" : Redacted.value(token),
     });
   });
 

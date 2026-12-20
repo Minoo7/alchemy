@@ -1,3 +1,4 @@
+export * as Api from "@distilled.cloud/nanocode";
 export { open, controls, Storage } from "./Runtime.ts";
 export {
   AgentRuntime,
@@ -14,7 +15,14 @@ export {
   Workspace,
 } from "nanocode-ts";
 export { CodingTools } from "./CodingTools.ts";
-export { HarnessLive, harness, type HarnessOptions } from "./Harness.ts";
+export type {
+  AzureResponses,
+  BedrockMessages,
+  Egress,
+  IdentityEgress,
+  KeyedEgress,
+} from "./Egress.ts";
+export { HarnessLive, harness, type HarnessOptions, type Attachment } from "./Harness.ts";
 export {
   currentSession,
   configuredModel,
@@ -26,7 +34,21 @@ export {
 export type { SessionMetric } from "./internal/telemetry.ts";
 export { mcpHttp } from "./McpHttp.ts";
 
-export { Harness, type StandaloneSession } from "./Standalone.ts";
+export { Harness, type MessageOptions, type StandaloneSession } from "./Standalone.ts";
 export { Models, type CatalogModel } from "./Models.ts";
-export { subagents } from "./Subagents.ts";
-export { AuthorizationError, ModelUnavailable, RecoveryError, StorageError } from "./Errors.ts";
+export {
+  subagents,
+  SubagentsTypeId,
+  type AgentsPageOptions,
+  type ManagesSubagents,
+  type SubagentEventsOptions,
+  type Subagents,
+} from "./Subagents.ts";
+export {
+  AuthorizationError,
+  ModelUnavailable,
+  RecoveryError,
+  StorageError,
+  UnsupportedAttachment,
+} from "./Errors.ts";
+export { ConfigurationError } from "./ConfigurationError.ts";

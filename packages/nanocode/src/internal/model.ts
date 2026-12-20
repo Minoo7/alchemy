@@ -1,16 +1,24 @@
 import type { Stored } from "@alchemy.run/ai/Middleware";
 import type { ModelService } from "@alchemy.run/ai/Model";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { LanguageModel, type Prompt, Tool, type Toolkit } from "effect/ai";
+import { AiError, LanguageModel, type Prompt, Tool, type Toolkit } from "effect/ai";
+import * as Cause from "effect/Cause";
 import { SecureRandom } from "effect/crypto";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import { type ConvertPdf, PdfConversionError, type PdfPages } from "./pdfPages.ts";
 
 type Block =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
+  | {
+      type: "document";
+      source: { type: "base64"; media_type: string; data: string };
+      title?: string | null;
+    }
   | { type: "tool_use"; id: string; name: string; input: unknown }
   | { type: "tool_result"; tool_use_id: string; content: string | Block[]; is_error?: boolean };
 interface RequestBody {
@@ -25,71 +33,142 @@ const text = (content: string | Block[]) =>
     ? content
     : content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
 
-function promptOf(request: RequestBody, images: boolean) {
-  const messages: Prompt.MessageEncoded[] = [];
-  const names = new Map<string, string>();
-  if (request.system) messages.push({ role: "system", content: text(request.system) });
-  for (const { role, content } of request.messages) {
-    if (role === "system") {
-      messages.push({ role, content: text(content) });
-      continue;
-    }
-    if (typeof content === "string") {
-      messages.push({ role, content });
-      continue;
-    }
-    if (role === "assistant") {
-      const parts: Prompt.AssistantMessagePartEncoded[] = [];
+interface Accepts {
+  readonly images: boolean;
+  readonly pdfs: boolean;
+}
+
+const noImages = "[Image omitted. This model does not accept images.]";
+
+const unconverted: ConvertPdf = () =>
+  Effect.fail(new PdfConversionError({ message: "no PDF converter is bound to this agent" }));
+
+/** A PDF for a model without `pdfs`: each page's text, and its image when the model takes images. */
+const pdfParts = (
+  name: string,
+  { pageCount, pages }: PdfPages,
+): Prompt.UserMessagePartEncoded[] => [
+  {
+    type: "text",
+    text:
+      `[${name}: ${pageCount} pages. This model does not accept PDFs, so ` +
+      (pages.some((page) => page.image)
+        ? "each page follows as text and an image."
+        : "the text of each page follows.") +
+      "]",
+  },
+  ...pages.flatMap(({ text, image }, index): Prompt.UserMessagePartEncoded[] => [
+    { type: "text", text: `--- Page ${index + 1} ---\n${text.trim() || "(no text)"}` },
+    ...(image ? [{ type: "file" as const, mediaType: "image/png", data: image }] : []),
+  ]),
+  ...(pages.length < pageCount
+    ? [{ type: "text" as const, text: `[Pages ${pages.length + 1} to ${pageCount} omitted.]` }]
+    : []),
+];
+
+const promptOf = (request: RequestBody, accepts: Accepts, convert: ConvertPdf) =>
+  Effect.gen(function* () {
+    const messages: Prompt.MessageEncoded[] = [];
+    const names = new Map<string, string>();
+    if (request.system) messages.push({ role: "system", content: text(request.system) });
+    for (const { role, content } of request.messages) {
+      if (role === "system") {
+        messages.push({ role, content: text(content) });
+        continue;
+      }
+      if (typeof content === "string") {
+        messages.push({ role, content });
+        continue;
+      }
+      if (role === "assistant") {
+        const parts: Prompt.AssistantMessagePartEncoded[] = [];
+        for (const block of content) {
+          if (block.type === "text") parts.push(block);
+          if (block.type === "thinking") parts.push({ type: "reasoning", text: block.thinking });
+          if (block.type === "tool_use") {
+            names.set(block.id, block.name);
+            parts.push({ type: "tool-call", id: block.id, name: block.name, params: block.input });
+          }
+        }
+        if (parts.length) messages.push({ role, content: parts });
+        continue;
+      }
+      const parts: Prompt.UserMessagePartEncoded[] = [];
+      const attach = (block: Block) =>
+        Effect.gen(function* () {
+          if (block.type !== "image" && block.type !== "document") return;
+          const { media_type, data } = block.source;
+          if (block.type === "image" ? accepts.images : accepts.pdfs) {
+            const fileName = (block.type === "document" && block.title) || undefined;
+            parts.push({ type: "file", mediaType: media_type, data, fileName });
+          } else if (block.type === "image") parts.push({ type: "text", text: noImages });
+          else
+            parts.push(
+              ...(yield* convert(data, accepts.images).pipe(
+                Effect.map((pages) => pdfParts(block.title || "PDF", pages)),
+                Effect.catchTag("PdfConversionError", ({ message }) =>
+                  Effect.succeed<Prompt.UserMessagePartEncoded[]>([
+                    {
+                      type: "text",
+                      text: `[PDF omitted. This model does not accept PDFs: ${message}.]`,
+                    },
+                  ]),
+                ),
+              )),
+            );
+        });
       for (const block of content) {
         if (block.type === "text") parts.push(block);
-        if (block.type === "thinking") parts.push({ type: "reasoning", text: block.thinking });
-        if (block.type === "tool_use") {
-          names.set(block.id, block.name);
-          parts.push({ type: "tool-call", id: block.id, name: block.name, params: block.input });
+        yield* attach(block);
+        if (block.type === "tool_result") {
+          if (Array.isArray(block.content)) yield* Effect.forEach(block.content, attach);
+          messages.push({
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                id: block.tool_use_id,
+                name: names.get(block.tool_use_id) ?? "tool",
+                result: text(block.content),
+                isFailure: block.is_error ?? false,
+              },
+            ],
+          });
         }
       }
       if (parts.length) messages.push({ role, content: parts });
-      continue;
     }
-    const parts: Prompt.UserMessagePartEncoded[] = [];
-    const attach = (block: Block) => {
-      if (block.type !== "image") return;
-      const { media_type, data } = block.source;
-      parts.push(
-        images
-          ? { type: "file", mediaType: media_type, data }
-          : { type: "text", text: "[Image omitted. This model does not accept images.]" },
-      );
-    };
-    for (const block of content) {
-      if (block.type === "text") parts.push(block);
-      if (block.type === "image") attach(block);
-      if (block.type === "tool_result") {
-        if (Array.isArray(block.content)) block.content.forEach(attach);
-        messages.push({
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              id: block.tool_use_id,
-              name: names.get(block.tool_use_id) ?? "tool",
-              result: text(block.content),
-              isFailure: block.is_error ?? false,
-            },
-          ],
-        });
-      }
-    }
-    if (parts.length) messages.push({ role, content: parts });
-  }
-  return messages;
-}
+    return messages;
+  });
+
+/**
+ * The Anthropic stream error a failed model call ends its turn with. Nanocode retries
+ * the retryable kinds and fails the turn on `invalid_request_error`, so only a failure
+ * the model provider marks retryable is retried.
+ */
+const streamError = (error: unknown) => {
+  const reason = AiError.isAiError(error)
+    ? error.reason
+    : AiError.isAiErrorReason(error)
+      ? error
+      : undefined;
+  return {
+    type:
+      reason?._tag === "RateLimitError"
+        ? "rate_limit_error"
+        : reason?.isRetryable
+          ? "api_error"
+          : "invalid_request_error",
+    message: error instanceof Error ? error.message : String(error),
+  };
+};
 
 export const messagesStream = (
   model: ModelService,
   acting: Stored | undefined,
   request: RequestBody,
   signal: AbortSignal,
+  convert: ConvertPdf = unconverted,
 ) =>
   Effect.gen(function* () {
     if (signal.aborted) return yield* Effect.interrupt;
@@ -105,12 +184,21 @@ export const messagesStream = (
                 "event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n",
               ),
             );
-          const finish = yield* writeMessages(emit, request, model.options.images === true).pipe(
+          const accepts = {
+            images: model.options.images === true,
+            pdfs: model.options.pdfs === true,
+          };
+          const exit = yield* writeMessages(emit, request, accepts, convert).pipe(
             Effect.provide(model.languageModel),
             model.round(acting),
+            Effect.exit,
           );
-          yield* emit("message_delta", finish);
-          yield* emit("message_stop");
+          if (Exit.isSuccess(exit)) {
+            yield* emit("message_delta", exit.value);
+            yield* emit("message_stop");
+          } else if (Cause.hasInterruptsOnly(exit.cause))
+            return yield* Effect.failCause(exit.cause);
+          else yield* emit("error", { error: exit.cause.pipe(Cause.squash, streamError) });
           yield* Queue.end(queue);
         }),
       { bufferSize: 1 },
@@ -120,20 +208,22 @@ export const messagesStream = (
     });
   });
 
+/** A Nanocode tool, offered to the model without a strict schema: Nanocode's tool schemas
+ * leave optional properties out of `required`, which a strict OpenAI function refuses. */
+const tool = ({ name, description, input_schema }: NonNullable<RequestBody["tools"]>[number]) =>
+  Tool.dynamic(name, { description, parameters: input_schema }).annotate(Tool.Strict, false);
+
 const writeMessages = (
   emit: (type: string, data: object) => Effect.Effect<boolean>,
   request: RequestBody,
-  images: boolean,
+  accepts: Accepts,
+  convert: ConvertPdf,
 ) =>
   Effect.gen(function* () {
+    const prompt = yield* promptOf(request, accepts, convert);
     const lm = yield* LanguageModel.LanguageModel;
-    const toolkit: Toolkit.WithHandler<Record<string, ReturnType<typeof Tool.dynamic>>> = {
-      tools: Object.fromEntries(
-        (request.tools ?? []).map((t) => [
-          t.name,
-          Tool.dynamic(t.name, { description: t.description, parameters: t.input_schema }),
-        ]),
-      ),
+    const toolkit: Toolkit.WithHandler<Record<string, ReturnType<typeof tool>>> = {
+      tools: Object.fromEntries((request.tools ?? []).map((t) => [t.name, tool(t)])),
       handle: () => Effect.die("Nanocode executes tools"),
     };
     yield* emit("message_start", {
@@ -159,7 +249,7 @@ const writeMessages = (
     });
     yield* lm
       .streamText({
-        prompt: promptOf(request, images),
+        prompt,
         toolkit,
         disableToolCallResolution: true,
         toolCallValidation: "deferred",

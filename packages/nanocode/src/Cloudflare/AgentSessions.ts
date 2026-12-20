@@ -1,32 +1,50 @@
-import { isCodeMode, type CodeModeGroup } from "@alchemy.run/ai/CodeMode";
+import type { CodeModeGroup } from "@alchemy.run/ai/CodeMode";
 import { CodingTools } from "@alchemy.run/ai/CodingTools";
+import type { Harness } from "@alchemy.run/ai/Harness";
+import { isMcpServer, type AnyMcpServer } from "@alchemy.run/ai/McpServer";
 import type { Checks } from "@alchemy.run/ai/Middleware";
-import { isModel, type AnyModel } from "@alchemy.run/ai/Model";
-import { Self, type Acts, type ProcessLayer, type Requires } from "@alchemy.run/ai/Process";
+import { isModel, type AnyModel, type ModelClass } from "@alchemy.run/ai/Model";
+import {
+  Self,
+  processReferences,
+  prepareRemote,
+  type Acts,
+  type DefaultModel,
+  type ProcessLayer,
+  type Requires,
+} from "@alchemy.run/ai/Process";
 import type { Sandboxes } from "@alchemy.run/ai/Sandbox";
-import { isTool, isToolGroup, isToolTag, type AnyTool, type ToolGroup } from "@alchemy.run/ai/Tool";
+import { isTool, isToolTag, type ToolGroup } from "@alchemy.run/ai/Tool";
+import type { Providers } from "@alchemy.run/cloudflare/Providers";
 import type { Worker, WorkerEnvironment } from "@alchemy.run/cloudflare/Workers/Worker";
 import type { PlatformServices } from "alchemy/Platform";
 import { sanitizeKey } from "alchemy/RuntimeContext";
 import type { ConfigError } from "effect/Config";
-import type * as Layer from "effect/Layer";
+import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import type { Contracts } from "nanocode-ts";
+import { ConfigurationError } from "../ConfigurationError.ts";
+import { Actor, type DeclaredProcess, wireModel } from "../internal/declaredProcess.ts";
+import { hostTools, mixedTools } from "../internal/hostTools.ts";
 import { Agent, type AgentProps } from "./Agent.ts";
-import { ToolWorker } from "./ToolWorker.ts";
+import { declareToolWorker, type ToolWorker, type Recover } from "./ToolWorker.ts";
 
 type Deployment<T> = T extends unknown
   ? Omit<T, "model" | "models" | "provider" | "instructions" | "tools">
   : never;
 
-type Needed<T> = T extends AnyModel
-  ? Checks<T["middleware"]>
-  : T extends ToolGroup<infer Nested> | CodeModeGroup<infer Nested>
-    ? Needed<Nested[number]>
-    : T extends AnyTool
-      ? Exclude<Requires<T>, Sandboxes>
+type Needed<T, P> = T extends AnyMcpServer
+  ? never
+  : T extends ModelClass<infer Service, any, infer Ms>
+    ? P extends "effect"
+      ? Service
+      : Checks<Ms>
+    : T extends ToolGroup<infer Nested> | CodeModeGroup<infer Nested>
+      ? Needed<Nested[number], P>
       : T extends () => infer Ref
-        ? Needed<Ref>
-        : never;
+        ? Needed<Ref, P>
+        : Exclude<Requires<T>, Harness | DefaultModel | Sandboxes | Requires<typeof CodingTools>>;
 
 export type AgentSessions<Service, As = never> = ToolWorker & {
   readonly agent: ReturnType<typeof Agent<As>>;
@@ -35,10 +53,14 @@ export type AgentSessions<Service, As = never> = ToolWorker & {
   ) => Layer.Layer<Service, ConfigError, WorkerEnvironment | Worker>;
 };
 
+type Host = Worker | WorkerEnvironment | PlatformServices;
+
 /**
  * Deploy a process declaration on a native agent. Export the result as the
  * default of its own Worker module. Yield its `.agent` in the stack and
  * provide `.sessions()` to the Worker that uses the process.
+ * Choose `provider: "effect"` to run the supplied AI.Model layers in the
+ * private Worker. Supply `sandboxes` for a process that mentions a grant.
  */
 export function AgentSessions<
   Service,
@@ -46,69 +68,110 @@ export function AgentSessions<
   As,
   Refs extends readonly unknown[],
   M extends AnyModel,
+  P extends Contracts.ModelProvider | "effect",
 >(
   id: string,
   layer: ProcessLayer<Service, Name, As, Refs>,
   options: Deployment<AgentProps> & {
     main: string;
-    provider: Contracts.ModelProvider;
+    provider: P;
     model: M & ([Exclude<Acts<M>, As>] extends [never] ? unknown : never);
+    sandboxes?: Layer.Layer<Sandboxes, never, Host>;
+    recover?: Recover<unknown>;
+    /**
+     * The `PdfPages` converter. With it, an Effect model without `pdfs`
+     * reads a PDF as page text and page images instead of a notice.
+     */
+    pdfPages?: Worker | Effect.Effect<Worker, never, Providers>;
   },
-  live: Layer.Layer<
-    Needed<Refs[number]> | Checks<M["middleware"]>,
-    never,
-    Worker | WorkerEnvironment | PlatformServices | Sandboxes
-  >,
+  live: Layer.Layer<Needed<Refs[number] | M, NoInfer<P>>, never, Host | Sandboxes>,
 ): AgentSessions<Service, As> {
-  const { main, model, ...props } = options;
+  const { main, model, provider, sandboxes, recover, pdfPages, ...props } = options;
+  const effectModels = provider === "effect";
+  if (effectModels && (props.egress || props.gateway))
+    throw new ConfigurationError({ message: "Effect models supply their own egress" });
+  if (pdfPages && !effectModels)
+    throw new ConfigurationError({ message: "PdfPages converts PDFs for Effect models only" });
   const models = new Map<string, AnyModel>([[model.modelName, model]]);
-  const tools = new Set<AnyTool>();
-  const coding = new Set<unknown>();
-  let codeMode = false;
-  const mention = (ref: unknown): string => {
-    if (typeof ref === "string" || typeof ref === "number") return String(ref);
-    if (ref === Self) return layer.process.processName;
-    if (isModel(ref)) {
-      if (models.has(ref.modelName) && models.get(ref.modelName) !== ref)
-        throw new Error("Conflicting Nanocode model declarations for " + ref.modelName);
-      models.set(ref.modelName, ref);
-      return "`" + ref.modelName + "`";
+  const refs = Array.from(processReferences(layer.definition), ({ ref }) => ref);
+  const { listed, codeMode, mixed } = hostTools(refs);
+  if (mixed) throw new ConfigurationError({ message: mixedTools });
+  const coding = CodingTools.tools.filter((tag) => listed.has(tag));
+  const self = layer.definition.refs.includes(Self);
+  const mcp = Object.keys(props.mcp ?? {});
+  const unused = new Set(mcp);
+  for (const ref of listed) {
+    if (isMcpServer(ref)) {
+      if (!mcp.includes(ref.serverName))
+        throw new ConfigurationError({
+          message: "Bind a private MCP Worker for " + ref.serverName,
+        });
+      unused.delete(ref.serverName);
     }
-    if (isCodeMode(ref)) codeMode = true;
-    if (isToolGroup(ref) || isCodeMode(ref)) return ref.tools.map(mention).join(", ");
-    if (isToolTag(ref) && CodingTools.tools.some((tag) => tag === ref)) {
-      coding.add(ref);
-      return "`" + ref.toolName + "`";
-    }
-    if (!isTool(ref))
-      throw new Error("Unsupported Nanocode process mention in " + layer.process.processName);
-    tools.add(ref);
-    return "`" + ref.toolName + "`";
-  };
-  const instructions = layer.render(mention);
-  if (coding.size && (coding.size !== CodingTools.tools.length || options.workspace === false))
-    throw new Error(
-      "Nanocode workspace access requires the full AI.CodingTools group and an enabled workspace",
+    if (!isModel(ref)) continue;
+    if (models.has(ref.modelName) && models.get(ref.modelName) !== ref)
+      throw new ConfigurationError({
+        message: "Conflicting Nanocode model declarations for " + ref.modelName,
+      });
+    models.set(ref.modelName, ref);
+  }
+  if (unused.size)
+    throw new ConfigurationError({ message: "Undeclared MCP server: " + [...unused].join(", ") });
+  if (self && props.authority)
+    throw new ConfigurationError({ message: "Self needs a token-backed Split process" });
+  if (sandboxes && props.workspace)
+    throw new ConfigurationError({ message: "Choose one sandbox for the process" });
+  if (coding.length && !sandboxes && props.workspace === false)
+    throw new ConfigurationError({
+      message: "AI.CodingTools requires an enabled workspace or external sandboxes",
+    });
+  const nativeWorkspace =
+    !sandboxes &&
+    (coding.length === CodingTools.tools.length || (!coding.length && !!props.workspace));
+  const prepare = Effect.gen(function* () {
+    const client = self ? yield* layer.process : undefined;
+    return yield* prepareRemote(
+      layer,
+      model,
+      Effect.map(Actor, (as) => as ?? {}),
+      {
+        toolName: (tool) => {
+          if (isTool(tool) || isToolTag(tool)) return tool.toolName;
+          throw new ConfigurationError({ message: "Unsupported Nanocode process tool" });
+        },
+      },
+      client,
     );
-  const declaration = {
+  });
+  const declaration: DeclaredProcess = {
     name: layer.process.processName,
     actorKeys: layer.actorKeys,
     binding: sanitizeKey("NANOCODE_STATE_" + id),
+    mcp,
     models: [...models.values()],
+    nativeWorkspace,
+    codeMode,
+    externalSandbox: !!sandboxes,
+    effectModels,
+    prepare: (context) => Effect.provideContext(prepare, context as Context.Context<unknown>),
   };
-  const worker = ToolWorker(id + "Tools", { main, tools: [...tools], declaration }, live);
-  const agent = Agent<As>(id, {
+  const sessions = (options?: Parameters<typeof agent.sessions>[1]) =>
+    agent.sessions(layer.process, options);
+  const clients = self ? Layer.suspend(() => sessions().pipe(Layer.orDie)) : Layer.empty;
+  const worker = declareToolWorker(
+    id + "Tools",
+    [],
+    { main, declaration, sandboxes, recover, pdfPages },
+    Layer.merge(live, clients),
+  );
+  const agent: ReturnType<typeof Agent<As>> = Agent<As>(id, {
     ...props,
-    model: model.modelName,
-    models: [...models.keys()],
-    instructions,
-    workspace: props.workspace ?? coding.size > 0,
+    provider: provider === "effect" ? "claude" : provider,
+    model: wireModel(model, effectModels),
+    models: declaration.models.map((tag) => wireModel(tag, effectModels)),
+    workspace: props.workspace ?? (!sandboxes && coding.length > 0),
     workerLoader: props.workerLoader ?? codeMode,
     tools: worker,
   });
-  return Object.assign(worker, {
-    agent,
-    sessions: (options?: Parameters<typeof agent.sessions>[1]) =>
-      agent.sessions(layer.process, options),
-  });
+  return Object.assign(worker, { agent, sessions });
 }

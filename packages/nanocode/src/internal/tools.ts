@@ -1,35 +1,45 @@
-import { isCodeMode } from "@alchemy.run/ai/CodeMode";
 import { CodingTools } from "@alchemy.run/ai/CodingTools";
 import { grantsOf, type SessionGrants } from "@alchemy.run/ai/Harness";
 import { isMcpServer } from "@alchemy.run/ai/McpServer";
-import { Sandbox, SandboxError, sandboxOf, granting, Sandboxes } from "@alchemy.run/ai/Sandbox";
+import { Sandbox, Sandboxes } from "@alchemy.run/ai/Sandbox";
 import { CodingTools as SandboxCodingTools } from "@alchemy.run/ai/SandboxCodingTools";
 import type { ThreadStateStore } from "@alchemy.run/ai/ThreadState";
-import {
-  isTool,
-  isToolGroup,
-  isToolTag,
-  ToolCall,
-  type ToolSpec,
-  type ToolHandler,
-  type ToolTagService,
-  parametersJsonSchema,
-  callTool,
-} from "@alchemy.run/ai/Tool";
+import { isTool, isToolTag, ToolCall, type ToolTagService, callTool } from "@alchemy.run/ai/Tool";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import { bytesToBase64 } from "alchemy/Util/base64";
-import { McpClient } from "effect/ai";
+import { McpClient, type McpSchema } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 import type { Contracts } from "nanocode-ts";
 import { failure } from "../Runtime.ts";
+import { describe, hostTools, mixedTools, resolveHostTool } from "./hostTools.ts";
+import { sessionSandbox } from "./sessionSandbox.ts";
 import { workspaceHost } from "./workspace.ts";
 
 type Content =
   | { type: "input_text"; text: string }
-  | { type: "input_image"; image_url: string; detail: "auto" };
+  | { type: "input_image"; image_url: string; detail: "auto" }
+  | { type: "input_file"; file_data: string; filename: string };
+
+type Block = McpSchema.CallToolResult["content"][number];
+const dataUrl = (type: string, data: Uint8Array) =>
+  "data:" + type + ";base64," + bytesToBase64(data);
+const contentOf = (block: Block): Content => {
+  if (block.type === "image")
+    return { type: "input_image", image_url: dataUrl(block.mimeType, block.data), detail: "auto" };
+  if (block.type === "resource" && "blob" in block.resource) {
+    const { uri, mimeType, blob } = block.resource;
+    if (mimeType === "application/pdf")
+      return {
+        type: "input_file",
+        file_data: dataUrl(mimeType, blob),
+        filename: uri.slice(uri.lastIndexOf("/") + 1) || "document.pdf",
+      };
+  }
+  return { type: "input_text", text: block.type === "text" ? block.text : JSON.stringify(block) };
+};
 
 interface ToolOutput {
   text: string;
@@ -68,18 +78,7 @@ const resolve = Effect.fn(function* (
               tool: t,
               arguments: input as Record<string, unknown>,
             });
-            const content = result.content.map((block): Content =>
-              block.type === "image"
-                ? {
-                    type: "input_image",
-                    image_url: "data:" + block.mimeType + ";base64," + bytesToBase64(block.data),
-                    detail: "auto",
-                  }
-                : {
-                    type: "input_text",
-                    text: block.type === "text" ? block.text : JSON.stringify(block),
-                  },
-            );
+            const content = result.content.map(contentOf);
             const structured = result.structuredContent;
             const text =
               content
@@ -94,31 +93,11 @@ const resolve = Effect.fn(function* (
       };
     });
   }
-  let spec: ToolSpec;
-  let handler: ToolHandler<ToolSpec>;
-  if (isToolTag(ref)) {
-    const impl = yield* Effect.service(ref as unknown as Context.Key<never, ToolTagService>);
-    if (impl.kind === "native") {
-      return yield* failure("Cannot use " + impl.engine + " tool " + ref.toolName + " on Nanocode");
-    }
-    ({ spec, handler } = impl);
-  } else if (isTool(ref)) {
-    spec = ref.spec;
-    handler =
-      "handler" in ref
-        ? ref.handler
-        : yield* (
-            ref.impl ?? Effect.service(ref as unknown as Context.Key<never, ToolHandler<ToolSpec>>)
-          );
-  } else return yield* failure("Unsupported Nanocode tool");
+  if (!isToolTag(ref) && !isTool(ref)) return yield* failure("Unsupported Nanocode tool");
+  const { spec, handler } = yield* resolveHostTool(ref);
   return [
     {
-      spec: {
-        name: ref.toolName,
-        description: spec.description,
-        parameters: { ...parametersJsonSchema(spec) },
-        effect: spec.replay === "safe" ? "idempotent" : "external",
-      },
+      spec: describe(ref.toolName, spec),
       call: (input, callId) =>
         Effect.gen(function* () {
           const call = callTool(spec, handler, input).pipe(
@@ -142,32 +121,9 @@ export const toolset = Effect.fn(function* (
   cwd: string | undefined,
 ) {
   const context = yield* Effect.context<RuntimeContext | ThreadStateStore>();
-  const open = yield* Effect.cached(
-    Effect.gen(function* () {
-      if (!sandboxes) return yield* Effect.fail("Provide AI.Sandboxes to use this tool");
-      return sandboxOf(yield* sandboxes.open(key));
-    }).pipe(
-      Effect.provideContext(context),
-      Effect.mapError(
-        (cause) => new SandboxError({ operation: "open", code: "unknown", message: String(cause) }),
-      ),
-    ),
-  );
-  const sandbox = granting(
-    {
-      exec: (cmd, options) => Effect.flatMap(open, (s) => s.exec(cmd, options)),
-      readFile: (path) => Effect.flatMap(open, (s) => s.readFile(path)),
-      readTextFile: (path) => Effect.flatMap(open, (s) => s.readTextFile(path)),
-      writeFile: (path, data) => Effect.flatMap(open, (s) => s.writeFile(path, data)),
-    },
-    grantsOf(grants, session),
-  );
-  let codeMode = false;
-  const flatten = (ref: unknown): unknown[] => {
-    if (isCodeMode(ref)) codeMode = true;
-    return isToolGroup(ref) || isCodeMode(ref) ? ref.tools.flatMap(flatten) : [ref];
-  };
-  const listed = new Set(refs.flatMap(flatten));
+  const sandbox = yield* sessionSandbox(sandboxes, key, grantsOf(grants, session));
+  const { listed, codeMode, mixed } = hostTools(refs);
+  if (mixed) return yield* failure(mixedTools);
   const coding = CodingTools.tools.filter((tag) => listed.has(tag));
   const native = coding.filter((tag: Context.Key<unknown, ToolTagService>) => {
     const impl = Context.getUnsafe(context, tag);

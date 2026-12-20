@@ -1,6 +1,10 @@
 import * as AI from "@alchemy.run/ai";
 import {
   CodingTools,
+  Contracts,
+  Harness,
+  controls,
+  open,
   HarnessLive,
   harness,
   configuredModel,
@@ -10,11 +14,13 @@ import {
 import { SqliteStorage } from "@alchemy.run/nanocode/Bun";
 import { test, expect, describe } from "@alchemy.run/test";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { bytesToBase64 } from "alchemy/Util/base64";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
+import { report } from "./fixtures/Pdf.ts";
 
 class Direct extends AI.Model<Direct>()("direct") {}
 class Agent extends (AI.Process<Agent>()("Native", {
@@ -109,6 +115,57 @@ const gemini = [
 ];
 
 describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
+  test.effect("gate storage refuses queued edits and exports branch lineage without turns", () =>
+    Effect.gen(function* () {
+      const scope = "scope";
+      const source = Contracts.sessionUuid();
+      let submitted = "";
+      const runtime = yield* open(
+        {
+          scope,
+          session_id: source,
+          provider: "claude",
+          model: "claude-haiku-5-5",
+          endpoint: "https://api.anthropic.com",
+          subscription: false,
+          claude_orchestration: "direct",
+        },
+        {
+          dispatch: async (req) => {
+            submitted =
+              req.body instanceof Uint8Array
+                ? new TextDecoder().decode(req.body)
+                : await new Response(req.body).text();
+            return stream(claude);
+          },
+        },
+      );
+      const session = controls(runtime);
+      const input = { request_id: "queued", prompt: "queued-original-marker", metadata: {} };
+      yield* session.submit(scope, input);
+      const refusal = yield* Effect.flip(
+        session.replaceQueued(scope, input.request_id, "edit", "queued-replacement-marker"),
+      );
+      expect(refusal.message).toContain("a minimum write set session keeps no queued edits");
+      expect((yield* session.drive(input.request_id)).finished?.report.status).toBe("completed");
+      expect(submitted).toContain("queued-original-marker");
+      expect(submitted).not.toContain("queued-replacement-marker");
+      expect(yield* session.snapshot()).toEqual({ snapshot: true });
+      const exported = yield* session.exportBranch(source, "latest");
+      expect(exported.turns).toBe(0);
+      expect(exported.boundary.source_session_id).toBe(source);
+      const target = Contracts.sessionUuid();
+      let cursor = yield* session.importBranch(target, exported);
+      while (cursor) {
+        const page = yield* session.exportPage(source, exported, cursor, 65536);
+        cursor = yield* session.importPage(target, exported, page);
+      }
+      const branch = yield* session.publishBranch(target, exported);
+      expect(branch.record.session_id).toBe(target);
+      expect(branch.record.branch?.source_session_id).toBe(source);
+    }).pipe(Effect.scoped, Effect.provide(SqliteStorage(":memory:"))),
+  );
+
   test.effect("a workspace root cannot widen a process's read-only tool selection", () => {
     class Reader extends (AI.Process<Reader>()("Reader", {
       description: "Search the repository.",
@@ -135,13 +192,13 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
       code_mode: false,
       claude_orchestration: "direct",
       web_search: false,
-      apiKey: Redacted.make("test-key"),
+      egress: { type: "direct", apiKey: Redacted.make("test-key") },
       fetch: async (request) => {
-        const body = await request.json();
-        expect(body.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
-          "grep",
-          "read",
-        ]);
+        const body = (await request.json()) as {
+          tools: { name: string }[];
+          messages: unknown;
+        };
+        expect(body.tools.map((tool) => tool.name).sort()).toEqual(["grep", "read"]);
         if (++calls === 1) return stream(messages("read", { path: "README.md" }));
         result = JSON.stringify(body.messages);
         return stream(claude);
@@ -161,13 +218,140 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
       ),
     );
   });
+  const workspaceModel = (written: Map<string, Uint8Array>, bodies: string[]) =>
+    Layer.mergeAll(
+      nativeModel(Direct, {
+        provider: "claude",
+        model: "claude-haiku-5-5",
+        workspace: "/workspace",
+        code_mode: false,
+        claude_orchestration: "direct",
+        web_search: false,
+        egress: { type: "direct", apiKey: Redacted.make("test-key") },
+        fetch: async (request) => {
+          bodies.push(await request.text());
+          return stream(claude);
+        },
+      }),
+      Layer.succeed(AI.Sandboxes, {
+        open: () =>
+          Effect.succeed({
+            exec: () => Effect.die("Unexpected shell command"),
+            start: () => Effect.die("Unexpected background command"),
+            files: {
+              read: () => Effect.die("Unexpected read"),
+              write: (path, data) =>
+                Effect.sync(() => {
+                  written.set(
+                    path,
+                    typeof data === "string" ? new TextEncoder().encode(data) : data,
+                  );
+                }),
+            },
+          }),
+        suspend: () => Effect.void,
+        remove: () => Effect.void,
+      }),
+      SqliteStorage(":memory:"),
+    );
+  test.effect("a native model gets an attached PDF whole, as a document", () => {
+    const written = new Map<string, Uint8Array>();
+    const bodies: string[] = [];
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Direct] })).session("pdf");
+      yield* session.prompt("Read the report.", {
+        attachments: [{ mediaType: "application/pdf", data: report, fileName: "q3 report.pdf" }],
+      });
+      expect([...written.keys()]).toEqual([]);
+      expect(bodies).toHaveLength(1);
+      const { messages } = JSON.parse(bodies[0]!) as {
+        messages: { content: string | { type: string; source?: unknown }[] }[];
+      };
+      const blocks = messages.flatMap(({ content }) =>
+        typeof content === "string" ? [] : content,
+      );
+      expect(blocks.filter((block) => block.type === "document")).toEqual([
+        expect.objectContaining({
+          source: { type: "base64", media_type: "application/pdf", data: bytesToBase64(report) },
+        }),
+      ]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
+          Layer.provideMerge(workspaceModel(written, bodies)),
+        ),
+      ),
+    );
+  });
+  test.effect("a PDF past Nanocode's prompt limits is read from the session workspace", () => {
+    const written = new Map<string, Uint8Array>();
+    const bodies: string[] = [];
+    const large = new Uint8Array(5 * 1024 * 1024 + 1);
+    large.set(report);
+    const small = (n: number) =>
+      ({ mediaType: "application/pdf", data: report, fileName: `part ${n}.pdf` }) as const;
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Direct] })).session("pdf");
+      yield* session.prompt("Read the reports.", {
+        attachments: [
+          { mediaType: "application/pdf", data: large, fileName: "large.pdf" },
+          ...[1, 2, 3, 4, 5].map(small),
+        ],
+      });
+      expect([...written.keys()]).toEqual([
+        "/workspace/uploads/large.pdf",
+        "/workspace/uploads/part_5.pdf",
+      ]);
+      expect(written.get("/workspace/uploads/large.pdf")).toEqual(large);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toContain("Attached: /workspace/uploads/large.pdf (application/pdf");
+      expect(bodies[0]).toContain("Attached: /workspace/uploads/part_5.pdf (application/pdf");
+      expect(bodies[0]!.split('"type":"document"')).toHaveLength(5);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
+          Layer.provideMerge(workspaceModel(written, bodies)),
+        ),
+      ),
+    );
+  });
+  test.effect("Antigravity without a workspace sends an attached PDF inline", () => {
+    const bodies: string[] = [];
+    const model = nativeModel(Direct, {
+      provider: "antigravity",
+      model: "gemini-3.1-flash-lite",
+      egress: { type: "direct", apiKey: Redacted.make("test-key") },
+      fetch: async (request) => {
+        bodies.push(await request.text());
+        return stream(gemini);
+      },
+    });
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Direct] })).session("inline");
+      yield* session.prompt("Read the report.", {
+        attachments: [{ mediaType: "application/pdf", data: report }],
+      });
+      const [request] = bodies.map(
+        (body) => JSON.parse(body) as { contents: { parts: { inlineData?: unknown }[] }[] },
+      );
+      expect(request!.contents[0]!.parts).toContainEqual({
+        inlineData: { mimeType: "application/pdf", data: bytesToBase64(report) },
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
+          Layer.provideMerge(Layer.mergeAll(model, SqliteStorage(":memory:"))),
+        ),
+      ),
+    );
+  });
   test.effect("Bedrock uses the regional Messages endpoint and only its configured key", () => {
     const requests: Request[] = [];
     const model = "us.anthropic.claude-sonnet-5-5";
     const live = configuredModel(Direct, {
       provider: "claude",
       model,
-      bedrockRegion: "us-east-1",
+      egress: { type: "bedrock", region: "us-east-1" },
       fetch: async (request) => {
         requests.push(request);
         return stream(claude);
@@ -202,6 +386,64 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
       ),
     );
   });
+  test.effect(
+    "Azure sends the Responses request to the account's deployment with its own key",
+    () => {
+      const requests: Request[] = [];
+      const live = configuredModel(Direct, {
+        provider: "codex",
+        model: "gpt-6.1-sol",
+        egress: {
+          type: "azure",
+          account: { customSubDomainName: "Acme-AI" },
+          deployment: { deploymentName: "chat" },
+        },
+        fetch: async (request) => {
+          requests.push(request);
+          return stream(codex);
+        },
+      });
+      return Effect.gen(function* () {
+        const session = (yield* Agent).get("azure");
+        expect((yield* session.prompt("hello")).text).toBe("Hello");
+        expect(requests).toHaveLength(1);
+        const request = requests[0]!;
+        expect(request.url).toBe("https://acme-ai.openai.azure.com/openai/v1/responses");
+        expect(request.headers.get("api-key")).toBe("azure-key");
+        expect(request.headers.has("authorization")).toBe(false);
+        expect(yield* Effect.promise(() => request.json())).toMatchObject({
+          model: "chat",
+          stream: true,
+        });
+        expect(() =>
+          nativeModel(Direct, {
+            provider: "claude",
+            model: "claude-sonnet-4-6",
+            egress: {
+              type: "azure",
+              account: { customSubDomainName: "acme-ai" },
+              deployment: { deploymentName: "chat" },
+              apiKey: Redacted.make("azure-key"),
+            },
+          }),
+        ).toThrow("Azure OpenAI requires a model on the Responses API");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(HarnessLive, AI.DefaultModel(Direct), RuntimeContext.phantom).pipe(
+            Layer.provideMerge(Layer.mergeAll(live, SqliteStorage(":memory:"))),
+          ),
+        ),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              AZURE_OPENAI_API_KEY: "azure-key",
+              OPENAI_API_KEY: "unrelated",
+            }),
+          ),
+        ),
+      );
+    },
+  );
   for (const [provider, model, origin, header, frames] of [
     ["claude", "claude-sonnet-4-6", "https://api.anthropic.com", "x-api-key", claude],
     ["pi", "claude-haiku-5-5", "https://api.anthropic.com", "x-api-key", claude],
@@ -222,7 +464,7 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
         const live = nativeModel(Direct, {
           provider,
           model,
-          apiKey: Redacted.make("test-key"),
+          egress: { type: "direct", apiKey: Redacted.make("test-key") },
           fetch: async (request) => {
             requests.push(request);
             body = await request.text();
@@ -276,6 +518,8 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
     "native MCP discovery and execution keep the server and model credentials separate",
     () => {
       const url = "https://catalog.example/mcp";
+      const catalogs = new Map<string, string>();
+      let identity: string | undefined;
       const methods: string[] = [];
       const metrics: SessionMetric[] = [];
       const tool = Promise.withResolvers<void>();
@@ -285,11 +529,28 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
         model: "claude-haiku-5-5",
         code_mode: false,
         claude_orchestration: "direct",
+        services: (session) => {
+          identity = session.name;
+          return {
+            mcp: {
+              store: {
+                get: async (key) => catalogs.get(key),
+                put: async (key, value) => {
+                  catalogs.set(key, value);
+                },
+              },
+            },
+          };
+        },
         mcp_servers: [{ name: "catalog", url, bearer_token: "catalog-key" }],
-        apiKey: Redacted.make("model-key"),
+        egress: { type: "direct", apiKey: Redacted.make("model-key") },
         fetch: async (request) => {
-          const body = await request.json();
           if (request.url === url) {
+            const body = (await request.json()) as {
+              id?: number | string;
+              method: string;
+              params: { protocolVersion: string };
+            };
             expect(request.headers.get("authorization")).toBe("Bearer catalog-key");
             expect(request.headers.has("x-api-key")).toBe(false);
             expect(request.redirect).toBe("manual");
@@ -317,6 +578,7 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
           }
           expect(request.headers.get("x-api-key")).toBe("model-key");
           expect(request.headers.has("authorization")).toBe(false);
+          const body = (await request.json()) as { tools: unknown; messages: unknown };
           const done = methods.includes("tools/call");
           if (done) expect(JSON.stringify(body.messages)).toContain("found-record");
           else
@@ -376,6 +638,8 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
         );
         expect(metrics.find((e) => e.type === "turn")?.firstTextMs).toBeDefined();
         expect(methods).toEqual(["initialize", "tools/list", "tools/call"]);
+        expect(identity).toContain("catalog");
+        expect([...catalogs.values()].some((value) => value.includes("lookup"))).toBe(true);
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {

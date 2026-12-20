@@ -1,14 +1,19 @@
+import { sameValue } from "alchemy/Util/equal";
 import { env, WorkerEntrypoint } from "cloudflare:workers";
 import { Contracts } from "nanocode-ts";
 import { type App, Forward, Gateway, Split } from "nanocode-ts/cloudflare";
 import type { Service } from "nanocode-ts/cloudflare/sandbox";
-import { active } from "../internal/authority.ts";
+import { active, post } from "../internal/authority.ts";
 import { blobs, type BlobEnv } from "../internal/blobs.ts";
 import { denyNetwork } from "../internal/denyNetwork.ts";
-import { authorize, bedrockEndpoint } from "../internal/endpoints.ts";
+import { declaredBackend, httpsOnly, outbound } from "../internal/endpoints.ts";
 import { guardEvents } from "../internal/guardEvents.ts";
 import { authenticate, hostTool, mcpServers, onTurnComplete } from "../internal/runnerServices.ts";
-import { sessionObject, sessionState, validOperation } from "../internal/sessionState.ts";
+import {
+  sessionObject,
+  type SessionStart as StartRequest,
+  validOperation,
+} from "../internal/sessionState.ts";
 import { childSequence } from "../internal/splitLog.ts";
 import type { AgentSettings } from "./Agent.ts";
 
@@ -21,6 +26,8 @@ type Env = App.Env &
     TURN_EVENTS?: App.PrivateBinding;
     SETTINGS: string;
     API_KEY?: string;
+    AZURE_OPENAI_SUBDOMAIN?: string;
+    AZURE_OPENAI_DEPLOYMENT?: string;
     AI?: Parameters<typeof Gateway.create>[0];
     GATEWAY_TOKEN?: string;
     GATEWAY_ID?: string;
@@ -38,27 +45,31 @@ function egress(bindings: Env): App.PrivateBinding {
   const wire = Contracts.wireProvider(settings.provider, settings.model);
   return Forward.create({
     async fetch(request) {
-      const url = new URL(request.url);
-      const allowed =
-        wire === "claude"
-          ? url.origin === "https://api.anthropic.com" && url.pathname === "/v1/messages"
-          : wire === "codex"
-            ? url.origin === "https://api.openai.com" && url.pathname === "/v1/responses"
-            : url.origin === "https://generativelanguage.googleapis.com" &&
-              /^\/v1(beta)?\/models\/[^/]+:(streamGenerateContent|generateContent)$/.test(
-                url.pathname,
-              );
-      if (!allowed || request.method !== "POST" || !bindings.API_KEY)
+      if (request.headers.get("upgrade") === "websocket") return httpsOnly();
+      if (request.method !== "POST" || !bindings.API_KEY || !request.body)
         return new Response(null, { status: 403 });
-      const headers = new Headers(request.headers);
-      authorize(headers, wire, bindings.API_KEY);
-      return fetch(settings.region ? bedrockEndpoint(settings.region) : url, {
-        method: "POST",
-        headers,
-        redirect: "manual",
+      // Resolved per request: a declared backend with a missing name refuses, and never falls back.
+      const backend = declaredBackend(
+        {
+          type: settings.backend ?? (settings.region ? "bedrock" : "direct"),
+          region: settings.region,
+        },
+        bindings,
+      );
+      const out = await outbound(wire, backend, bindings.API_KEY, {
+        url: new URL(request.url),
+        headers: request.headers,
         body: request.body,
-        signal: request.signal,
       });
+      if (!out) return new Response(null, { status: 403 });
+      return fetch(out.url, {
+        method: "POST",
+        headers: out.headers,
+        redirect: "manual",
+        body: out.body,
+        signal: request.signal,
+        duplex: "half",
+      } as RequestInit);
     },
   });
 }
@@ -94,14 +105,14 @@ export class SessionStart extends WorkerEntrypoint<Env> {
     const name = processSession(request);
     const principal = await authenticate(request, this.env);
     if (!name || !principal || principal.read_only) return new Response(null, { status: 403 });
-    const { actor, model } = (await request.json()) as {
-      actor: Record<string, unknown>;
-      model: string;
-    };
+    const { actor, model, check } = (await request.json()) as StartRequest;
     if (!settings.models.includes(model) || !actor || keys.some((k) => !Object.hasOwn(actor, k)))
       return new Response(null, { status: 400 });
     const stub = sessionObject(this.env.SESSIONS, principal.account, name);
-    const ok = await stub.alchemyStart(Object.fromEntries(keys.map((k) => [k, actor[k]])), model);
+    const selected = Object.fromEntries(keys.map((k) => [k, actor[k]]));
+    const ok = check
+      ? sameValue(await stub.alchemyActor(), selected)
+      : await stub.alchemyStart(selected, model);
     return new Response(null, { status: ok ? 204 : 403 });
   }
 }
@@ -116,63 +127,123 @@ async function started(bindings: Env, principal: App.Principal, name: string) {
 }
 
 type Runner = ReturnType<typeof Split.create<Env>>;
-const runner: Runner = Split.create<Env>({
-  hands: "attached",
-  async authenticate(request, bindings) {
-    const principal = await authenticate(request, bindings);
-    if (
-      principal &&
-      settings.process &&
-      !(await started(bindings, principal, processSession(request) ?? ""))
-    )
-      return null;
-    if (principal && bindings.stream) bindings.stream.principal = principal;
-    return principal;
-  },
-  egress: (bindings) => (settings.guardModels ? bindings.TOOLS! : egress(bindings)),
-  codeMode: { fetch: denyNetwork },
-  instructions: settings.instructions,
-  subagents: !!settings.subagents,
-  durableSubagents: children?.durable,
-  maxConcurrentSubagents: children?.concurrency,
-  subagentBudgets: children?.budgets,
-  active,
-  activeCacheMs: 0,
-  mcp: settings.mcp?.length ? mcpServers(settings.mcp) : undefined,
-  onTurnComplete: (env as Env).TURN_EVENTS ? onTurnComplete : undefined,
-  workspace: settings.workspace
-    ? {
-        cwd: settings.workspace.cwd,
-        maxFileBytes: settings.workspace.maxFileBytes,
-        sandbox: (bindings) => bindings.SANDBOX,
-        blobs: (authority, bindings) => blobs(authority.account_id, bindings),
-        externalThresholdBytes: (env as Env).BLOB_THRESHOLD
-          ? Number((env as Env).BLOB_THRESHOLD)
-          : undefined,
-      }
-    : false,
-  tools: settings.tools
-    ? {
-        definitions: settings.tools,
-        call: (call, bindings, signal) => hostTool("call", call, bindings, signal),
-        recover: settings.recover
-          ? (call, bindings, signal) => hostTool("recover", call, bindings, signal)
-          : undefined,
-      }
-    : undefined,
-  limits({ provider, model }) {
-    if (provider !== settings.provider || !model || !settings.models.includes(model))
-      throw new Error("Model unavailable on this runner");
-    return {
-      auto_compact_window_tokens: settings.autoCompactWindowTokens,
-      max_tokens: settings.maxTokens ?? (settings.region ? 8192 : undefined),
-    };
-  },
-});
+interface Catalog extends Pick<AgentSettings, "instructions" | "tools"> {
+  limits?: Record<string, { maxTokens: number; contextWindow: number }>;
+}
+function createRunner({ instructions, tools, limits }: Catalog): Runner {
+  return Split.create<Env>({
+    hands: "attached",
+    async authenticate(request, bindings) {
+      const principal = await authenticate(request, bindings);
+      if (
+        principal &&
+        settings.process &&
+        !(await started(bindings, principal, processSession(request) ?? ""))
+      )
+        return null;
+      if (principal && bindings.stream) bindings.stream.principal = principal;
+      return principal;
+    },
+    egress: (bindings) => (settings.guardModels ? bindings.TOOLS! : egress(bindings)),
+    codeMode: { fetch: denyNetwork },
+    instructions,
+    subagents: !!settings.subagents,
+    durableSubagents: children?.durable,
+    maxConcurrentSubagents: children?.concurrency,
+    subagentBudgets: children?.budgets,
+    active,
+    activeCacheMs: 0,
+    mcp: settings.mcp?.length ? mcpServers(settings.mcp) : undefined,
+    ...settings.runtime,
+    onTurnComplete: (env as Env).TURN_EVENTS ? onTurnComplete : undefined,
+    workspace: settings.workspace
+      ? {
+          cwd: settings.workspace.cwd,
+          maxFileBytes: settings.workspace.maxFileBytes,
+          sandbox: (bindings) => bindings.SANDBOX,
+          blobs: (authority, bindings) => blobs(authority.account_id, bindings),
+          externalThresholdBytes: (env as Env).BLOB_THRESHOLD
+            ? Number((env as Env).BLOB_THRESHOLD)
+            : undefined,
+        }
+      : false,
+    tools: tools
+      ? {
+          definitions: tools,
+          call: (call, bindings, signal) => hostTool("call", call, bindings, signal),
+          recover: settings.recover
+            ? (call, bindings, signal) => hostTool("recover", call, bindings, signal)
+            : undefined,
+        }
+      : undefined,
+    limits({ provider, model }) {
+      if (provider !== settings.provider || !model || !settings.models.includes(model))
+        throw new Error("Model unavailable on this runner");
+      return {
+        auto_compact_window_tokens:
+          settings.autoCompactWindowTokens ?? limits?.[model]?.contextWindow,
+        max_tokens:
+          settings.maxTokens ?? limits?.[model]?.maxTokens ?? (settings.region ? 8192 : undefined),
+      };
+    },
+  });
+}
 
-export const SessionRunner: Runner["SessionRunner"] = runner.SessionRunner;
+// Cache only a completed runner. Cloudflare promises tied to an in-flight
+// service binding request cannot be shared with another request.
+let cached: Runner | undefined;
+async function runnerFor(bindings: Env) {
+  if (cached) return cached;
+  if (!settings.process) return (cached = createRunner(settings));
+  const response = await bindings.TOOLS!.fetch(new Request("https://tools/declaration"));
+  if (!response.ok) throw new Error("Cannot load Nanocode process declaration");
+  const config: Catalog = await response.json();
+  return (cached ??= createRunner(config));
+}
+
+type Entry = InstanceType<Runner["SessionRunner"]>;
+export class SessionRunner extends WorkerEntrypoint<Env> {
+  async #entry() {
+    const runner = await runnerFor(this.env);
+    return new runner.SessionRunner(this.ctx, this.env);
+  }
+  async cancel(...args: Parameters<Entry["cancel"]>) {
+    return (await this.#entry()).cancel(...args);
+  }
+  async events(...args: Parameters<Entry["events"]>) {
+    return (await this.#entry()).events(...args);
+  }
+  async evict(...args: Parameters<Entry["evict"]>) {
+    return (await this.#entry()).evict(...args);
+  }
+  async files(...args: Parameters<Entry["files"]>) {
+    return (await this.#entry()).files(...args);
+  }
+  async readTurn(...args: Parameters<Entry["readTurn"]>) {
+    return (await this.#entry()).readTurn(...args);
+  }
+  async resume(...args: Parameters<Entry["resume"]>) {
+    return (await this.#entry()).resume(...args);
+  }
+  async sideQuestion(...args: Parameters<Entry["sideQuestion"]>) {
+    return (await this.#entry()).sideQuestion(...args);
+  }
+  async subagents(...args: Parameters<Entry["subagents"]>) {
+    return (await this.#entry()).subagents(...args);
+  }
+  async turn(...args: Parameters<Entry["turn"]>) {
+    return (await this.#entry()).turn(...args);
+  }
+  async warm(...args: Parameters<Entry["warm"]>) {
+    return (await this.#entry()).warm(...args);
+  }
+  async warmCount(...args: Parameters<Entry["warmCount"]>) {
+    return (await this.#entry()).warmCount(...args);
+  }
+}
 export default {
   async fetch(request: Request, bindings: Env, ctx: Parameters<Runner["fetch"]>[2]) {
+    const runner = await runnerFor(bindings);
     const path = new URL(request.url).pathname;
     const state =
       (request.method === "POST" || request.method === "GET") &&
@@ -208,6 +279,9 @@ export default {
       return new Response(null, { status: 412 });
     if (state) {
       const url = new URL(request.url);
+      const stub = sessionObject(bindings.SESSIONS, principal.account, name);
+      if (readModel && url.searchParams.has("exists"))
+        return Response.json({ exists: !!(await stub.alchemySessionId()) });
       if (readModel && url.searchParams.has("history")) {
         const take = Number(url.searchParams.get("take") ?? 50);
         const after = url.searchParams.has("after")
@@ -220,7 +294,6 @@ export default {
         )
           return new Response(null, { status: 400 });
         const order = url.searchParams.get("order") === "desc" ? "desc" : "asc";
-        const stub = sessionObject(bindings.SESSIONS, principal.account, name);
         let { head } = await stub.alchemyIndex();
         url.pathname = path.slice(0, -"alchemy".length) + "events";
         for (;;) {
@@ -259,8 +332,25 @@ export default {
         !settings.models.includes(action.model)
       )
         return new Response(null, { status: 422 });
-      const result = await sessionState(bindings.SESSIONS, principal.account, name)(action);
+      const result = await stub.alchemyState(action);
       return Response.json({ result });
+    }
+    if (settings.process && !name.startsWith(settings.process.name + "/"))
+      return new Response(null, { status: 403 });
+    if (settings.process?.externalSandbox) {
+      const session_id = await sessionObject(
+        bindings.SESSIONS,
+        principal.account,
+        name,
+      ).alchemySessionId();
+      if (session_id) {
+        const removed = await post(bindings.TOOLS!, "remove", {
+          account_id: principal.account,
+          session_name: name,
+          session_id,
+        });
+        if (!removed.ok) return new Response(null, { status: 503 });
+      }
     }
     const deleted = await runner.deleteSession(bindings, { account: principal.account, name });
     if (deleted && settings.process) {

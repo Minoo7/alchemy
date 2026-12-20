@@ -41,10 +41,14 @@ await Effect.runPromise(
       },
       { dispatch: async () => model.fetch() },
     );
-    yield* Effect.promise(async () => {
+    const sessionControls = controls(runtime);
+    yield* Effect.gen(function* () {
       if (phase !== "first") {
-        assert.equal((await runtime.turn("test", "first"))?.report.status, "completed");
-        const page = await runtime.page("test", 0, 100);
+        assert.equal(
+          (yield* Effect.promise(() => runtime.turn("test", "first")))?.report.status,
+          "completed",
+        );
+        const page = yield* Effect.promise(() => runtime.page("test", 0, 100));
         assert.ok(JSON.stringify(page.events).includes("split-ok"));
       }
       const input = {
@@ -52,12 +56,19 @@ await Effect.runPromise(
         prompt: phase === "first" ? crypto.randomUUID().repeat(30000) : "again",
         metadata: {},
       };
-      assert.equal((await runtime.submit("test", input)).submitted, "accepted");
-      assert.equal((await runtime.drive(phase)).finished?.report.status, "completed");
-      assert.equal((await runtime.submit("test", input)).submitted, "existing");
+      assert.equal((yield* sessionControls.submit("test", input)).submitted, "accepted");
+      const edit = yield* Effect.flip(
+        sessionControls.replaceQueued("test", phase, "edit", "replacement"),
+      );
+      assert.equal(edit._tag, "HarnessError");
+      assert.match(edit.message, /minimum write set session keeps no queued edits/);
+      assert.equal((yield* sessionControls.drive(phase)).finished?.report.status, "completed");
+      assert.equal((yield* sessionControls.submit("test", input)).submitted, "existing");
     });
     if (phase === "second") {
-      const sessionControls = controls(runtime);
+      assert.deepEqual(yield* sessionControls.pending("test"), []);
+      assert.ok("snapshot" in (yield* sessionControls.snapshot()));
+      yield* sessionControls.settings({ thinking: "low" });
       assert.equal((yield* sessionControls.sideQuestion("What did you say?")).text, "split-ok");
       assert.deepEqual(yield* sessionControls.compact, { compacted: true });
     }

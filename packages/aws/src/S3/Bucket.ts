@@ -8,6 +8,7 @@ import * as Provider from "alchemy/Provider";
 import type { ScopedPlanStatusSession } from "alchemy/Report";
 import { Resource, type ResourceBinding } from "alchemy/Resource";
 import { diffTags } from "alchemy/Tags";
+import { toRedacted } from "alchemy/Util/Redaction";
 import * as Arr from "effect/Array";
 import * as Data from "effect/Data";
 import type * as Duration from "effect/Duration";
@@ -18,7 +19,7 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { AWSEnvironment, type AccountID } from "../Environment.ts";
 import { durationToDays } from "../IAM/common.ts";
-import type { PolicyStatement } from "../IAM/Policy.ts";
+import type { PolicyDocument, PolicyStatement } from "../IAM/Policy.ts";
 import { dnsSuffixOf, type Partition, partitionOf } from "../Partition.ts";
 import type { Providers } from "../Providers.ts";
 import type { RegionID } from "../Region.ts";
@@ -35,10 +36,12 @@ export interface BucketEncryption {
    */
   sseAlgorithm: "AES256" | "aws:kms" | "aws:kms:dsse";
   /**
-   * KMS key id (or ARN) to use when `sseAlgorithm` is `aws:kms` or
-   * `aws:kms:dsse`. Ignored for `AES256`.
+   * KMS key id, ARN or alias to use when `sseAlgorithm` is `aws:kms` or
+   * `aws:kms:dsse`, e.g. a `KMS.Key`'s `keyArn`. Ignored for `AES256`.
+   * S3 treats the key id as sensitive, so a `Redacted` value is accepted
+   * too, and the bucket's `encryption` attribute reports it `Redacted`.
    */
-  kmsMasterKeyId?: Redacted.Redacted<string>;
+  kmsMasterKeyId?: string | Redacted.Redacted<string>;
   /**
    * Whether to use an S3 Bucket Key for SSE-KMS to reduce KMS request costs.
    * @default false
@@ -268,8 +271,11 @@ export interface Bucket extends Resource<
     // is unset are not managed and are not observed.
     /** Tags on the bucket, as observed. */
     tags?: Record<string, string>;
-    /** Bucket policy document (explicit statements plus bindings), as observed. */
-    policy?: unknown;
+    /**
+     * Bucket policy document (explicit statements plus bindings), as observed.
+     * The raw text when S3 returns a policy that is not JSON.
+     */
+    policy?: PolicyDocument | string;
     /** Default encryption, as observed. */
     encryption?: {
       sseAlgorithm?: string;
@@ -525,7 +531,7 @@ export interface BucketLookup {
  * const bucket = yield* S3.Bucket("my-bucket", {
  * -  encryption: {
  * -    sseAlgorithm: "aws:kms",
- * -    kmsMasterKeyId: Redacted.make("arn:aws:kms:us-west-2:123456789012:key/12345678-1234-1234-1234-123456789012"),
+ * -    kmsMasterKeyId: "arn:aws:kms:us-west-2:123456789012:key/12345678-1234-1234-1234-123456789012",
  * -    bucketKeyEnabled: true,
  * -    blockedEncryptionTypes: ["SSE-C"],
  * -  },
@@ -883,16 +889,16 @@ export const BucketProvider = () =>
         return yield* written;
       });
 
-      const parsePolicy = (policy: string): unknown => {
+      const parsePolicy = (policy: string): PolicyDocument | string => {
         try {
-          return JSON.parse(policy);
+          return JSON.parse(policy) as PolicyDocument;
         } catch {
           return policy;
         }
       };
       const readBucketPolicy = (bucketName: string) =>
         s3.getBucketPolicy({ Bucket: bucketName }).pipe(
-          Effect.map((r): unknown => (r.Policy === undefined ? undefined : parsePolicy(r.Policy))),
+          Effect.map((r) => (r.Policy === undefined ? undefined : parsePolicy(r.Policy))),
           Effect.catchTag("NoSuchBucketPolicy", () => Effect.undefined),
         );
 
@@ -2240,7 +2246,10 @@ const desiredEncryptionRule = (encryption?: BucketEncryption): s3.ServerSideEncr
   return {
     ApplyServerSideEncryptionByDefault: {
       SSEAlgorithm: algorithm,
-      KMSMasterKeyID: algorithm === "AES256" ? undefined : encryption?.kmsMasterKeyId,
+      KMSMasterKeyID:
+        algorithm === "AES256" || encryption?.kmsMasterKeyId === undefined
+          ? undefined
+          : toRedacted(encryption.kmsMasterKeyId),
     },
     BucketKeyEnabled: encryption?.bucketKeyEnabled ?? false,
     BlockedEncryptionTypes: {
@@ -2261,7 +2270,10 @@ export const objectEncryption = (
     ? { ServerSideEncryption: "AES256" }
     : {
         ServerSideEncryption: encryption.sseAlgorithm,
-        SSEKMSKeyId: encryption.kmsMasterKeyId,
+        SSEKMSKeyId:
+          encryption.kmsMasterKeyId === undefined
+            ? undefined
+            : toRedacted(encryption.kmsMasterKeyId),
         BucketKeyEnabled: encryption.bucketKeyEnabled ?? false,
       };
 

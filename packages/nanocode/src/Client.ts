@@ -1,11 +1,39 @@
-import type { Contracts } from "nanocode-ts";
-import * as Transport from "nanocode-ts/cloudflare/transport";
+import { type Contracts, Remote } from "nanocode-ts";
+import { Relay } from "nanocode-ts/client";
+import * as Cloudflare from "nanocode-ts/cloudflare/transport";
 
-/** The SDK transport supports streaming, resume, attachments, hands and subagents. */
+// The SDK's browser utilities, unchanged. `Plans` is left out because an
+// Alchemy agent serves no provider sign-in routes.
+export {
+  Capabilities,
+  CodeEdit,
+  Config,
+  Diff,
+  LiveEvent,
+  Markdown,
+  Pickers,
+  Relay,
+  Retry,
+  Reuse,
+  Selection,
+  ServerEvents,
+  Subagents,
+  Syntax,
+  TabLeader,
+  Tool,
+  Transcript,
+  Transport,
+} from "nanocode-ts/client";
+
+export { ReconnectExhaustedError } from "nanocode-ts/cloudflare/transport";
+
+/**
+ * Creates the SDK transport for an Alchemy-deployed runner URL. It supports
+ * streaming, resume, attachments, hands and subagents.
+ */
 export function create(options: Options): Client {
-  if (!options.url) return Transport.create(options);
-  const url = runnerUrl(options.url);
-  return Transport.create({ ...options, url: url.href });
+  if (!options.url) return Cloudflare.create(options);
+  return Cloudflare.create({ ...options, url: runnerUrl(options.url).href });
 }
 
 function runnerUrl(base: string) {
@@ -18,9 +46,9 @@ function runnerUrl(base: string) {
   url.hash = "";
   return url;
 }
-export type Options = Transport.create.Options;
-export type Client = Transport.create.ReturnType;
-export type Model = Transport.Model;
+export type Options = Cloudflare.create.Options;
+export type Client = Cloudflare.create.ReturnType;
+export type Model = Cloudflare.Model;
 
 export type SocketFrame =
   | { type: "event"; event: { seq: number; [key: string]: unknown } }
@@ -60,12 +88,17 @@ export function socket(options: SocketOptions) {
   let attempts = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const connect = () => {
-    const url = runnerUrl(options.url);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.pathname += `sessions/${encodeURIComponent(options.session)}/socket`;
+    const url = new URL(
+      Relay.socketUrl(`sessions/${encodeURIComponent(options.session)}/socket`, {
+        base: runnerUrl(options.url).href,
+      }),
+    );
     url.searchParams.set("after", String(cursor));
     if (options.live) url.searchParams.set("live", "1");
-    connection = new WebSocket(url, options.token ? ["bearer", options.token] : undefined);
+    connection = new WebSocket(
+      url,
+      options.token ? Remote.bearerProtocols(options.token) : undefined,
+    );
     connection.onopen = () => {
       if (!closed && !opened) {
         opened = true;
@@ -83,11 +116,12 @@ export function socket(options: SocketOptions) {
       if (frame.type === "event") {
         if (!Number.isSafeInteger(frame.event?.seq) || frame.event.seq <= cursor) return;
         cursor = frame.event.seq;
+        attempts = 0;
       }
       options.onFrame(frame);
     };
     connection.onclose = (event) => {
-      if (!closed && attempts < (options.reconnect?.attempts ?? 0)) {
+      if (!closed && event.code !== 1008 && attempts < (options.reconnect?.attempts ?? 0)) {
         attempts++;
         timer = setTimeout(connect, options.reconnect?.delayMs ?? 0);
       } else if (!closed) options.onClose?.(event);
@@ -108,7 +142,10 @@ export function socket(options: SocketOptions) {
         claude_orchestration?: Contracts.ClaudeOrchestration;
         codex_orchestration?: Contracts.CodexOrchestration;
         hand?: string;
+        /** Workspace paths of images to attach to the prompt. */
         images?: string[];
+        /** Workspace paths of documents, such as PDFs, to attach to the prompt. */
+        files?: string[];
       },
     ) => send({ ...input, type: "turn" }),
     cancel: (request_id: string) => send({ type: "cancel", request_id }),

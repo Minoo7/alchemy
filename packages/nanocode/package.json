@@ -96,11 +96,16 @@
   },
   "dependencies": {
     "@alchemy.run/ai": "workspace:*",
-    "nanocode-ts": "https://github.com/nanocodexyz/nanocode-ts/releases/download/build-a4c8bfd/nanocode-ts-a4c8bfd.tgz"
+    "@distilled.cloud/nanocode": "workspace:*",
+    "@hyzyla/pdfium": "^3.0.1",
+    "nanocode-ts": "https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz"
   },
   "devDependencies": {
+    "@alchemy.run/aws": "workspace:*",
+    "@alchemy.run/azure": "workspace:*",
     "@alchemy.run/cloudflare": "workspace:*",
     "@alchemy.run/effect-cluster": "workspace:*",
+    "@cloudflare/workers-types": "catalog:",
     "@types/bun": "catalog:",
     "alchemy": "workspace:*",
     "effect": "catalog:",
@@ -108,6 +113,8 @@
     "typescript": "catalog:"
   },
   "peerDependencies": {
+    "@alchemy.run/aws": "workspace:*",
+    "@alchemy.run/azure": "workspace:*",
     "@alchemy.run/cloudflare": "workspace:*",
     "@alchemy.run/effect-cluster": "workspace:*",
     "alchemy": "workspace:*",
@@ -115,6 +122,12 @@
     "postgres": "^4.1.1"
   },
   "peerDependenciesMeta": {
+    "@alchemy.run/aws": {
+      "optional": true
+    },
+    "@alchemy.run/azure": {
+      "optional": true
+    },
     "@alchemy.run/cloudflare": {
       "optional": true
     },

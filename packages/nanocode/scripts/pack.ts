@@ -10,13 +10,15 @@ const sdk = JSON.parse(await readFile(join(source, "package.json"), "utf8"));
 
 // These are the distribution paths used by the SDK root, Node SQLite,
 // the Cloudflare runner and the private session objects in this release.
-if (!manifest.dependencies["nanocode-ts"].endsWith("/nanocode-ts-a4c8bfd.tgz"))
+if (!manifest.dependencies["nanocode-ts"].endsWith("/nanocode-ts-2019262.tgz"))
   throw new Error("Review the Nanocode SDK file list before updating the release");
 
 const modules = new Set(["bash", "internal", "node", "cloudflare", "plans", "postgres", "client"]);
 const assets = [
   "nanocode_board.wasm",
   "psh.wasm",
+  "python.wasm",
+  "python.data",
   "interpreter.wasm",
   "nanocode_resume.wasm",
   "nanocode_wasm.wasm",
@@ -53,18 +55,20 @@ for (const file of [...files, join(source, "LICENSE-APACHE"), join(source, "LICE
   await cp(file, join(target, relative(source, file)));
 }
 
-const entries = [
-  ".",
-  "./node",
-  "./cloudflare",
-  "./cloudflare/objects",
-  "./cloudflare/sandbox",
-  "./cloudflare/transport",
-  "./postgres",
-  ...assets.map((asset) => "./" + asset),
-];
+// The bundled SDK is reachable only from this package's own modules, so it
+// exports exactly what `src` imports, plus the assets the SDK imports by name.
+const entries = new Set(assets.map((asset) => "./" + asset));
+for (const file of await readdir(join(root, "src"), { recursive: true })) {
+  if (!file.endsWith(".ts") || file.endsWith(".d.ts")) continue;
+  const text = await readFile(join(root, "src", file), "utf8");
+  // Module specifiers only: `from "…"`, `import "…"` and `import("…")`.
+  for (const [, path = ""] of text.matchAll(
+    /(?:\bfrom|\bimport)\s*\(?\s*["']nanocode-ts(\/[^"']+)?["']/g,
+  ))
+    entries.add("." + path);
+}
 const exports = Object.fromEntries(
-  entries.map((name) => {
+  [...entries].map((name) => {
     const entry = sdk.exports[name];
     if (
       !entry ||

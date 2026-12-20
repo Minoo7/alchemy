@@ -1,5 +1,4 @@
 import type { Contracts } from "nanocode-ts";
-import { StorageError } from "../Errors.ts";
 
 function binary(value: Contracts.SqlValue | undefined) {
   if (!(value instanceof ArrayBuffer)) throw new Error("Missing Nanocode gate data");
@@ -167,25 +166,6 @@ function postgresGates(sql: Contracts.SqlHost, prefix: string): Contracts.GateSh
 // A harness owns its metadata and all session logs together. Lock the owner
 // row through commit so a takeover cannot race an old checkpoint or deletion.
 async function postgresHarness(sql: Contracts.SqlHost, prefix: string) {
-  // The earlier layout used one schema per entity and one table per session.
-  // Opening it as an empty harness could replay external work.
-  const [legacy] = await sql.transaction(
-    "store",
-    "layout",
-    [
-      [
-        "SELECT 1 FROM pg_catalog.pg_tables WHERE schemaname=COALESCE($1, current_schema()) AND tablename='alchemy_nc_writer'",
-        prefix ? "alchemy_nc_" + prefix.slice(0, 48) : null,
-      ],
-    ],
-    "read",
-  );
-  if (legacy?.length)
-    throw new StorageError({
-      cause: new Error(
-        "Legacy Nanocode harness found. Migrate the stored sessions before opening this harness.",
-      ),
-    });
   const owner = crypto.randomUUID();
   await sql.transaction(
     "store",
@@ -202,8 +182,10 @@ async function postgresHarness(sql: Contracts.SqlHost, prefix: string) {
         "CREATE TABLE IF NOT EXISTS alchemy_nc_calls (session TEXT NOT NULL, id TEXT NOT NULL, turn TEXT, name TEXT, context TEXT, receipt TEXT, PRIMARY KEY(session,id))",
       ],
       [
-        "CREATE TABLE IF NOT EXISTS alchemy_nc_inbox (session TEXT NOT NULL, rowid BIGSERIAL, id TEXT NOT NULL, prompt TEXT, model TEXT, PRIMARY KEY(session,id))",
+        "CREATE TABLE IF NOT EXISTS alchemy_nc_inbox (session TEXT NOT NULL, rowid BIGSERIAL, id TEXT NOT NULL, prompt TEXT, model TEXT, images TEXT, files TEXT, PRIMARY KEY(session,id))",
       ],
+      ["ALTER TABLE alchemy_nc_inbox ADD COLUMN IF NOT EXISTS images TEXT"],
+      ["ALTER TABLE alchemy_nc_inbox ADD COLUMN IF NOT EXISTS files TEXT"],
       [
         "INSERT INTO alchemy_nc_owners VALUES ($1,$2) ON CONFLICT(entity) DO UPDATE SET owner=excluded.owner",
         prefix,

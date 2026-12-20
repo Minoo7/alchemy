@@ -1,9 +1,9 @@
 import { CodeModeConvention } from "@alchemy.run/ai/CodeMode";
 import {
+  HarnessError,
   makeHarness,
   type Engine,
   type EngineOptions,
-  type HarnessError,
   type Reply,
   type HistoryOptions,
   type EngineSession,
@@ -12,7 +12,7 @@ import {
   type SessionState,
   type SessionEvent,
 } from "@alchemy.run/ai/Harness";
-import type { AnyModel } from "@alchemy.run/ai/Model";
+import type { AnyModel, ModelService } from "@alchemy.run/ai/Model";
 import { storedAs } from "@alchemy.run/ai/Process";
 import { Sandboxes } from "@alchemy.run/ai/Sandbox";
 import type { SessionLive, SessionEntry } from "@alchemy.run/ai/Session";
@@ -20,12 +20,15 @@ import { ThreadStateStore, threadStateStoreOf } from "@alchemy.run/ai/ThreadStat
 import { isTool, isToolTag } from "@alchemy.run/ai/Tool";
 import { makeCallback, type Callback } from "alchemy/Callback";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
+import { bytesToBase64 } from "alchemy/Util/base64";
 import { InstanceSetup } from "alchemy/Workers/InstanceSetup";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import { SecureRandom } from "effect/crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -33,25 +36,58 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { type AgentRuntime, Contracts } from "nanocode-ts";
-import { ModelUnavailable, RecoveryError } from "./Errors.ts";
-import { progress, publishedProgress, transcript } from "./internal/history.ts";
+import { Transport } from "nanocode-ts/client";
+import { ModelUnavailable, RecoveryError, UnsupportedAttachment } from "./Errors.ts";
+import { itemOf, Progress, publishedProgress } from "./internal/history.ts";
 import { messagesStream } from "./internal/model.ts";
 import { recoverCalls } from "./internal/recovery.ts";
+import * as Retry from "./internal/retry.ts";
 import { store } from "./internal/store.ts";
 import { modelCall, timings, type SessionMetric, type Metric } from "./internal/telemetry.ts";
 import { toolset } from "./internal/tools.ts";
 import { Native, ToolSession } from "./Native.ts";
 import { failure, open as openRuntime, sqlHost, Storage } from "./Runtime.ts";
+import type { Subagents } from "./Subagents.ts";
 import { record } from "./Telemetry.ts";
+
+/**
+ * A file sent with a message, shaped like an Effect AI `Prompt.FilePart`.
+ * Images need a model with `images`, PDFs one with `pdfs`.
+ */
+export interface Attachment {
+  readonly mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf";
+  readonly data: Uint8Array;
+  /** Names the file the model sees. */
+  readonly fileName?: string;
+}
+
+type Input = SendOptions & { readonly attachments?: readonly Attachment[] };
+
+export interface ManagedSession extends EngineSession {
+  readonly snapshot: Effect.Effect<Contracts.Snapshotted, HarnessError, RuntimeContext>;
+  readonly compact: Effect.Effect<Contracts.Compacted, HarnessError, RuntimeContext>;
+  readonly preconnect: Effect.Effect<void, HarnessError, RuntimeContext>;
+  readonly sideQuestion: (
+    question: string,
+  ) => Effect.Effect<Contracts.SideAnswer, HarnessError, RuntimeContext>;
+  /** Set thinking and service tier before the first turn. GateLog replays the original settings. */
+  readonly settings: (
+    settings: Contracts.RuntimeSettings,
+  ) => Effect.Effect<void, HarnessError, RuntimeContext>;
+  readonly send: (text: string, options?: Input) => ReturnType<EngineSession["send"]>;
+  readonly prompt: (text: string, options?: Input) => ReturnType<EngineSession["prompt"]>;
+  /** The session's child agents, under its lock. */
+  readonly subagents: Subagents;
+}
 
 interface Identity {
   id: string;
   model: string;
   native?: { provider: Contracts.ModelProvider; model: string };
+  settings?: Contracts.RuntimeSettings;
   active?: string;
   cancelling?: string;
-  size?: number;
-  historyVersion?: number;
+  size: number;
   usage?: SessionState["usage"];
   stopReason?: SessionState["stopReason"];
   error?: string;
@@ -83,11 +119,12 @@ export interface HarnessOptions {
 
 interface Session {
   runtime: AgentRuntime.AgentRuntime;
-  dispose: () => Promise<void>;
+  dispose: Effect.Effect<void>;
   entry: Identity;
   inbox: ReturnType<ReturnType<typeof store>["tables"]>["inbox"];
   reusable: boolean;
   receipts: boolean;
+  workspace: Workspace;
 }
 
 interface Pool {
@@ -96,17 +133,122 @@ interface Pool {
   closed: boolean;
 }
 
+const attempt = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call, catch: failure });
+const refuse = (message: string) => Effect.fail(failure(new Error(message)));
+
+const images = /^image\/(png|jpeg|gif|webp)$/;
+// A SQLite-backed Durable Object row holds at most 8 MB, and the inbox row inlines base64.
+const inlineBytes = 5_000_000;
+// Nanocode sends at most four prompt attachments, each up to 5 MiB.
+const promptAttachments = 4;
+const promptFileBytes = 5 * 1024 * 1024;
+type Workspace = Effect.Success<ReturnType<typeof toolset>>["workspace"];
+
+/** A Workers AI model behind Codex takes no files, as Nanocode's runner decides. */
+const workersAi = (model: string) => model === "glm-5.3" || model.startsWith("@cf/");
+
+/**
+ * The prompt, inline images and inline PDFs that carry `attachments` to
+ * `model`. A PDF goes to the model whole while it fits Nanocode's prompt
+ * limits and the inbox row. Otherwise, and for a model that takes no files,
+ * it is written to the session's workspace and named in the prompt, for the
+ * model's read tool.
+ */
+const attach = Effect.fnUntraced(function* (
+  text: string,
+  attachments: readonly Attachment[],
+  name: string,
+  model: ModelService,
+  workspace: Workspace,
+) {
+  const inline: string[] = [];
+  const files: Contracts.PromptFile[] = [];
+  const uploads: Transport.Attachment[] = [];
+  const native = model.options instanceof Native ? model.options.identity : undefined;
+  const fileless =
+    !!native &&
+    Contracts.wireProvider(native.provider, native.model) === "codex" &&
+    workersAi(native.model);
+  let inlined = 0;
+  for (const [index, { mediaType, data, fileName }] of attachments.entries()) {
+    const unsupported = (detail: string) =>
+      new UnsupportedAttachment({ mediaType, model: name, detail });
+    const pdf = mediaType === "application/pdf";
+    if (!pdf && !images.test(mediaType))
+      return yield* unsupported("Unsupported attachment type " + mediaType);
+    if (!(pdf ? model.options.pdfs : model.options.images))
+      return yield* unsupported(`Model ${name} does not accept ${pdf ? "PDFs" : "images"}`);
+    const url = () => "data:" + mediaType + ";base64," + bytesToBase64(data);
+    if (!pdf) {
+      inline.push(url());
+      inlined += data.byteLength;
+      continue;
+    }
+    const file =
+      (fileName ?? "")
+        .replace(/^.*\//, "")
+        .replace(/[^\w.-]+/g, "_")
+        .replace(/^[._-]+/, "") || "attachment-" + (index + 1) + ".pdf";
+    if (
+      !fileless &&
+      inline.length + files.length < promptAttachments &&
+      data.byteLength <= promptFileBytes &&
+      inlined + data.byteLength <= inlineBytes
+    ) {
+      files.push({ file_data: url(), filename: file });
+      inlined += data.byteLength;
+      continue;
+    }
+    if (!workspace)
+      return yield* unsupported(
+        `Nanocode cannot send model ${name} this PDF without a workspace to read it from`,
+      );
+    const path = workspace.root.replace(/\/$/, "") + "/uploads/" + file;
+    yield* attempt(() => workspace.host.writeBytes(path, data, false));
+    uploads.push({ name: file, path, type: mediaType, size: data.byteLength });
+  }
+  return {
+    prompt: Transport.prompt(text, { attachments: uploads }),
+    images: inline.length ? inline : undefined,
+    files: files.length ? files : undefined,
+  };
+});
+
+const transcript = Effect.fnUntraced(function* (
+  agent: Pick<AgentRuntime.AgentRuntime, "page">,
+  scope: string,
+  requestId?: string,
+  ordinal = 0,
+  observe?: (event: Contracts.LoggedEvent) => void,
+) {
+  const items: SessionEntry[] = [];
+  const steers = new Set<string>();
+  let cursor = 0;
+  while (true) {
+    const from = cursor;
+    const page = yield* attempt(() => agent.page(scope, from, 128, requestId));
+    for (const event of page.events) {
+      observe?.(event);
+      const item = itemOf(event, steers);
+      if (item) items.push({ seq: ++ordinal, item });
+    }
+    if (!page.has_more) return items;
+    if (page.next_cursor <= cursor) return yield* refuse("Nanocode log cursor did not advance");
+    cursor = page.next_cursor;
+  }
+});
+
 /** Configure session metrics and recovery of uncertain writes for an AI.Process harness. */
 export const harness = (options: HarnessOptions = {}) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const pool: Pool = { scope: yield* Effect.scope, closed: false };
       yield* Effect.addFinalizer(() =>
-        Effect.promise(async () => {
+        Effect.suspend(() => {
           pool.closed = true;
           const idle = pool.idle;
           pool.idle = undefined;
-          await idle?.dispose();
+          return idle?.dispose ?? Effect.void;
         }),
       );
       return makeHarness<Storage>("nanocode", (engine) => makeEngine(engine, options, pool));
@@ -134,7 +276,7 @@ function makeEngine(
     const emitMetric = telemetry ? Effect.runSyncWith(context) : undefined;
     const metered = emitMetric ?? onMetric;
     const sandboxes = Option.getOrUndefined(yield* Effect.serviceOption(Sandboxes));
-    const sessions = new Map<string, EngineSession>();
+    const sessions = new Map<string, ManagedSession>();
 
     let alarm: Callback<string> | undefined;
     const setup = yield* Effect.serviceOption(InstanceSetup);
@@ -153,7 +295,7 @@ function makeEngine(
       );
     }
 
-    function make(name: string, options: EngineSessionOptions): EngineSession {
+    function make(name: string, options: EngineSessionOptions): ManagedSession {
       const key = "session:" + name;
       let current: Identity | undefined;
       let opened: Session | undefined;
@@ -177,7 +319,7 @@ function makeEngine(
       let driving = false;
       let wake = Deferred.makeUnsafe<void>();
       let interrupted = Deferred.makeUnsafe<void>();
-      let inFlight: Promise<Contracts.Driven> | undefined;
+      let inFlight: Fiber.Fiber<Contracts.Driven> | undefined;
       const waiters = new Map<string, Deferred.Deferred<Reply, HarnessError>>();
 
       let deleted = false;
@@ -198,16 +340,22 @@ function makeEngine(
         state = { ...state, live };
         emit({ type: "live", ...live });
       };
+      const progress = new Progress();
       const observe = (events: Contracts.LoggedEvent[], stored = false) => {
         for (const event of events) {
           if (!driving || event.request_id !== current?.active) continue;
-          const next = progress(event, stored, state.live, timing && ((tool) => timing.tool(tool)));
+          const next = progress.update(
+            event,
+            stored,
+            state.live,
+            timing && ((tool) => timing.tool(tool)),
+          );
           if (next) live(next);
         }
       };
       const lock = Semaphore.makeUnsafe(1);
-      const closeIdle = async () => {
-        if (driving || !opened) return;
+      const closeIdle = Effect.suspend(() => {
+        if (driving || !opened) return Effect.void;
         const session = opened;
         opened = undefined;
         if (
@@ -219,59 +367,72 @@ function makeEngine(
         ) {
           const previous = pool.idle;
           pool.idle = session;
-          await previous?.dispose();
-        } else await session.dispose();
-      };
-      const task = <A>(f: () => Promise<A>) =>
-        Effect.tryPromise({
-          try: async () => {
-            if (deleted) throw new Error("Session was deleted");
-            try {
-              return await f();
-            } finally {
-              await closeIdle();
-            }
-          },
-          catch: failure,
-        }).pipe(lock.withPermits(1), Effect.uninterruptible);
-      const save = (entry: Identity) => run(values.put(key, JSON.stringify(entry)));
-      const identity = async () => {
+          return previous?.dispose ?? Effect.void;
+        }
+        return session.dispose;
+      });
+      // An operation runs on a fiber of its own while its caller holds the lock and
+      // cannot be interrupted, so the caller's interruption never stops an SDK step halfway.
+      const task = <A, E>(body: Effect.Effect<A, E, RuntimeContext>) =>
+        Effect.suspend((): Effect.Effect<A, E | HarnessError, RuntimeContext> =>
+          deleted
+            ? refuse("Session was deleted")
+            : Effect.flatMap(Effect.exit(body), (exit) => Effect.andThen(closeIdle, exit)),
+        ).pipe(
+          Effect.catchDefect((defect) => Effect.fail(defect)),
+          Effect.mapError((error) => (error instanceof HarnessError ? error : failure(error))),
+          Effect.provide(context),
+          Effect.forkDetach({ startImmediately: true }),
+          Effect.flatMap(Fiber.join),
+          lock.withPermits(1),
+          Effect.uninterruptible,
+        );
+      const save = (entry: Identity) => values.put(key, JSON.stringify(entry));
+      const identity = Effect.gen(function* () {
         if (!current) {
-          const raw = await run(values.get(key));
+          const raw = yield* values.get(key);
           if (raw) {
             current = JSON.parse(raw) as Identity;
-            if (current.historyVersion !== 2) current.size = undefined;
             if (current.error) state = { ...idle, stopReason: "error", error: current.error };
             else if (current.stopReason)
               state = { ...idle, stopReason: current.stopReason, usage: current.usage };
           }
         }
         return current;
-      };
-      const findModel = (name: string) => {
+      });
+      const findModel = Effect.fnUntraced(function* (name: string) {
         const model = models.find((m) => m.modelName === name);
         if (!model)
-          throw new ModelUnavailable({ model: name, detail: "Model is not registered: " + name });
-        return model;
-      };
-      const submit = async (
+          return yield* new ModelUnavailable({
+            model: name,
+            detail: "Model is not registered: " + name,
+          });
+        return yield* model;
+      });
+      const submit = Effect.fnUntraced(function* (
         { runtime, inbox }: Session,
         id: string,
         text: string,
         model?: string,
-      ) => {
-        const result = await runtime.submit(name, {
-          request_id: id,
-          prompt: text,
-          metadata: { text, model },
-        });
+        images?: string[],
+        files?: Contracts.PromptFile[],
+      ) {
+        const result = yield* attempt(() =>
+          runtime.submit(name, {
+            request_id: id,
+            prompt: text,
+            images,
+            files,
+            metadata: { text, model },
+          }),
+        );
         if (result.submitted === "too_large" || result.submitted === "conflict") {
-          await inbox.clear(id);
-          throw new Error(result.submitted);
+          yield* attempt(() => inbox.clear(id));
+          return yield* refuse(result.submitted);
         }
-      };
-      const resolveModel = async (name: string, entry?: Identity) => {
-        const model = await run(findModel(name));
+      });
+      const resolveModel = Effect.fnUntraced(function* (name: string, entry?: Identity) {
+        const model = yield* findModel(name);
         const native = model.options instanceof Native ? model.options : undefined;
         if (
           entry &&
@@ -279,27 +440,26 @@ function makeEngine(
             entry.native?.provider !== native?.identity.provider ||
             entry.native?.model !== native?.identity.model)
         )
-          throw new ModelUnavailable({
+          return yield* new ModelUnavailable({
             model: name,
             detail: "Choose a new session key to change the Nanocode backend or native model",
           });
         return { model, native };
-      };
-      const ensureIdentity = async (model?: AnyModel) => {
-        const existing = await identity();
+      });
+      const ensureIdentity = Effect.fnUntraced(function* (model?: AnyModel) {
+        const existing = yield* identity;
         if (existing) return existing;
         const selected = (model ?? options.model).modelName;
-        const entry = {
+        const entry: Identity = {
           id: Contracts.sessionUuid(),
           model: selected,
           size: 0,
-          historyVersion: 2,
-          native: (await resolveModel(selected)).native?.identity,
+          native: (yield* resolveModel(selected)).native?.identity,
         };
-        await save(entry);
+        yield* save(entry);
         current = entry;
         return entry;
-      };
+      });
       // Published sequence numbers differ from GateLog page offsets. Use the same
       // stored order for followers and for replay after a reconnect.
       let pendingRead = false;
@@ -314,9 +474,10 @@ function makeEngine(
         const id = session?.entry.active;
         if (!session || !id || pendingRead || !followers.size) return;
         pendingRead = true;
+        // The SDK publishes from inside a host call, so the read waits for the next microtask.
         queueMicrotask(() => {
           void run(
-            task(async () => {
+            Effect.gen(function* () {
               pendingRead = false;
               if (
                 !followers.size ||
@@ -326,58 +487,70 @@ function makeEngine(
               )
                 return;
               const { size } = session.entry;
-              const entries = await transcript(
+              const entries = yield* transcript(
                 session.runtime,
                 name,
                 size === undefined ? undefined : id,
                 size,
               );
               for (const item of entries) emit({ type: "item", ...item });
-            }),
-          ).catch(() => {
-            pendingRead = false;
-          });
+            }).pipe(
+              task,
+              Effect.catchCause(() =>
+                Effect.sync(() => {
+                  pendingRead = false;
+                }),
+              ),
+            ),
+          );
         });
       };
-      const connect = async (
+      const connect = Effect.fnUntraced(function* (
         entry: Identity,
         scope: Scope.Closeable,
         dispose: Session["dispose"],
-      ) => {
-        const { model, native } = await resolveModel(entry.model, entry);
+      ) {
+        const { model, native } = yield* resolveModel(entry.model, entry);
         const { host, inbox, calls } = tables(entry.id);
-        const acting = await run(storedAs(values, name));
-        const { specs, tools, codeMode, workspace } = await run(
-          toolset(
-            options.tools,
-            name,
-            "nc-" + entry.id,
-            sandboxes,
-            grants,
-            native?.config.workspace,
-            entry.cwd,
-          ).pipe(
-            Scope.provide(scope),
-            Effect.provideService(ThreadStateStore, threadStateStoreOf(values, name)),
-            Effect.provideService(ToolSession, { name, id: entry.id, acting }),
-          ),
+        const acting = yield* storedAs(values, name);
+        const { specs, tools, codeMode, workspace } = yield* toolset(
+          options.tools,
+          name,
+          "nc-" + entry.id,
+          sandboxes,
+          grants,
+          native?.config.workspace,
+          entry.cwd,
+        ).pipe(
+          Scope.provide(scope),
+          Effect.provideService(ThreadStateStore, threadStateStoreOf(values, name)),
+          Effect.provideService(ToolSession, { name, id: entry.id, acting }),
         );
         if (workspace && !native?.config.workspace) entry.cwd = workspace.root;
+        const services = native?.services?.({ name, id: entry.id, acting });
+        const socket = services?.socket;
+        const authorized = <A>(send: () => Promise<A>, signal?: AbortSignal) =>
+          run(Effect.tryPromise({ try: send, catch: failure }).pipe(model.round(acting)), {
+            signal,
+          });
         const dispatch: Contracts.RuntimeOptions["dispatch"] = async (request, signal, timing) => {
-          if (native && request.provider === null) return native.dispatch(request, signal, timing);
-          if (native)
-            return run(
-              Effect.tryPromise({
-                try: () => native.dispatch(request, signal, timing),
-                catch: failure,
-              }).pipe(model.round(acting)),
-              { signal },
-            );
-          const body = await new Response(
-            request.body instanceof Uint8Array ? request.body.slice() : request.body,
-          ).json();
-          const selected = await run(findModel(entry.model));
-          return run(messagesStream(selected, acting, body, signal), { signal });
+          if (native) {
+            const send = () => native.dispatch(request, signal, timing);
+            return request.provider === null ? send() : authorized(send, signal);
+          }
+          return run(
+            Effect.gen(function* () {
+              // The SDK is told of a malformed body by the parser's own error.
+              const body = (yield* Effect.promise(() =>
+                new Response(
+                  request.body instanceof Uint8Array ? request.body.slice() : request.body,
+                ).json(),
+              )) as Parameters<typeof messagesStream>[2];
+              const selected = yield* findModel(entry.model);
+              return yield* messagesStream(selected, acting, body, signal);
+            }),
+            { signal },
+          );
         };
         const config: Contracts.AgentConfiguration = {
           live_deltas: true,
@@ -392,6 +565,7 @@ function makeEngine(
             subagents: false,
             web_search: false,
           }),
+          ...entry.settings,
           tools: specs,
           workspace: workspace?.root,
         };
@@ -405,7 +579,7 @@ function makeEngine(
         const orchestration =
           config.provider === "codex" ? config.codex_orchestration : config.claude_orchestration;
         if (codeMode && (config.code_mode === false || orchestration === "direct"))
-          throw new Error("AI.CodeMode requires Nanocode Code Mode orchestration");
+          return yield* refuse("AI.CodeMode requires Nanocode Code Mode orchestration");
         if (codeMode) config.code_mode = true;
         const uncertain = new Set<string>();
         const lookupReceipt: typeof tools.recover = recover
@@ -431,40 +605,54 @@ function makeEngine(
           : undefined;
         const receipts = specs.some((spec) => spec.effect === "external") && lookupReceipt;
         const bridge = receipts
-          ? await recoverCalls(
-              calls,
-              receipts,
-              tools,
-              specs,
-              () => entry.active,
-              uncertain,
-              dispatch,
-              () => transcript(runtime, name),
+          ? yield* attempt(() =>
+              recoverCalls(
+                calls,
+                receipts,
+                tools,
+                specs,
+                () => entry.active,
+                uncertain,
+                dispatch,
+                // recoverCalls rethrows into the SDK's dispatch, which reports the log's own error.
+                () => run(Effect.mapError(transcript(runtime, name), (error) => error.cause)),
+              ),
             )
           : { tools: { ...tools, recover: lookupReceipt }, dispatch };
-        const runtime: AgentRuntime.AgentRuntime = await run(
-          openRuntime(
-            config,
-            {
-              instructions: options.instructions,
-              fetch,
-              workspace: workspace?.host,
-              ...bridge,
-            },
-            {
-              wake: () => Deferred.doneUnsafe(wake, Effect.void),
-              reads: publishedProgress,
-              live: observe,
-              published,
-            },
-          ).pipe(Effect.provideService(Storage, { ...storage, sql: host }), Scope.provide(scope)),
-        );
-        const session = {
+        const runtime: AgentRuntime.AgentRuntime = yield* openRuntime(
+          config,
+          {
+            instructions: options.instructions,
+            fetch,
+            workspace: workspace?.host,
+            mcp: services?.mcp,
+            // Recovery reconciles external tool receipts in the HTTP request body.
+            socket:
+              socket && !receipts
+                ? {
+                    open: (request, signal, timing) =>
+                      authorized(() => socket.open(request, signal, timing), signal),
+                    // A warm connection still needs authorization for each send.
+                    admit: (origin, subagent) => authorized(() => socket.admit(origin, subagent)),
+                    release: socket.release?.bind(socket),
+                  }
+                : undefined,
+            ...bridge,
+          },
+          {
+            wake: () => Deferred.doneUnsafe(wake, Effect.void),
+            reads: publishedProgress,
+            live: observe,
+            published,
+          },
+        ).pipe(Effect.provideService(Storage, { ...storage, sql: host }), Scope.provide(scope));
+        const session: Session = {
           runtime,
           dispose,
           inbox,
           entry,
           receipts: !!receipts,
+          workspace,
           reusable: !waitUntil && !recover && !acting && !options.tools.length && !workspace,
         };
         if (entry.active) {
@@ -475,55 +663,43 @@ function makeEngine(
             Contracts.wireProvider(native.identity.provider, native.identity.model) === "codex"
           ) {
             // Responses API outputs have no error flag. GateLog records the result status.
-            for (const { item } of await transcript(runtime, name, entry.active))
+            for (const { item } of yield* transcript(runtime, name, entry.active))
               if (item.type === "tool" && item.isError) uncertain.add(item.callId);
           }
         }
-        if (entry.size === undefined && !entry.active) {
-          const entries = await transcript(runtime, name);
-          await tables(entry.id).history.commit(
-            entries,
-            key,
-            JSON.stringify({ ...entry, size: entries.length, historyVersion: 2 }),
-          );
-          entry.size = entries.length;
-          entry.historyVersion = 2;
-        }
-        for (const row of await inbox.list()) {
-          const turn = await runtime.turn(name, row.id);
-          if (turn?.last_seq != null && row.id !== entry.active) await inbox.clear(row.id);
-          else if (!turn) await submit(session, row.id, row.text, row.model);
+        for (const row of yield* attempt(() => inbox.list())) {
+          const turn = yield* attempt(() => runtime.turn(name, row.id));
+          if (turn?.last_seq != null && row.id !== entry.active)
+            yield* attempt(() => inbox.clear(row.id));
+          else if (!turn)
+            yield* submit(session, row.id, row.text, row.model, row.images, row.files);
         }
         return session;
-      };
-      const open = async (model?: AnyModel) => {
-        if (!waitUntil && pool.closed) throw new Error("Nanocode harness is closed");
+      });
+      const open = Effect.fnUntraced(function* (model?: AnyModel) {
+        if (!waitUntil && pool.closed) return yield* refuse("Nanocode harness is closed");
         if (opened && !opened.runtime.closed) return opened;
         if (opened) {
-          await opened.dispose();
+          yield* opened.dispose;
           opened = undefined;
         }
-        const entry = await ensureIdentity(model);
+        const entry = yield* ensureIdentity(model);
         if (pool.idle?.entry === entry) {
           const idle = pool.idle;
           pool.idle = undefined;
           if (!idle.runtime.closed) {
             opened = idle;
-            return opened;
+            return idle;
           }
-          await idle.dispose();
+          yield* idle.dispose;
         }
         // A Durable Object outlives its setup layer. Its drain closes the scope under waitUntil.
         const scope = waitUntil ? Scope.makeUnsafe() : Scope.forkUnsafe(pool.scope);
-        const dispose = () => run(Scope.close(scope, Exit.void));
-        try {
-          opened = await connect(entry, scope, dispose);
-        } catch (error) {
-          await dispose();
-          throw error;
-        }
-        return opened;
-      };
+        const dispose = Scope.close(scope, Exit.void);
+        const session = yield* connect(entry, scope, dispose).pipe(Effect.tapCause(() => dispose));
+        opened = session;
+        return session;
+      });
       const queued = (turns: Contracts.TurnView[]) =>
         turns
           .filter((t) => t.report.request_id !== current?.active)
@@ -532,41 +708,33 @@ function makeEngine(
             text: String((t.metadata as { text: string }).text),
             delivery: "queue" as const,
           }));
-      const reply = (report: Contracts.TurnReport, entries: readonly SessionEntry[]): Reply => {
-        if (report.status !== "completed")
-          throw new Error(JSON.stringify(report.error ?? report.status));
-
-        const text = entries
-          .flatMap(({ item }) => (item.type === "assistant" && item.text ? [item.text] : []))
-          .join("\n");
-        return { text };
-      };
+      const reply = (
+        report: Contracts.TurnReport,
+        entries: readonly SessionEntry[],
+      ): Effect.Effect<Reply, HarnessError> =>
+        report.status !== "completed"
+          ? refuse(JSON.stringify(report.error ?? report.status))
+          : Effect.succeed({
+              text: entries
+                .flatMap(({ item }) => (item.type === "assistant" && item.text ? [item.text] : []))
+                .join("\n"),
+            });
       const rejectAll = (error: unknown) => {
         const failed = Effect.fail(failure(error));
         for (const waiter of waiters.values()) Deferred.doneUnsafe(waiter, failed);
         waiters.clear();
       };
-      const finish = async (
+      const finish = Effect.fnUntraced(function* (
         { runtime, entry, receipts }: Session,
         report: Contracts.TurnReport,
-      ) => {
+      ) {
         const calls: Extract<Metric, { type: "model" }>[] = [];
-        const entries = await transcript(
-          runtime,
-          name,
-          entry.size === undefined ? undefined : report.request_id,
-          entry.size,
-          (event) => {
-            if (event.request_id !== report.request_id) return;
-            const call = modelCall(event, pricing?.[entry.model]);
-            if (call) calls.push(call);
-          },
-        );
-        const answer =
-          entry.size === undefined && waiters.has(report.request_id)
-            ? await transcript(runtime, name, report.request_id)
-            : entries;
-        const size = (entry.size ?? 0) + entries.length;
+        const entries = yield* transcript(runtime, name, report.request_id, entry.size, (event) => {
+          if (event.request_id !== report.request_id) return;
+          const call = modelCall(event, pricing?.[entry.model]);
+          if (call) calls.push(call);
+        });
+        const size = entry.size + entries.length;
         const { history } = tables(entry.id);
         const error =
           report.status === "completed" || report.status === "cancelled"
@@ -591,16 +759,17 @@ function makeEngine(
           size,
           active: undefined,
           cancelling: undefined,
-          historyVersion: 2,
           paused: undefined,
           error,
         };
-        await history.commit(
-          entries,
-          key,
-          JSON.stringify({ ...entry, ...checkpoint }),
-          report.request_id,
-          receipts,
+        yield* attempt(() =>
+          history.commit(
+            entries,
+            key,
+            JSON.stringify({ ...entry, ...checkpoint }),
+            report.request_id,
+            receipts,
+          ),
         );
         for (const call of calls) metric(call);
         timing?.finish(report.status, runtime.memoryBytes);
@@ -609,27 +778,49 @@ function makeEngine(
         const waiter = waiters.get(report.request_id);
         if (waiter) {
           waiters.delete(report.request_id);
-          try {
-            Deferred.doneUnsafe(waiter, Effect.succeed(reply(report, answer)));
-          } catch (error) {
-            Deferred.doneUnsafe(waiter, Effect.fail(failure(error)));
-          }
+          Deferred.doneUnsafe(waiter, reply(report, entries));
         }
-        live({ text: "", tools: [] });
+        live(progress.reset());
         return { ...idle, stopReason, usage, ...(error === undefined ? {} : { error }) };
-      };
-      const drain = async () => {
-        let stopped = idle;
+      });
+      const pause = (error: unknown) =>
+        Effect.suspend(() =>
+          deleted
+            ? Effect.void
+            : Effect.gen(function* () {
+                driving = false;
+                inFlight = undefined;
+                rejectAll(error);
+                const message = String(error);
+                update({ ...idle, stopReason: "error", error: message });
+                if (current && (waitUntil || !pool.closed)) {
+                  current.error = message;
+                  current.paused = true;
+                  yield* save(current);
+                }
+                if (alarm) yield* alarm.cancel(name);
+              }).pipe(task),
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.sync(() => {
+              if (!deleted)
+                update({ ...idle, stopReason: "error", error: String(Cause.squash(cause)) });
+            }),
+          ),
+        );
+      const drain = Effect.gen(function* () {
+        let stopped: SessionState = idle;
         let retries = 0;
         while (!deleted) {
-          const step = await run(
-            task(async () => {
-              const session = await open();
+          const step = yield* task(
+            Effect.gen(function* () {
+              const session = yield* open();
               const { runtime, entry } = session;
-              if (entry.active) {
-                const previous = await runtime.turn(name, entry.active);
+              const active = entry.active;
+              if (active) {
+                const previous = yield* attempt(() => runtime.turn(name, active));
                 if (previous?.last_seq != null) {
-                  stopped = await finish(session, previous.report);
+                  stopped = yield* finish(session, previous.report);
                   retries = 0;
                 } else if (
                   entry.cancelling === entry.active &&
@@ -637,13 +828,13 @@ function makeEngine(
                   !previous.cancel_requested
                 ) {
                   // GateLog restores the active turn without its in-memory cancellation.
-                  await runtime.cancel(name, entry.active, {});
+                  yield* attempt(() => runtime.cancel(name, active, {}));
                 }
               }
-              const turns = await runtime.pending(name);
+              const turns = yield* attempt(() => runtime.pending(name));
               const next = turns[0];
               if (!next) {
-                if (alarm) await run(alarm.cancel(name));
+                if (alarm) yield* alarm.cancel(name);
                 driving = false;
                 rejectAll(new Error("Nanocode turn was withdrawn"));
                 update(stopped);
@@ -651,17 +842,20 @@ function makeEngine(
               }
               const { model } = next.metadata as { model?: string };
               if (model && model !== entry.model) {
-                try {
-                  await resolveModel(model, entry);
-                } catch (error) {
-                  if (!(error instanceof ModelUnavailable)) throw error;
+                const rejected = yield* resolveModel(model, entry).pipe(
+                  Effect.as(undefined),
+                  Effect.catchTag("ModelUnavailable", (error) => Effect.succeed(error)),
+                );
+                if (rejected) {
                   const id = next.report.request_id;
-                  await runtime.finish(name, id, "failed", {
-                    error: { code: "model_rejected", message: String(error) },
-                  });
-                  const failed = await runtime.turn(name, id);
-                  if (failed?.last_seq == null) throw error;
-                  stopped = await finish(session, failed.report);
+                  yield* attempt(() =>
+                    runtime.finish(name, id, "failed", {
+                      error: { code: "model_rejected", message: String(rejected) },
+                    }),
+                  );
+                  const failed = yield* attempt(() => runtime.turn(name, id));
+                  if (failed?.last_seq == null) return yield* rejected;
+                  stopped = yield* finish(session, failed.report);
                   return { rejected: true } as const;
                 }
               }
@@ -669,20 +863,21 @@ function makeEngine(
               entry.paused = undefined;
               entry.active = next.report.request_id;
               if (model) entry.model = model;
-              await save(entry);
+              yield* save(entry);
               update({ status: "working", live: state.live, queued: queued(turns) });
               wake = Deferred.makeUnsafe<void>();
               interrupted = Deferred.makeUnsafe<void>();
               timing?.start();
               const requestId = entry.active;
-              inFlight = telemetry
-                ? run(
-                    Effect.promise(() => runtime.drive(requestId)).pipe(
-                      Effect.withSpan("nanocode.drive"),
-                    ),
-                  )
-                : runtime.drive(requestId);
-              return { session, result: inFlight };
+              // A rejected drive pauses the session with the SDK's own error as its text.
+              const drive = Effect.promise(() => runtime.drive(requestId));
+              // The drive starts under the lock and is awaited after the lock is released.
+              const driven = yield* Effect.forkDetach(
+                telemetry ? Effect.withSpan(drive, "nanocode.drive") : drive,
+                { startImmediately: true },
+              );
+              inFlight = driven;
+              return { session, driven };
             }),
           );
           if (!step) return;
@@ -690,7 +885,7 @@ function makeEngine(
             retries = 0;
             continue;
           }
-          const result = await step.result;
+          const result = yield* Fiber.join(step.driven);
           inFlight = undefined;
           if (!result.finished) {
             metric({
@@ -707,276 +902,390 @@ function makeEngine(
                       : "idle",
             });
             if (result.retry || result.busy) {
-              if (++retries > 8)
-                throw new Error(
-                  "Nanocode paused after 8 retries. Retry the request or interrupt it.",
+              if (++retries > Retry.retries)
+                return yield* pause(
+                  new Error(
+                    `Nanocode paused after ${Retry.retries} retries. Retry the request or interrupt it.`,
+                  ),
                 );
-              const delay = Math.min(500 * 2 ** (retries - 1), 8000);
-              await run(interrupted.pipe(Deferred.await, Effect.timeoutOption(delay)));
+              yield* interrupted.pipe(Deferred.await, Effect.timeoutOption(Retry.backoff(retries)));
             } else {
               retries = 0;
               if (result.waiting || result.idle)
-                await run(wake.pipe(Deferred.await, Effect.timeoutOption("500 millis")));
+                yield* wake.pipe(Deferred.await, Effect.timeoutOption("500 millis"));
             }
             continue;
           }
           retries = 0;
           const { report } = result.finished;
-          stopped = await run(task(() => finish(step.session, report)));
+          stopped = yield* task(finish(step.session, report));
         }
-      };
+      });
       const start = () => {
         if (driving) return;
         driving = true;
         update({ status: "working", queued: [] });
-        const work = drain()
-          .catch(async (error) => {
-            if (deleted) return;
-            await run(
-              task(async () => {
-                driving = false;
-                inFlight = undefined;
-                rejectAll(error);
-                const message = String(error);
-                update({ ...idle, stopReason: "error", error: message });
-                if (current && (waitUntil || !pool.closed)) {
-                  current.error = message;
-                  current.paused = true;
-                  await save(current);
-                }
-                if (alarm) await run(alarm.cancel(name));
-              }),
-            );
-          })
-          .catch((error) => {
-            if (!deleted) update({ ...idle, stopReason: "error", error: String(error) });
-          });
+        // The drain outlives the request that started it, so it runs on a fiber of its own.
+        const work = run(Effect.catchCause(drain, (cause) => cause.pipe(Cause.squash, pause)));
         waitUntil?.(work);
       };
-      const continueQueue = async (session: Session, stopped: SessionState) => {
-        if ((await session.runtime.pending(name)).length) {
-          if (alarm) await run(alarm.schedule(name, { every: "10 seconds", payload: name }));
+      const continueQueue = Effect.fnUntraced(function* (session: Session, stopped: SessionState) {
+        if ((yield* attempt(() => session.runtime.pending(name))).length) {
+          if (alarm) yield* alarm.schedule(name, { every: "10 seconds", payload: name });
           start();
         } else {
-          if (alarm) await run(alarm.cancel(name));
+          if (alarm) yield* alarm.cancel(name);
           update(stopped);
         }
-      };
-      const send = (text: string, sent: SendOptions = {}, delivery: "prompt" | "queue" | "steer") =>
-        task(async () => {
-          const id = sent.requestId ?? SecureRandom.uuidV4Unsafe();
-          if (sent.model && !models.includes(sent.model))
-            throw new ModelUnavailable({
-              model: sent.model.modelName,
-              detail: "Unregistered model " + sent.model.modelName,
-            });
-          const session = await open(sent.model);
-          const { runtime, entry, inbox } = session;
-          const existing = await runtime.turn(name, id);
-          if (existing?.last_seq != null) {
-            if (entry.active === id && !driving)
-              await continueQueue(session, await finish(session, existing.report));
-            return delivery === "prompt"
-              ? Effect.succeed(reply(existing.report, await transcript(runtime, name, id)))
-              : accepted;
-          }
-          if (!existing) {
-            if (sent.model) await resolveModel(sent.model.modelName, entry);
-            if (
-              delivery === "steer" &&
-              ((await runtime.steered(id, text)) ||
-                (driving && entry.active && (await runtime.steer(id, text, entry.active))))
-            )
-              return accepted;
-          }
-          if (alarm && !driving)
-            await run(alarm.schedule(name, { every: "10 seconds", payload: name }));
-          if (!existing) {
-            await inbox.add(id, text, sent.model?.modelName);
-            await submit(session, id, text, sent.model?.modelName);
-          }
-          if (entry.paused) {
-            entry.paused = undefined;
-            entry.error = undefined;
-            await save(entry);
-          }
-          if (driving) update({ ...state, queued: queued(await runtime.pending(name)) });
-          start();
-          if (delivery !== "prompt") return accepted;
-          const waiter = waiters.get(id) ?? Deferred.makeUnsafe<Reply, HarnessError>();
-          waiters.set(id, waiter);
-          return Deferred.await(waiter);
-        });
-      const resume = async () => {
-        const entry = await identity();
+      });
+      const send = (text: string, sent: Input = {}, delivery: "prompt" | "queue" | "steer") =>
+        task(
+          Effect.gen(function* () {
+            const id = sent.requestId ?? SecureRandom.uuidV4Unsafe();
+            if (sent.model && !models.includes(sent.model))
+              return yield* new ModelUnavailable({
+                model: sent.model.modelName,
+                detail: "Unregistered model " + sent.model.modelName,
+              });
+            const session = yield* open(sent.model);
+            const { runtime, entry, inbox } = session;
+            const existing = yield* attempt(() => runtime.turn(name, id));
+            if (existing?.last_seq != null) {
+              if (entry.active === id && !driving)
+                yield* continueQueue(session, yield* finish(session, existing.report));
+              return delivery === "prompt"
+                ? Effect.succeed(
+                    yield* reply(existing.report, yield* transcript(runtime, name, id)),
+                  )
+                : accepted;
+            }
+            if (!existing) {
+              if (sent.model) yield* resolveModel(sent.model.modelName, entry);
+              if (delivery === "steer") {
+                if (yield* attempt(() => runtime.steered(id, text))) return accepted;
+                const active = driving && entry.active;
+                if (active && (yield* attempt(() => runtime.steer(id, text, active))))
+                  return accepted;
+              }
+            }
+            const turnModel = sent.model?.modelName ?? entry.model;
+            const { prompt, images, files } =
+              existing || !sent.attachments?.length
+                ? { prompt: text, images: undefined, files: undefined }
+                : yield* attach(
+                    text,
+                    sent.attachments,
+                    turnModel,
+                    yield* findModel(turnModel),
+                    session.workspace,
+                  );
+            if (alarm && !driving)
+              yield* alarm.schedule(name, { every: "10 seconds", payload: name });
+            if (!existing) {
+              yield* attempt(() => inbox.add(id, prompt, sent.model?.modelName, images, files));
+              yield* submit(session, id, prompt, sent.model?.modelName, images, files);
+            }
+            if (entry.paused) {
+              entry.paused = undefined;
+              entry.error = undefined;
+              yield* save(entry);
+            }
+            if (driving)
+              update({ ...state, queued: queued(yield* attempt(() => runtime.pending(name))) });
+            start();
+            if (delivery !== "prompt") return accepted;
+            const waiter = waiters.get(id) ?? Deferred.makeUnsafe<Reply, HarnessError>();
+            waiters.set(id, waiter);
+            return Deferred.await(waiter);
+          }),
+        );
+      const resume = Effect.gen(function* () {
+        const entry = yield* identity;
         if (!entry || entry.paused) return;
-        if (
-          !driving &&
-          !entry.active &&
-          entry.size !== undefined &&
-          !(await tables(entry.id).inbox.pending())
-        )
+        if (!driving && !entry.active && !(yield* attempt(() => tables(entry.id).inbox.pending())))
           return;
-        const { runtime } = await open();
-        if (!driving && (entry.active || (await runtime.pending(name)).length)) start();
+        const { runtime } = yield* open();
+        if (!driving && (entry.active || (yield* attempt(() => runtime.pending(name))).length))
+          start();
         return runtime;
-      };
-      const read = async (after?: number, limit = -1, desc = false) => {
-        const runtime = await resume();
+      });
+      const read = Effect.fnUntraced(function* (
+        after?: number,
+        limit = Number.MAX_SAFE_INTEGER,
+        desc = false,
+      ) {
+        const runtime = yield* resume;
         const entry = current;
         if (!entry) return [];
-        const saved = entry.size ? await tables(entry.id).history.page(after, limit, desc) : [];
+        const saved = entry.size
+          ? yield* attempt(() => tables(entry.id).history.page(after, limit, desc))
+          : [];
         if (!entry.active || (!desc && saved.length === limit)) return saved;
         const page = (reader: AgentRuntime.AgentRuntime) =>
-          transcript(reader, name, entry.size === undefined ? undefined : entry.active, entry.size);
+          transcript(reader, name, entry.active, entry.size);
         const tail = runtime
-          ? await page(runtime)
-          : await run(
-              openRuntime(
-                {
-                  scope: name,
-                  session_id: entry.id,
-                  provider: "claude",
-                  ...entry.native,
-                  endpoint: "https://read.invalid",
-                  subscription: false,
-                  code_mode: false,
+          ? yield* page(runtime)
+          : yield* openRuntime(
+              {
+                scope: name,
+                session_id: entry.id,
+                provider: "claude",
+                ...entry.native,
+                endpoint: "https://read.invalid",
+                subscription: false,
+                code_mode: false,
+              },
+              {
+                dispatch: async () => {
+                  throw new Error("Cannot dispatch while reading a paused session");
                 },
-                {
-                  dispatch: async () => {
-                    throw new Error("Cannot dispatch while reading a paused session");
-                  },
-                },
-              ).pipe(
-                Effect.provideService(Storage, { ...storage, sql: tables(entry.id).host }),
-                Effect.flatMap((reader) => Effect.promise(() => page(reader))),
-                Effect.scoped,
-              ),
+              },
+            ).pipe(
+              Effect.provideService(Storage, { ...storage, sql: tables(entry.id).host }),
+              Effect.flatMap(page),
+              Effect.scoped,
             );
         const recent = tail.filter(
           ({ seq }) => after === undefined || (desc ? seq < after : seq > after),
         );
         const items = desc ? recent.reverse().concat(saved) : saved.concat(recent);
-        return limit < 0 ? items : items.slice(0, limit);
-      };
-      const stop = async () => {
-        const entry = await identity();
-        if (!entry?.active || (deleted && (!opened || opened.runtime.closed))) return;
-        const session = await open();
+        return items.slice(0, limit);
+      });
+      const stop = Effect.gen(function* () {
+        const entry = yield* identity;
+        const active = entry?.active;
+        if (!entry || !active || (deleted && (!opened || opened.runtime.closed))) return;
+        const session = yield* open();
         const { runtime, inbox } = session;
-        const result = await runtime.cancel(name, entry.active, {});
+        const result = yield* attempt(() => runtime.cancel(name, active, {}));
         Deferred.doneUnsafe(wake, Effect.void);
         Deferred.doneUnsafe(interrupted, Effect.void);
         if (!driving && !deleted && result.turn?.last_seq != null) {
-          await continueQueue(session, await finish(session, result.turn.report));
+          yield* continueQueue(session, yield* finish(session, result.turn.report));
         } else if (result.dequeued) {
-          await inbox.clear(entry.active);
+          yield* attempt(() => inbox.clear(active));
           if (!driving && !deleted) {
             entry.active = undefined;
             entry.cancelling = undefined;
             entry.paused = undefined;
             entry.error = undefined;
-            await save(entry);
-            await continueQueue(session, { ...idle, stopReason: "cancelled" });
+            yield* save(entry);
+            yield* continueQueue(session, { ...idle, stopReason: "cancelled" });
           }
         } else if (!deleted && result.turn?.cancel_requested && result.turn.last_seq == null) {
           entry.cancelling = entry.active;
           entry.paused = undefined;
           entry.error = undefined;
-          await save(entry);
+          yield* save(entry);
           if (driving) return;
-          if (alarm) await run(alarm.schedule(name, { every: "10 seconds", payload: name }));
+          if (alarm) yield* alarm.schedule(name, { every: "10 seconds", payload: name });
           start();
         }
+      });
+      const idleSession = Effect.gen(function* () {
+        const entry = yield* identity;
+        if (!entry) return yield* refuse("Open the session first");
+        if (inFlight || entry.active) return;
+        const session = yield* open();
+        if (!(yield* attempt(() => session.runtime.pending(name))).length) return session;
+      });
+      const requireIdle = Effect.flatMap(idleSession, (session) =>
+        session ? Effect.succeed(session) : refuse("Nanocode session is busy"),
+      );
+      const child = <A>(
+        f: (runtime: AgentRuntime.AgentRuntime) => Effect.Effect<A, HarnessError, RuntimeContext>,
+      ) =>
+        task(
+          Effect.gen(function* () {
+            if (!(yield* identity)) return yield* refuse("Open the session first");
+            const { runtime } = yield* open();
+            return yield* f(runtime);
+          }),
+        );
+      const subagents: Subagents = {
+        agents: child((runtime) => attempt(() => runtime.subagents.agents())),
+        agentsPage: (options = {}) =>
+          child((runtime) =>
+            attempt(() =>
+              runtime.subagents.agentsPage({ after: options.after, limit: options.limit ?? 100 }),
+            ),
+          ),
+        events: () =>
+          Effect.fail(failure("A local Nanocode runtime keeps no subagent events. Use a Split.")),
+        sendUserMessage: (id, message, priority) =>
+          child(
+            Effect.fnUntraced(function* (runtime) {
+              const receipt = yield* attempt(() =>
+                runtime.subagents.sendUserMessage(id, { message, priority }),
+              );
+              // Closing an idle runtime would stop the turn this message started.
+              if (!driving) yield* attempt(() => runtime.settle());
+              return receipt;
+            }),
+          ),
+        sideQuestion: (id, question) =>
+          child((runtime) => attempt(() => runtime.subagents.sideQuestion(id, { question }))),
+        setBudget: (id, usd) =>
+          child((runtime) => attempt(() => runtime.subagents.setBudget(id, usd))),
+        interrupt: (id) => child((runtime) => attempt(() => runtime.subagents.interrupt(id))),
+        close: (id) => child((runtime) => attempt(() => runtime.subagents.close(id))),
       };
       return {
-        exists: task(async () => !!(await identity())),
-        open: (opts) =>
-          task(async () => {
-            await ensureIdentity(opts?.model);
-            return name;
+        subagents,
+        snapshot: task(
+          Effect.gen(function* () {
+            if (!(yield* identity)) return { snapshot: false } as const;
+            const session = yield* idleSession;
+            return session
+              ? yield* attempt(() => session.runtime.snapshot())
+              : ({ busy: true } as const);
           }),
+        ),
+        compact: task(
+          Effect.gen(function* () {
+            const session = yield* idleSession;
+            if (!session) return { busy: true } as const;
+            // Reusing the compacted WASM instance can trap on the next turn lookup.
+            session.reusable = false;
+            return yield* attempt(() => session.runtime.compact());
+          }),
+        ),
+        preconnect: task(
+          Effect.gen(function* () {
+            const session = yield* requireIdle;
+            if (!session.reusable || !session.runtime.reusable)
+              return yield* refuse("This session cannot retain a model connection");
+            yield* attempt(() => session.runtime.preconnect());
+          }),
+        ),
+        sideQuestion: (question) =>
+          task(
+            Effect.gen(function* () {
+              if (!question.trim()) return yield* refuse("Expected a nonempty side question");
+              const { runtime } = yield* requireIdle;
+              return yield* attempt(() => runtime.sideQuestion({ question }));
+            }),
+          ),
+        settings: (settings) =>
+          task(
+            Effect.gen(function* () {
+              const session = yield* requireIdle;
+              const { runtime, entry } = session;
+              if (!entry.native) return yield* refuse("Nanocode settings require a native model");
+              if (entry.size || entry.stopReason)
+                return yield* refuse("Configure Nanocode settings before the first turn");
+              const next = { ...entry.settings };
+              if (settings.thinking !== undefined) next.thinking = settings.thinking;
+              if (settings.service_tier !== undefined) next.service_tier = settings.service_tier;
+              yield* attempt(() => runtime.settings(next)).pipe(
+                Effect.andThen(() => save({ ...entry, settings: next })),
+                Effect.tapCause(() =>
+                  Effect.sync(() => {
+                    session.reusable = false;
+                  }),
+                ),
+              );
+              entry.settings = next;
+            }),
+          ),
+        exists: task(Effect.map(identity, (entry) => !!entry)),
+        open: (opts) => task(Effect.as(ensureIdentity(opts?.model), name)),
         send: (text, opts) => Effect.asVoid(send(text, opts, "queue")),
         steer: (text, opts) => Effect.asVoid(send(text, opts, "steer")),
         prompt: (text, opts) => Effect.flatten(send(text, opts, "prompt")),
         interrupt: task(stop),
         withdraw: (id) =>
-          task(async () => {
-            const entry = await identity();
-            if (entry && id !== entry.active) {
-              const { runtime, inbox } = await open();
-              const result = await runtime.cancel(name, id, {});
-              if (result.dequeued || result.turn?.report.status === "cancelled") {
-                await inbox.clear(id);
-                const waiter = waiters.get(id);
-                if (waiter)
-                  Deferred.doneUnsafe(waiter, Effect.fail(failure("Nanocode turn was withdrawn")));
-                waiters.delete(id);
+          task(
+            Effect.gen(function* () {
+              const entry = yield* identity;
+              if (entry && id !== entry.active) {
+                const { runtime, inbox } = yield* open();
+                const result = yield* attempt(() => runtime.cancel(name, id, {}));
+                if (result.dequeued || result.turn?.report.status === "cancelled") {
+                  yield* attempt(() => inbox.clear(id));
+                  const waiter = waiters.get(id);
+                  if (waiter)
+                    Deferred.doneUnsafe(
+                      waiter,
+                      Effect.fail(failure("Nanocode turn was withdrawn")),
+                    );
+                  waiters.delete(id);
+                }
+                update({ ...state, queued: queued(yield* attempt(() => runtime.pending(name))) });
               }
-              update({ ...state, queued: queued(await runtime.pending(name)) });
-            }
+            }),
+          ),
+        state: task(
+          Effect.gen(function* () {
+            yield* resume;
+            if (!driving && alarm) yield* alarm.cancel(name);
+            return state;
           }),
-        state: task(async () => {
-          await resume();
-          if (!driving && alarm) await run(alarm.cancel(name));
-          return state;
-        }),
+        ),
         history: ({ after, take = 50, order }: HistoryOptions = {}) =>
-          task(async () => {
-            const all = await read(after, take + 1, order === "desc");
-            const items = all.slice(0, take);
-            return { items, next: all.length > take ? items.at(-1)?.seq : undefined };
-          }),
+          task(
+            Effect.map(read(after, take + 1, order === "desc"), (all) => {
+              const items = all.slice(0, take);
+              return { items, next: all.length > take ? items.at(-1)?.seq : undefined };
+            }),
+          ),
         events: ({ after = 0 } = {}) =>
           Stream.callback((queue) =>
             Effect.acquireRelease(
-              task(async () => {
-                const before = revision;
-                const entries = await read(after);
-                let seen = entries.at(-1)?.seq ?? after;
-                const follow = (event: SessionEvent) => {
-                  if (event.type === "item") {
-                    if (event.seq <= seen) return;
-                    seen = event.seq;
-                  }
-                  Queue.offerUnsafe(queue, event);
-                };
-                Queue.offerUnsafe(queue, status());
-                for (const entry of entries) Queue.offerUnsafe(queue, { type: "item", ...entry });
-                follow({ type: "live", text: "", tools: [], ...state.live });
-                followers.add(follow);
-                if (revision !== before) notify();
-                return follow;
-              }),
+              task(
+                Effect.gen(function* () {
+                  const before = revision;
+                  const entries = yield* read(after);
+                  let seen = entries.at(-1)?.seq ?? after;
+                  const follow = (event: SessionEvent) => {
+                    if (event.type === "item") {
+                      if (event.seq <= seen) return;
+                      seen = event.seq;
+                    }
+                    Queue.offerUnsafe(queue, event);
+                  };
+                  Queue.offerUnsafe(queue, status());
+                  for (const entry of entries) Queue.offerUnsafe(queue, { type: "item", ...entry });
+                  follow({ type: "live", text: "", tools: [], ...state.live });
+                  followers.add(follow);
+                  if (revision !== before) notify();
+                  return follow;
+                }),
+              ),
               (follow) => Effect.sync(() => void followers.delete(follow)),
             ),
           ),
-        delete: task(async () => {
-          const row = await identity();
-          if (!row) {
-            sessions.delete(name);
-            return;
-          }
-          deleted = true;
-          try {
-            if (pool.idle?.entry === row) {
-              opened = pool.idle;
-              pool.idle = undefined;
+        delete: task(
+          Effect.gen(function* () {
+            const row = yield* identity;
+            if (!row) {
+              sessions.delete(name);
+              return;
             }
-            await stop();
-            await inFlight?.catch(() => {});
-            rejectAll(new Error("Session was deleted"));
-            driving = false;
-            await closeIdle();
-            if (sandboxes) await run(sandboxes.remove("nc-" + row.id));
-            await tables(row.id).remove(key);
-            if (alarm) await run(alarm.cancel(name));
-            sessions.delete(name);
-          } catch (error) {
-            deleted = false;
-            throw error;
-          }
-        }),
+            deleted = true;
+            yield* Effect.gen(function* () {
+              if (pool.idle?.entry === row) {
+                opened = pool.idle;
+                pool.idle = undefined;
+              }
+              yield* stop;
+              if (inFlight) yield* inFlight.pipe(Fiber.join, Effect.exit);
+              rejectAll(new Error("Session was deleted"));
+              driving = false;
+              yield* closeIdle;
+              if (sandboxes) yield* sandboxes.remove("nc-" + row.id);
+              yield* attempt(() => tables(row.id).remove(key));
+              if (alarm) yield* alarm.cancel(name);
+              sessions.delete(name);
+            }).pipe(
+              Effect.tapCause(() =>
+                Effect.sync(() => {
+                  deleted = false;
+                }),
+              ),
+            );
+          }),
+        ),
       };
     }
     return {

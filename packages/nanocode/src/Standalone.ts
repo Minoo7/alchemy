@@ -2,7 +2,7 @@ import { isCodeMode, type CodeModeConvention, type CodeModeGroup } from "@alchem
 import { Harness as Registry, HarnessError, type EngineSession } from "@alchemy.run/ai/Harness";
 import { isMcpServer, type AnyMcpServer, type McpServerClass } from "@alchemy.run/ai/McpServer";
 import type { AnyModel } from "@alchemy.run/ai/Model";
-import { guardTools, stateIn, storedAs } from "@alchemy.run/ai/Process";
+import { actingIn, guardTools, stateIn, storedAs } from "@alchemy.run/ai/Process";
 import {
   threadStateStoreOf,
   type AnyThreadState,
@@ -26,9 +26,33 @@ import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import { AuthorizationError, ModelUnavailable, harnessError } from "./Errors.ts";
+import { Transport } from "nanocode-ts/client";
+import { ConfigurationError } from "./ConfigurationError.ts";
+import { AuthorizationError, ModelUnavailable, harnessError, storageError } from "./Errors.ts";
+import type { ManagedSession, Attachment } from "./Harness.ts";
+import { SubagentsTypeId, type ManagesSubagents, type Subagents } from "./Subagents.ts";
+
+export interface MessageOptions {
+  readonly requestId?: string;
+  readonly attachments?: readonly (Transport.Attachment | Attachment)[];
+}
+
+function message(text: string, options?: MessageOptions) {
+  const attachments = options?.attachments ?? [];
+  const files = attachments.filter((item) => "path" in item);
+  const media = attachments.filter((item) => "data" in item);
+  return [
+    Transport.prompt(text, { attachments: files }),
+    { requestId: options?.requestId, attachments: media.length ? media : undefined },
+  ] as const;
+}
+
+function managed(session: EngineSession): session is ManagedSession {
+  return "snapshot" in session;
+}
 
 type Tool = AnyTool | AnyToolTag | ToolGroup | AnyMcpServer;
 export type Listed = Tool | CodeModeGroup<ReadonlyArray<Tool>>;
@@ -58,7 +82,7 @@ function signature(tool: unknown): string {
   if (isMcpServer(tool)) return "mcp:" + tool.serverName;
   if (isCodeMode(tool) || isToolGroup(tool))
     return JSON.stringify([isCodeMode(tool) ? "code" : "group", tool.tools.map(signature)]);
-  throw new Error("Unsupported Nanocode tool");
+  throw new ConfigurationError({ message: "Unsupported Nanocode tool" });
 }
 
 type Defaults<M, T> = {
@@ -68,21 +92,37 @@ type Defaults<M, T> = {
   readonly instructions?: string;
 };
 
-export interface StandaloneSession extends Pick<
-  EngineSession,
-  "exists" | "steer" | "withdraw" | "interrupt" | "history" | "events" | "delete"
-> {
+/** Pass the session to `Nanocode.subagents` to control its child agents. */
+export interface StandaloneSession
+  extends
+    ManagesSubagents,
+    Pick<
+      ManagedSession,
+      | "exists"
+      | "steer"
+      | "withdraw"
+      | "interrupt"
+      | "history"
+      | "events"
+      | "delete"
+      | "snapshot"
+      | "compact"
+      | "sideQuestion"
+      | "preconnect"
+      | "settings"
+    > {
   state<S extends AnyThreadState>(declared: S): ThreadStateOf<S["spec"]["initial"], HarnessError>;
   readonly status: NonNullable<EngineSession["state"]>;
   open(): ReturnType<EngineSession["open"]>;
-  send(text: string, options?: { requestId?: string }): ReturnType<EngineSession["send"]>;
-  prompt(text: string, options?: { requestId?: string }): ReturnType<EngineSession["prompt"]>;
+  send(text: string, options?: MessageOptions): ReturnType<EngineSession["send"]>;
+  prompt(text: string, options?: MessageOptions): ReturnType<EngineSession["prompt"]>;
 }
 
 export interface Harness<M, T> {
   session(name: string, defaults?: Defaults<M, T>): StandaloneSession;
 }
 
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const registered = new WeakMap<Registry["Service"], Set<string>>();
 
 interface Selection {
@@ -119,7 +159,7 @@ export const Harness = <
     const cache = new WeakMap<object, unknown>();
     for (const tool of tools) {
       const key = signature(tool);
-      const guard = guardTools(registry, context, cache, () => needsIdentity.add(key));
+      const guard = guardTools(actingIn(registry), context, cache, () => needsIdentity.add(key));
       byName.set(key, yield* guard(tool));
     }
     if (
@@ -155,7 +195,7 @@ export const Harness = <
     const getUnlocked = (
       name: string,
       requested?: Options,
-    ): Effect.Effect<EngineSession, HarnessError, RuntimeContext> =>
+    ): Effect.Effect<ManagedSession, HarnessError, RuntimeContext> =>
       Effect.gen(function* () {
         const engine = yield* registry.open;
         const stored = yield* engine.values.get(configKey(name));
@@ -166,7 +206,7 @@ export const Harness = <
             message: "Tool is not listed on this harness",
           });
         const selected: Selection = stored
-          ? JSON.parse(stored)
+          ? ((yield* decodeJson(stored).pipe(Effect.mapError(storageError))) as Selection)
           : {
               model: (requested?.model ?? options.models[0]).modelName,
               tools: (requested?.tools ?? tools).map(signature),
@@ -212,11 +252,13 @@ export const Harness = <
             new AuthorizationError({ message: "Nanocode session identity changed" }),
           );
         }
-        return engine.session(prefix + name, {
+        const session = engine.session(prefix + name, {
           model,
           tools: selected.tools.map((key) => byName.get(key)!),
           instructions: selected.instructions,
         });
+        if (!managed(session)) return yield* Effect.die(new Error("Provide Nanocode.HarnessLive"));
+        return session;
       });
     const sessionFrom = (name: string, requested?: Options) =>
       getUnlocked(name, requested).pipe(exclusive(name));
@@ -229,17 +271,44 @@ export const Harness = <
     return {
       session: (name: string, defaults?: Options) => {
         const get = sessionFrom(name, defaults);
+        const existing = Effect.gen(function* () {
+          const engine = yield* registry.open;
+          if (!(yield* engine.values.get(configKey(name)))) return;
+          return yield* getUnlocked(name, defaults);
+        }).pipe(exclusive(name));
+        const opened = Effect.flatMap(existing, (session) =>
+          session
+            ? Effect.succeed(session)
+            : Effect.fail(new HarnessError({ message: "Open the session first" })),
+        );
+        const children: Subagents = {
+          agents: Effect.flatMap(opened, (s) => s.subagents.agents),
+          agentsPage: (o) => Effect.flatMap(opened, (s) => s.subagents.agentsPage(o)),
+          events: (id, o) => Effect.flatMap(opened, (s) => s.subagents.events(id, o)),
+          sendUserMessage: (id, text, priority) =>
+            Effect.flatMap(opened, (s) => s.subagents.sendUserMessage(id, text, priority)),
+          sideQuestion: (id, question) =>
+            Effect.flatMap(opened, (s) => s.subagents.sideQuestion(id, question)),
+          setBudget: (id, usd) => Effect.flatMap(opened, (s) => s.subagents.setBudget(id, usd)),
+          interrupt: (id) => Effect.flatMap(opened, (s) => s.subagents.interrupt(id)),
+          close: (id) => Effect.flatMap(opened, (s) => s.subagents.close(id)),
+        };
         return {
-          exists: Effect.gen(function* () {
-            const engine = yield* registry.open;
-            if (!(yield* engine.values.get(configKey(name)))) return false;
-            return yield* (yield* get).exists;
-          }),
+          [SubagentsTypeId]: children,
+          exists: Effect.flatMap(existing, (s) => s?.exists ?? Effect.succeed(false)),
+          snapshot: Effect.flatMap(
+            existing,
+            (s) => s?.snapshot ?? Effect.succeed({ snapshot: false } as const),
+          ),
+          compact: Effect.flatMap(opened, (s) => s.compact),
+          preconnect: Effect.flatMap(opened, (s) => s.preconnect),
+          sideQuestion: (question) => Effect.flatMap(opened, (s) => s.sideQuestion(question)),
+          settings: (settings) => Effect.flatMap(opened, (s) => s.settings(settings)),
           open: () => Effect.flatMap(get, (s) => s.open()),
-          prompt: (text: string, opts?: { requestId?: string }) =>
-            Effect.flatMap(get, (s) => s.prompt(text, { requestId: opts?.requestId })),
-          send: (text: string, opts?: { requestId?: string }) =>
-            Effect.flatMap(get, (s) => s.send(text, { requestId: opts?.requestId })),
+          prompt: (text: string, opts?: MessageOptions) =>
+            Effect.flatMap(get, (s) => s.prompt(...message(text, opts))),
+          send: (text: string, opts?: MessageOptions) =>
+            Effect.flatMap(get, (s) => s.send(...message(text, opts))),
           steer: (...args: Parameters<EngineSession["steer"]>) =>
             Effect.flatMap(get, (s) => s.steer(...args)),
           withdraw: (id: string) => Effect.flatMap(get, (s) => s.withdraw(id)),

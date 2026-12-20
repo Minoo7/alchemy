@@ -1,5 +1,6 @@
 import * as AI from "@alchemy.run/ai";
 import {
+  Harness,
   HarnessLive,
   Models,
   harness,
@@ -12,6 +13,8 @@ import { SqliteStorage } from "@alchemy.run/nanocode/Bun";
 import { test, expect, describe } from "@alchemy.run/test";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { base64ToBytes } from "alchemy/Util/base64";
+import type { Prompt } from "effect/ai";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,12 +22,83 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { Notes, Canned, cannedLive } from "./fixtures/Notes.ts";
+import { report, reportBase64 } from "./fixtures/Pdf.ts";
+import { Vision, vision, draw, pixel } from "./fixtures/Vision.ts";
 
 const layer = (path: string, wait: Effect.Effect<void> = Effect.void) =>
   Layer.mergeAll(HarnessLive, AI.DefaultModel(Canned), RuntimeContext.phantom).pipe(
     Layer.provideMerge(Layer.mergeAll(cannedLive(wait), SqliteStorage(path))),
   );
+const png = { mediaType: "image/png", data: base64ToBytes(pixel) } as const;
+const pdf = { mediaType: "application/pdf", data: report, fileName: "q3.pdf" } as const;
+const large = new Uint8Array(5 * 1024 * 1024 + 1);
+large.set(report);
+const largePdf = { mediaType: "application/pdf", data: large, fileName: "large.pdf" } as const;
+
 describe("Nanocode", { tags: ["unit", "provider:nanocode"] }, () => {
+  for (const [name, options, attachment, detail] of [
+    ["an image for a model without images", {}, png, "does not accept images"],
+    ["a PDF for a model without pdfs", { images: true }, pdf, "does not accept PDFs"],
+    [
+      "a PDF past Nanocode's prompt limits without a workspace",
+      { pdfs: true },
+      largePdf,
+      "without a workspace",
+    ],
+  ] as const)
+    test.effect(`refuses ${name}`, () => {
+      let rounds = 0;
+      const live = Layer.mergeAll(
+        HarnessLive,
+        RuntimeContext.phantom,
+        vision((request) => {
+          rounds++;
+          return draw(request);
+        }, options),
+      ).pipe(Layer.provide(SqliteStorage(":memory:")));
+      return Effect.gen(function* () {
+        const session = (yield* Harness({ models: [Vision] })).session("attachments");
+        const failure = yield* Effect.flip(
+          session.prompt("Describe it.", { attachments: [attachment] }),
+        );
+        expect(failure.cause).toMatchObject({
+          _tag: "UnsupportedAttachment",
+          mediaType: attachment.mediaType,
+          model: Vision.modelName,
+        });
+        expect(failure.message).toContain(detail);
+        expect(rounds).toBe(0);
+      }).pipe(Effect.provide(live));
+    });
+
+  test.effect("sends a PDF to a model with pdfs whole, without a workspace", () => {
+    const prompts: Prompt.Prompt[] = [];
+    const live = Layer.mergeAll(
+      HarnessLive,
+      RuntimeContext.phantom,
+      vision(
+        (request) => {
+          prompts.push(request.prompt);
+          return draw(request);
+        },
+        { pdfs: true },
+      ),
+    ).pipe(Layer.provide(SqliteStorage(":memory:")));
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Vision] })).session("attachments");
+      yield* session.prompt("Describe it.", { attachments: [pdf] });
+      const files = prompts[0]!.content.flatMap((message) =>
+        message.role === "user" ? message.content.filter((part) => part.type === "file") : [],
+      );
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatchObject({
+        mediaType: "application/pdf",
+        fileName: "q3.pdf",
+        data: reportBase64,
+      });
+    }).pipe(Effect.provide(live));
+  });
+
   test.effect(
     "a checkpoint failure stays paused across readers until an explicit retry",
     () =>

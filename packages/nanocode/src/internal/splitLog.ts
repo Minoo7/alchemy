@@ -5,7 +5,7 @@ import type {
   SessionState,
 } from "@alchemy.run/ai/Session";
 import type { Contracts } from "nanocode-ts";
-import { agentEvent, itemOf, progress } from "./history.ts";
+import { agentEvent, itemOf, Progress } from "./history.ts";
 import { modelCall } from "./telemetry.ts";
 
 // The pinned runner appends child logs in a separate sequence space.
@@ -41,6 +41,7 @@ export class SplitLog {
       pending: [...this.pending.values()],
     };
   }
+  private readonly progress = new Progress();
   private outcome: Pick<SessionState, "stopReason" | "error"> = {};
   private usage?: SessionState["usage"];
   cursor = 0;
@@ -76,13 +77,15 @@ export class SplitLog {
       this.cursor = event.seq;
       const agent = agentEvent(event);
       const id = event.request_id;
+      const item = itemOf(event, this.steers);
       if (
         id &&
         agent?.type === "input.accepted" &&
+        item?.type === "user" &&
         agent.payload.kind !== "steer" &&
         id !== this.active
       ) {
-        this.pending.set(id, { id, text: String(agent.payload.input), delivery: "queue" });
+        this.pending.set(id, { id, text: item.text, delivery: "queue" });
         updates.push(this.status());
       }
       if (id && agent?.type === "run.started") {
@@ -95,7 +98,6 @@ export class SplitLog {
       if (call && call.inputTokens + call.outputTokens > 0) {
         this.usage = { used: call.inputTokens + call.outputTokens, size: this.contextWindow };
       }
-      const item = itemOf(event, this.steers);
       if (item) updates.push({ type: "item", item, seq: ++this.ordinal });
       if (id && (agent?.type === "run.completed" || agent?.type === "run.failed")) {
         this.pending.delete(id);
@@ -112,14 +114,14 @@ export class SplitLog {
                   }
                 : { stopReason: "end_turn" };
           this.active = undefined;
-          this.live = { text: "", tools: [] };
+          this.live = this.progress.reset();
           updates.push(this.draft());
         }
         updates.push(this.status());
       }
     }
     if (this.active && event.request_id === this.active) {
-      const draft = progress(event, !transient, this.live);
+      const draft = this.progress.update(event, !transient, this.live);
       if (draft) {
         this.live = draft;
         updates.push(this.draft());

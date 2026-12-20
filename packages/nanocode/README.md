@@ -41,6 +41,43 @@ open the session with `{ as: Owner.context(userId) }`. Later calls can omit
 `as` to reuse the saved identity. Authorize the session key before opening it.
 Use `session.state(MyThreadState)` to read or update the state shared with tools.
 Opening or deleting one session leaves other session names free to proceed.
+
+Pass image or PDF bytes to a model that accepts them, or reference a file already in the session workspace.
+
+```ts
+const answer = yield* session.prompt("Compare the screenshot with the report.", {
+  requestId: "delivery-2",
+  attachments: [
+    { mediaType: "image/png", data: screenshotBytes },
+    { mediaType: "application/pdf", data: invoiceBytes, fileName: "invoice.pdf" },
+    { name: "report", path: "/workspace/report", type: "text/plain", size: 120 },
+  ],
+});
+const checkpoint = yield* session.snapshot;
+```
+
+Both `send` and `prompt` persist image inputs with the queued message. A PDF
+is written to `uploads/` in the session workspace and referenced in the prompt,
+except on Antigravity without a workspace, where it is sent inline. The SDK
+formats file references as prompt text. A reference does not upload data or
+grant file access. The SDK returns `{ snapshot: true }` when it writes a checkpoint and
+`{ snapshot: false }` when no checkpoint is due. If it returns
+`{ busy: true }`, wait until the turn finishes before trying again.
+
+Call `yield* session.open()` before using controls on a new session.
+For a native model, call `yield* session.settings({ thinking: "low" })` before
+the first turn. The session persists the selection across restarts. On an idle
+session that can retain its connection, use `yield* session.preconnect` to warm the model. Use
+`yield* session.sideQuestion("What did we decide?")` to ask about the conversation
+without adding a turn. `yield* session.compact` returns `{ compacted: true }` or
+`{ busy: true }`.
+
+`Nanocode.subagents(session)` controls an opened session's child agents under
+the session's lock. It works the same on a standalone session and on a
+`SplitSessions` session. Page the directory with `agentsPage({ after, limit })`,
+then message, ask, budget, interrupt or close a child by its ID. Only the
+Cloudflare runner keeps child event history, so `events` fails on a local runtime.
+
 When handling `AI.HarnessError`, inspect its `cause` for `AuthorizationError`,
 `ModelUnavailable`, `StorageError` or `RecoveryError` where applicable.
 The [GitHub issue bot](../../examples/cloudflare-nanocode-github)
@@ -59,9 +96,40 @@ the sessions in SQLite Durable Objects. Use `SplitSessions` from
 that shares prompts, history and live events with the native API. It can steer or
 interrupt the current turn. Use `Agent` from `@alchemy.run/nanocode/Cloudflare`
 to deploy the runner with a model, bearer token and optional private sandbox.
+Its `runtime` prop passes `hedge`, `isolateMemoryBudgetBytes`, `retainedTurns`
+and `cellYieldMs` to the SDK's `Split.create` unchanged. The runner keeps each
+MCP Worker's tool listing per account in its Durable Objects, so a server must
+list the same tools for every session of an account.
 Use `@alchemy.run/nanocode/Client` for the native SDK transport and WebSocket commands.
+It also re-exports the SDK's browser utilities unchanged: `Config` for chat state,
+`TabLeader` for tab coordination, `Capabilities` for browser hand tools, `Subagents`
+for the subagent tree, `Retry`, and the rendering helpers.
+Use [`Nanocode.Api`](../../examples/nanocode/remote.ts) for the Distilled Effect
+client. It covers session and turn operations, cancellation, event streams,
+files, blobs, hands, side questions and subagent management. Provide a credentials layer per caller.
 The [deployment examples](../../examples/nanocode) cover a multi-account API,
 an E2B coding sandbox and a PostgreSQL-backed Effect Cluster.
+
+To call an `Agent` from another Worker, bind its runner with `ReadSessions` or
+`ReadWriteSessions` from `@alchemy.run/nanocode/Cloudflare`. The client has
+the Distilled operations, inputs and typed errors. `ReadSessions` exposes only
+the requests a read-only token may send.
+
+```ts
+const sessions = yield* Nanocode.ReadWriteSessions(
+  Cloudflare.Worker.ref("Assistant"),
+  yield* Config.Redacted("ASSISTANT_TOKEN"),
+);
+const report = yield* sessions.getTurn({ session: "demo", request_id: "first" });
+```
+
+Provide `ReadWriteSessionsBinding` to reach the runner over a service binding,
+or `ReadWriteSessionsHttp` to call its public URL from any host. To act as
+whoever calls your Worker, pass `{ credential }`: an Effect the client runs on
+every call to read the caller's token, failing with `AuthorizationError`. Reads
+are resent while the runner is busy, after its `retry-after`. Writes are never
+resent. `attachHand` opens a hand's WebSocket with the token `createHandToken`
+returned and gives you the runner's raw upgrade response.
 
 For a separate API Worker that uses the same Alchemy sessions, bind
 `AICloudflare.RemoteDurableObjectSessions(Process, Worker.ref("Host"))`.
@@ -70,7 +138,8 @@ For direct tools on one backend, import both `DurableObjectStorage` and
 `claude` or `codex` from `@alchemy.run/nanocode/Cloudflare/Storage` and pass
 the module to the factory. The Worker then bundles only the selected module.
 
-Nanocode runs `AI.CodeMode` groups in native cells. The harness denies cell
+Nanocode runs `AI.CodeMode` groups in native cells. Code Mode applies to the
+entire session, so mixing direct and Code Mode tools fails at setup. The harness denies cell
 HTTP requests by default. Supply `harness({ fetch })` to enforce your own
 outbound request policy. Use `image(block)` to send
 an MCP image to the model. `open` returns the SDK's AgentRuntime and releases
@@ -81,7 +150,8 @@ that mentions `AI.Grep` and `AI.Read` gets just those sandbox handlers, even
 when the model sets a workspace root. The handlers run in the sandbox's
 working directory and need the corresponding shell utilities. Mention the
 full `AI.CodingTools` group to use the backend's native workspace tools.
-Split `AgentSessions` still requires the full group.
+Split [`AgentSessions`](SPLIT.md#deploy-a-declared-process) also supports
+individual sandbox tools and Effect model layers.
 
 Use `mcpHttp` for Effect MCP servers that deduplicate writes by session and call ID.
 Use `harness({ recover, onMetric, pricing })` to look up receipts and track
@@ -89,11 +159,20 @@ usage. The guide covers the metadata format and Code Mode image attachments.
 
 ## Native models and telemetry
 
-`configuredModel` resolves the provider key from Effect Config. It uses
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY` according to the
-wire protocol. Set `bedrockRegion` for Claude Messages through Bedrock and
-provide `AWS_BEARER_TOKEN_BEDROCK`. Set `max_tokens` to override the Bedrock
-default of 8192.
+A native model's `egress` says where its requests go, the same option the
+Cloudflare `Agent` takes. `nativeModel` needs the route's `apiKey`.
+`configuredModel` reads a key the route leaves out from Effect Config:
+
+- `{ type: "direct" }`, the default, calls the provider's own API with
+  `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`, according to the
+  wire protocol.
+- `{ type: "bedrock", region }` sends Claude Messages to Amazon Bedrock with
+  `AWS_BEARER_TOKEN_BEDROCK`. Set `max_tokens` to override the Bedrock default
+  of 8192.
+- `{ type: "azure", account, deployment }` sends the Responses API to an Azure
+  OpenAI deployment with `AZURE_OPENAI_API_KEY`. Pass the
+  `Azure.CognitiveServices` account and deployment, or
+  `{ customSubDomainName }` and `{ deploymentName }`.
 
 Enable `harness({ telemetry: true })` to trace each drive attempt and record
 Effect counters and histograms for turns, recovery, model usage and tools.
@@ -116,9 +195,14 @@ const read = Effect.gen(function* () {
 }).pipe(Effect.scoped, Effect.provide(PostgresStorage(url, { schema: "agents" })));
 ```
 
-Within the scope of `open`, `Nanocode.controls(agent)` exposes `sideQuestion(text)`,
-`compact` and `setThinking(level)` as Effects. The SDK's minimum write set
-does not retain queued edits.
+Within the scope of `open`, use `Nanocode.controls(agent)` for typed Effects
+over submissions, drive steps, hands, snapshots, branch transfer, settings,
+`sideQuestion(text)`, `compact` and `setThinking(level)`. The SDK's minimum
+write set [rejects queued edits](https://github.com/nanocodexyz/nanocode-ts/blob/a4c8bfd3ce63a74e23c2ba884a1228bd9d620918/src/wasm/logs.rs#L151-L161)
+with a `HarnessError` on SQLite, Durable Objects and PostgreSQL. The original
+message stays queued. The pinned SDK can publish branch lineage with zero
+inherited turns even after a successful snapshot. Managed sessions therefore
+do not offer a conversation fork.
 
 Persist the same session UUID and scope across restarts. The SDK writes gates
 while driving a turn. Save pending inputs separately if they must survive a
@@ -147,11 +231,6 @@ in the current schema. Entities share tables for history, queued messages,
 tool calls and gates. Each entity has its own writer. When a runner takes
 over, the old runner loses write access to that entity. A persisted alarm
 resumes an interrupted turn even if no client reconnects.
-
-The earlier development layout used per-session tables and an
-`alchemy_nc_writer` table. The harness refuses to open that layout.
-There is no automatic migration. Keep the old deployment and its data
-together until you have migrated the sessions or chosen a fresh database.
 
 For a shared task board, `Postgres.open(url, { scope, actor })` returns the SDK
 board and its `wake` subscription. Pass `wake` in the options to
