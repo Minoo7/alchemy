@@ -148,7 +148,10 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       };
     }
     const historyRows = rows("history", "seq INTEGER PRIMARY KEY, item TEXT NOT NULL");
-    const messages = rows("inbox", "id TEXT UNIQUE, prompt TEXT, model TEXT, images TEXT");
+    const messages = rows(
+      "inbox",
+      "id TEXT UNIQUE, prompt TEXT, model TEXT, images TEXT, files TEXT",
+    );
     const receipts = rows(
       "calls",
       "id TEXT PRIMARY KEY, turn TEXT, name TEXT, context TEXT, receipt TEXT",
@@ -294,28 +297,38 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       const execute = (statement: Contracts.Statement) => messages.execute("inbox", statement);
       return {
         pending: async () => (await execute(messages.select("1", "", " LIMIT 1"))).length > 0,
-        add: (request: string, text: string, model?: string, images?: string[]) =>
+        add: (
+          request: string,
+          text: string,
+          model?: string,
+          images?: string[],
+          files?: Contracts.PromptFile[],
+        ) =>
           execute(
             messages.insert(
-              "id,prompt,model,images",
+              "id,prompt,model,images,files",
               " ON CONFLICT DO NOTHING",
               request,
               text,
               model ?? null,
               images ? JSON.stringify(images) : null,
+              files ? JSON.stringify(files) : null,
             ),
           ),
         clear: (request: string) => execute(messages.remove("id=?", request)),
         list: async () => {
           if (!postgres) {
             const columns = await execute(["PRAGMA table_info(" + prefix + "inbox)"]);
-            if (!columns.some((column) => column[1] === "images"))
-              await execute(["ALTER TABLE " + prefix + "inbox ADD COLUMN images TEXT"]);
+            for (const column of ["images", "files"])
+              if (!columns.some((existing) => existing[1] === column))
+                await execute(["ALTER TABLE " + prefix + "inbox ADD COLUMN " + column + " TEXT"]);
           }
           return (
-            await execute(messages.select("id,prompt,model,images", "", " ORDER BY rowid"))
-          ).map(([id, text, model, images]) => ({
+            await execute(messages.select("id,prompt,model,images,files", "", " ORDER BY rowid"))
+          ).map(([id, text, model, images, files]) => ({
             images: typeof images === "string" ? (JSON.parse(images) as string[]) : undefined,
+            files:
+              typeof files === "string" ? (JSON.parse(files) as Contracts.PromptFile[]) : undefined,
             id: id as string,
             text: text as string,
             model: typeof model === "string" ? model : undefined,

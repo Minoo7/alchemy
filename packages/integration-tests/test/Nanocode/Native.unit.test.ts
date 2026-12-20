@@ -218,52 +218,99 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
       ),
     );
   });
-  test.effect("a native model reads an attached PDF from the session workspace", () => {
+  const workspaceModel = (written: Map<string, Uint8Array>, bodies: string[]) =>
+    Layer.mergeAll(
+      nativeModel(Direct, {
+        provider: "claude",
+        model: "claude-haiku-5-5",
+        workspace: "/workspace",
+        code_mode: false,
+        claude_orchestration: "direct",
+        web_search: false,
+        egress: { type: "direct", apiKey: Redacted.make("test-key") },
+        fetch: async (request) => {
+          bodies.push(await request.text());
+          return stream(claude);
+        },
+      }),
+      Layer.succeed(AI.Sandboxes, {
+        open: () =>
+          Effect.succeed({
+            exec: () => Effect.die("Unexpected shell command"),
+            start: () => Effect.die("Unexpected background command"),
+            files: {
+              read: () => Effect.die("Unexpected read"),
+              write: (path, data) =>
+                Effect.sync(() => {
+                  written.set(
+                    path,
+                    typeof data === "string" ? new TextEncoder().encode(data) : data,
+                  );
+                }),
+            },
+          }),
+        suspend: () => Effect.void,
+        remove: () => Effect.void,
+      }),
+      SqliteStorage(":memory:"),
+    );
+  test.effect("a native model gets an attached PDF whole, as a document", () => {
     const written = new Map<string, Uint8Array>();
-    const sandboxes = Layer.succeed(AI.Sandboxes, {
-      open: () =>
-        Effect.succeed({
-          exec: () => Effect.die("Unexpected shell command"),
-          start: () => Effect.die("Unexpected background command"),
-          files: {
-            read: () => Effect.die("Unexpected read"),
-            write: (path, data) =>
-              Effect.sync(() => {
-                written.set(path, typeof data === "string" ? new TextEncoder().encode(data) : data);
-              }),
-          },
-        }),
-      suspend: () => Effect.void,
-      remove: () => Effect.void,
-    });
     const bodies: string[] = [];
-    const model = nativeModel(Direct, {
-      provider: "claude",
-      model: "claude-haiku-5-5",
-      workspace: "/workspace",
-      code_mode: false,
-      claude_orchestration: "direct",
-      web_search: false,
-      egress: { type: "direct", apiKey: Redacted.make("test-key") },
-      fetch: async (request) => {
-        bodies.push(await request.text());
-        return stream(claude);
-      },
-    });
     return Effect.gen(function* () {
       const session = (yield* Harness({ models: [Direct] })).session("pdf");
       yield* session.prompt("Read the report.", {
         attachments: [{ mediaType: "application/pdf", data: report, fileName: "q3 report.pdf" }],
       });
-      expect([...written.keys()]).toEqual(["/workspace/uploads/q3_report.pdf"]);
-      expect(written.get("/workspace/uploads/q3_report.pdf")).toEqual(report);
+      expect([...written.keys()]).toEqual([]);
       expect(bodies).toHaveLength(1);
-      expect(bodies[0]).toContain("Attached: /workspace/uploads/q3_report.pdf (application/pdf");
-      expect(bodies[0]).not.toContain(bytesToBase64(report));
+      const { messages } = JSON.parse(bodies[0]!) as {
+        messages: { content: string | { type: string; source?: unknown }[] }[];
+      };
+      const blocks = messages.flatMap(({ content }) =>
+        typeof content === "string" ? [] : content,
+      );
+      expect(blocks.filter((block) => block.type === "document")).toEqual([
+        expect.objectContaining({
+          source: { type: "base64", media_type: "application/pdf", data: bytesToBase64(report) },
+        }),
+      ]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
-          Layer.provideMerge(Layer.mergeAll(model, sandboxes, SqliteStorage(":memory:"))),
+          Layer.provideMerge(workspaceModel(written, bodies)),
+        ),
+      ),
+    );
+  });
+  test.effect("a PDF past Nanocode's prompt limits is read from the session workspace", () => {
+    const written = new Map<string, Uint8Array>();
+    const bodies: string[] = [];
+    const large = new Uint8Array(5 * 1024 * 1024 + 1);
+    large.set(report);
+    const small = (n: number) =>
+      ({ mediaType: "application/pdf", data: report, fileName: `part ${n}.pdf` }) as const;
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Direct] })).session("pdf");
+      yield* session.prompt("Read the reports.", {
+        attachments: [
+          { mediaType: "application/pdf", data: large, fileName: "large.pdf" },
+          ...[1, 2, 3, 4, 5].map(small),
+        ],
+      });
+      expect([...written.keys()]).toEqual([
+        "/workspace/uploads/large.pdf",
+        "/workspace/uploads/part_5.pdf",
+      ]);
+      expect(written.get("/workspace/uploads/large.pdf")).toEqual(large);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toContain("Attached: /workspace/uploads/large.pdf (application/pdf");
+      expect(bodies[0]).toContain("Attached: /workspace/uploads/part_5.pdf (application/pdf");
+      expect(bodies[0]!.split('"type":"document"')).toHaveLength(5);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
+          Layer.provideMerge(workspaceModel(written, bodies)),
         ),
       ),
     );

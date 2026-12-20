@@ -142,7 +142,10 @@ export function socket(options: SocketOptions) {
         claude_orchestration?: Contracts.ClaudeOrchestration;
         codex_orchestration?: Contracts.CodexOrchestration;
         hand?: string;
+        /** Workspace paths of images to attach to the prompt. */
         images?: string[];
+        /** Workspace paths of documents, such as PDFs, to attach to the prompt. */
+        files?: string[];
       },
     ) => send({ ...input, type: "turn" }),
     cancel: (request_id: string) => send({ type: "cancel", request_id }),

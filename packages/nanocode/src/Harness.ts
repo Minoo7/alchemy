@@ -139,12 +139,20 @@ const refuse = (message: string) => Effect.fail(failure(new Error(message)));
 const images = /^image\/(png|jpeg|gif|webp)$/;
 // A SQLite-backed Durable Object row holds at most 8 MB, and the inbox row inlines base64.
 const inlineBytes = 5_000_000;
+// Nanocode sends at most four prompt attachments, each up to 5 MiB.
+const promptAttachments = 4;
+const promptFileBytes = 5 * 1024 * 1024;
 type Workspace = Effect.Success<ReturnType<typeof toolset>>["workspace"];
 
+/** A Workers AI model behind Codex takes no files, as Nanocode's runner decides. */
+const workersAi = (model: string) => model === "glm-5.3" || model.startsWith("@cf/");
+
 /**
- * The prompt and inline images that carry `attachments` to `model`. Nanocode
- * takes inline PDFs only from Antigravity; elsewhere a PDF is written to the
- * session's workspace and named in the prompt, for the model's read tool.
+ * The prompt, inline images and inline PDFs that carry `attachments` to
+ * `model`. A PDF goes to the model whole while it fits Nanocode's prompt
+ * limits and the inbox row. Otherwise, and for a model that takes no files,
+ * it is written to the session's workspace and named in the prompt, for the
+ * model's read tool.
  */
 const attach = Effect.fnUntraced(function* (
   text: string,
@@ -154,10 +162,14 @@ const attach = Effect.fnUntraced(function* (
   workspace: Workspace,
 ) {
   const inline: string[] = [];
-  const files: Transport.Attachment[] = [];
+  const files: Contracts.PromptFile[] = [];
+  const uploads: Transport.Attachment[] = [];
   const native = model.options instanceof Native ? model.options.identity : undefined;
-  const antigravity =
-    !!native && Contracts.wireProvider(native.provider, native.model) === "antigravity";
+  const fileless =
+    !!native &&
+    Contracts.wireProvider(native.provider, native.model) === "codex" &&
+    workersAi(native.model);
+  let inlined = 0;
   for (const [index, { mediaType, data, fileName }] of attachments.entries()) {
     const unsupported = (detail: string) =>
       new UnsupportedAttachment({ mediaType, model: name, detail });
@@ -166,26 +178,39 @@ const attach = Effect.fnUntraced(function* (
       return yield* unsupported("Unsupported attachment type " + mediaType);
     if (!(pdf ? model.options.pdfs : model.options.images))
       return yield* unsupported(`Model ${name} does not accept ${pdf ? "PDFs" : "images"}`);
-    if (!pdf || (antigravity && !workspace && data.byteLength <= inlineBytes)) {
-      inline.push("data:" + mediaType + ";base64," + bytesToBase64(data));
+    const url = () => "data:" + mediaType + ";base64," + bytesToBase64(data);
+    if (!pdf) {
+      inline.push(url());
+      inlined += data.byteLength;
       continue;
     }
-    if (!workspace)
-      return yield* unsupported(
-        `Nanocode cannot send model ${name} a PDF without a workspace to read it from`,
-      );
     const file =
       (fileName ?? "")
         .replace(/^.*\//, "")
         .replace(/[^\w.-]+/g, "_")
         .replace(/^[._-]+/, "") || "attachment-" + (index + 1) + ".pdf";
+    if (
+      !fileless &&
+      inline.length + files.length < promptAttachments &&
+      data.byteLength <= promptFileBytes &&
+      inlined + data.byteLength <= inlineBytes
+    ) {
+      files.push({ file_data: url(), filename: file });
+      inlined += data.byteLength;
+      continue;
+    }
+    if (!workspace)
+      return yield* unsupported(
+        `Nanocode cannot send model ${name} this PDF without a workspace to read it from`,
+      );
     const path = workspace.root.replace(/\/$/, "") + "/uploads/" + file;
     yield* attempt(() => workspace.host.writeBytes(path, data, false));
-    files.push({ name: file, path, type: mediaType, size: data.byteLength });
+    uploads.push({ name: file, path, type: mediaType, size: data.byteLength });
   }
   return {
-    prompt: Transport.prompt(text, { attachments: files }),
+    prompt: Transport.prompt(text, { attachments: uploads }),
     images: inline.length ? inline : undefined,
+    files: files.length ? files : undefined,
   };
 });
 
@@ -390,12 +415,14 @@ function makeEngine(
         text: string,
         model?: string,
         images?: string[],
+        files?: Contracts.PromptFile[],
       ) {
         const result = yield* attempt(() =>
           runtime.submit(name, {
             request_id: id,
             prompt: text,
             images,
+            files,
             metadata: { text, model },
           }),
         );
@@ -644,7 +671,8 @@ function makeEngine(
           const turn = yield* attempt(() => runtime.turn(name, row.id));
           if (turn?.last_seq != null && row.id !== entry.active)
             yield* attempt(() => inbox.clear(row.id));
-          else if (!turn) yield* submit(session, row.id, row.text, row.model, row.images);
+          else if (!turn)
+            yield* submit(session, row.id, row.text, row.model, row.images, row.files);
         }
         return session;
       });
@@ -941,9 +969,9 @@ function makeEngine(
               }
             }
             const turnModel = sent.model?.modelName ?? entry.model;
-            const { prompt, images } =
+            const { prompt, images, files } =
               existing || !sent.attachments?.length
-                ? { prompt: text, images: undefined }
+                ? { prompt: text, images: undefined, files: undefined }
                 : yield* attach(
                     text,
                     sent.attachments,
@@ -954,8 +982,8 @@ function makeEngine(
             if (alarm && !driving)
               yield* alarm.schedule(name, { every: "10 seconds", payload: name });
             if (!existing) {
-              yield* attempt(() => inbox.add(id, prompt, sent.model?.modelName, images));
-              yield* submit(session, id, prompt, sent.model?.modelName, images);
+              yield* attempt(() => inbox.add(id, prompt, sent.model?.modelName, images, files));
+              yield* submit(session, id, prompt, sent.model?.modelName, images, files);
             }
             if (entry.paused) {
               entry.paused = undefined;
