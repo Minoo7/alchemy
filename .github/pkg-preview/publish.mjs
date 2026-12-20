@@ -5,7 +5,12 @@ import { join, relative } from "node:path";
 const target = process.env.PREVIEW_PACKAGE;
 if (
   !target ||
-  !["@alchemy.run/braintrust", "@alchemy.run/daytona", "@alchemy.run/depot", "@alchemy.run/nanocode"].includes(target)
+  ![
+    "@alchemy.run/braintrust",
+    "@alchemy.run/daytona",
+    "@alchemy.run/depot",
+    "@alchemy.run/nanocode",
+  ].includes(target)
 ) {
   throw new Error("PREVIEW_PACKAGE must name the Braintrust, Daytona, Depot, or Nanocode provider");
 }
@@ -18,7 +23,8 @@ const workspace = new Map(
     }),
   ).map((project) => [project.name, project]),
 );
-const manifestOf = (project) => JSON.parse(readFileSync(join(project.path, "package.json"), "utf8"));
+const manifestOf = (project) =>
+  JSON.parse(readFileSync(join(project.path, "package.json"), "utf8"));
 const workspaceDeps = (deps) =>
   Object.entries(deps ?? {})
     .filter(([, spec]) => String(spec).startsWith("workspace:"))
@@ -41,7 +47,9 @@ const visit = (name) => {
 };
 visit(target);
 for (const peer of workspaceDeps(manifestOf(workspace.get(target)).peerDependencies)) visit(peer);
-const projects = [...selected].map((name) => workspace.get(name)).filter((project) => !project.private);
+const projects = [...selected]
+  .map((name) => workspace.get(name))
+  .filter((project) => !project.private);
 
 const directories = projects.map((project) => `./${relative(process.cwd(), project.path)}`);
 if (process.argv.includes("--dry-run")) {
