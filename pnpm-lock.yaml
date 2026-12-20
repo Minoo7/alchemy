@@ -13435,8 +13435,8 @@ importers:
         specifier: ^3.0.1
         version: 3.0.1
       nanocode-ts:
-        specifier: https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz
-        version: https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz(@modelcontextprotocol/sdk@1.32.1(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.5.4))(@pierre/highlights@0.2.0)(@vercel/oidc@3.2.0)(express@5.2.1(supports-color@10.2.2))(hono@4.13.27)(next@16.5.2(@babel/core@8.0.7)(@opentelemetry/api@1.10.0)(@playwright/test@1.64.0)(@types/node@26.6.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(postgres@4.3.0)(react@19.3.1)(supports-color@10.2.2)(typescript@7.1.0-beta)(ws@8.21.0)(zod@4.5.4)
+        specifier: https://github.com/Plana-Solutions/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz
+        version: https://github.com/Plana-Solutions/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz(@modelcontextprotocol/sdk@1.32.1(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.5.4))(@pierre/highlights@0.2.0)(@vercel/oidc@3.2.0)(express@5.2.1(supports-color@10.2.2))(hono@4.13.27)(next@16.5.2(@babel/core@8.0.7)(@opentelemetry/api@1.10.0)(@playwright/test@1.64.0)(@types/node@26.6.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(postgres@4.3.0)(react@19.3.1)(supports-color@10.2.2)(typescript@7.1.0-beta)(ws@8.21.0)(zod@4.5.4)
     devDependencies:
       '@alchemy.run/aws':
         specifier: workspace:*
@@ -32476,8 +32476,8 @@ packages:
     resolution: {integrity: sha512-Tz09sEL2EEuv5fFowm419c1+a/jSMiBjI9gHxVLrVdbUkkNUUfjsVYs9pVZu5oCon/kmRh9TfLEObFtkVxmY0w==}
     engines: {node: '>=8.0.0'}
 
-  nanocode-ts@https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz:
-    resolution: {integrity: sha512-0KNkcVp5K4EsGOE4mCEPC4oK4MmAPx+bP9dpd6y5K0xCy7G//VV+2DK2e+wMQUnOw8xzFwi+ekbLg7cfWMBpuQ==, tarball: https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz}
+  nanocode-ts@https://github.com/Plana-Solutions/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz:
+    resolution: {integrity: sha512-0KNkcVp5K4EsGOE4mCEPC4oK4MmAPx+bP9dpd6y5K0xCy7G//VV+2DK2e+wMQUnOw8xzFwi+ekbLg7cfWMBpuQ==, tarball: https://github.com/Plana-Solutions/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz}
     version: 1.0.0
     hasBin: true
     peerDependencies:
@@ -57965,7 +57965,7 @@ snapshots:
     dependencies:
       lru.min: 1.1.4
 
-  nanocode-ts@https://github.com/Minoo7/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz(@modelcontextprotocol/sdk@1.32.1(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.5.4))(@pierre/highlights@0.2.0)(@vercel/oidc@3.2.0)(express@5.2.1(supports-color@10.2.2))(hono@4.13.27)(next@16.5.2(@babel/core@8.0.7)(@opentelemetry/api@1.10.0)(@playwright/test@1.64.0)(@types/node@26.6.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(postgres@4.3.0)(react@19.3.1)(supports-color@10.2.2)(typescript@7.1.0-beta)(ws@8.21.0)(zod@4.5.4):
+  nanocode-ts@https://github.com/Plana-Solutions/nanocode-ts/releases/download/build-2019262/nanocode-ts-2019262.tgz(@modelcontextprotocol/sdk@1.32.1(@cfworker/json-schema@4.1.1)(supports-color@10.2.2)(zod@4.5.4))(@pierre/highlights@0.2.0)(@vercel/oidc@3.2.0)(express@5.2.1(supports-color@10.2.2))(hono@4.13.27)(next@16.5.2(@babel/core@8.0.7)(@opentelemetry/api@1.10.0)(@playwright/test@1.64.0)(@types/node@26.6.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(postgres@4.3.0)(react@19.3.1)(supports-color@10.2.2)(typescript@7.1.0-beta)(ws@8.21.0)(zod@4.5.4):
     dependencies:
       '@yowasp/clang': 22.0.0-git20695-13
       accounts: 1.0.0-alpha.20261117214203-d38fbea(mppx@0.20.1)(react@19.3.1)(typescript@7.1.0-beta)(viem@2.57.19)(zod@4.5.4)
