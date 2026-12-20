@@ -1,0 +1,72 @@
+name: Fork Package Preview Publish
+
+# Publishes one batch that fork-preview.yml packed. pkg.pr.new allows one
+# publish per workflow run and at most 99 MB per publish, so fork-preview.yml
+# dispatches this once per batch. The CLI files the packages under the commit
+# it checks out (`git rev-parse HEAD`), which is the commit that was packed.
+#
+# GitHub dispatches only workflows that also exist on the default branch, so
+# this file is on main too; each run uses the copy on the dispatched branch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: The fork-preview.yml run that packed the batches
+        required: true
+      batch:
+        description: The batch to publish
+        required: true
+      sha:
+        description: The commit the batches were packed from
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: fork-preview-publish-${{ inputs.sha }}-${{ inputs.batch }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Plana-Solutions/alchemy'
+    name: Publish batch ${{ inputs.batch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the packed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Setup tools
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          install: false
+
+      - name: Install the pinned preview publisher
+        run: pnpm --dir .github/pkg-preview install --ignore-workspace --frozen-lockfile --ignore-scripts
+
+      - name: Download the batches
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: preview-batches
+          path: .pkg-batches
+          run-id: ${{ inputs.source_run }}
+          github-token: ${{ github.token }}
+
+      - name: Publish the batch
+        env:
+          BATCH: ${{ inputs.batch }}
+        run: >-
+          node .github/pkg-preview/node_modules/pkg-pr-new/bin/cli.js publish
+          --no-compact --no-template --comment=off
+          ".pkg-batches/$BATCH/"*.tgz
+
+      # The run that publishes the last batch installs the preview as a
+      # consumer; the others find a package missing and stop there.
+      - name: Verify the preview from a fresh consumer
+        run: node .github/pkg-preview/verify.mjs .pkg-batches/manifest.json
