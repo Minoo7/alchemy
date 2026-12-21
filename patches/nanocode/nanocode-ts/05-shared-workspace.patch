@@ -1,0 +1,250 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index c426741..9e7bd69 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -7,6 +7,7 @@ import type * as Python from '../bash/Python.ts'
+ import type * as SqlFileSystem from '../bash/SqlFileSystem.ts'
+ import * as Contracts from '../Contracts.ts'
+ import type * as HostCells from '../HostCells.ts'
++import * as Files from '../internal/Files.ts'
+ import * as EventHub from '../EventHub.ts'
+ import * as Remote from '../Remote.ts'
+ import type * as AppRunner from './internal/AppRunner.ts'
+@@ -3706,7 +3707,8 @@ export function compose<E extends Env>(
+       return json({ error: 'invalid session encoding' }, 400)
+     }
+     if (!name || name.includes('\0')) return json({ error: 'invalid session name' }, 400)
+-    if (Number(request.headers.get('content-length') ?? 0) > valueLimit)
++    const requestLimit = files ? Files.maxPdfBytes : valueLimit
++    if (Number(request.headers.get('content-length') ?? 0) > requestLimit)
+       return json({ error: tooLarge }, 413)
+ 
+     const subscription = false
+@@ -3940,6 +3942,12 @@ export declare namespace create {
+     workspace?:
+       | false
+       | {
++          /** Shared with the split sandbox. File transport and prompt paths use this storage. */
++          storage?(
++            session: { account: string; object: string; scope: string },
++            env: E,
++          ): Promise<Files.Storage>
++          instructions?: string
+           blobs?(authority: SessionAuthority, env: E): SqlFileSystem.BlobStore | undefined
+           commands?:
+             | Record<string, Command.Handler>
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 8d89667..edf7b8b 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -1683,12 +1683,27 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     spares.set(key, list)
+   }
+ 
+-  function workspaceFs(
++  async function storage(
++    session: AgentSessionStub,
++    scope: string,
++    authority: App.SessionAuthority,
++    env: E,
++  ) {
++    if (!app.workspace || !app.workspace.storage) return
++    const object = session.id?.toString()
++    if (!object) throw new Error('shared storage requires a session object')
++    return app.workspace.storage({ account: authority.account_id, object, scope }, env)
++  }
++
++  async function workspaceFs(
++    stub: AgentSessionStub,
+     sql: Contracts.SqlHost,
+     scope: string,
+     authority: App.SessionAuthority,
+     env: E,
+-  ): SqlFileSystem.SqlFileSystem {
++  ): Promise<Files.Storage> {
++    const shared = await storage(stub, scope, authority, env)
++    if (shared) return shared
+     const workspace = app.workspace === false ? undefined : app.workspace
+     const blobs = workspace?.blobs?.(authority, env)
+     return SqlFileSystem.create(sql, {
+@@ -1703,7 +1718,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+   async function promptMedia(
+     input: Record<string, unknown>,
+     descriptor: App.SessionDescriptor,
+-    fs: () => SqlFileSystem.SqlFileSystem,
++    fs: () => Promise<Files.Storage>,
+   ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
+     const paths = [input.images, input.files].flatMap((list) => (Array.isArray(list) ? list : []))
+     if (
+@@ -1712,7 +1727,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+     )
+       return {}
+-    const { images, files } = await Files.promptMedia(fs(), paths, {
++    const { images, files } = await Files.promptMedia(await fs(), paths, {
+       root: app.workspace?.cwd ?? '/workspace',
+     })
+     return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+@@ -1741,7 +1756,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       const baseEnv =
+         typeof workspace?.env === 'function' ? await workspace.env(authority, env) : workspace?.env
+       const knownReads =
+-        cwd === '/workspace' && (workspaceEmpty || workspaceInstructions !== undefined)
++        !workspace?.storage &&
++        cwd === '/workspace' &&
++        (workspaceEmpty || workspaceInstructions !== undefined)
+           ? new Map<string, string | null>([
+               ['/workspace/AGENTS.override.md', null],
+               ['/workspace/AGENTS.md', workspaceInstructions ?? null],
+@@ -1764,7 +1781,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           ...(sql.value_limit !== undefined ? { valueLimit: sql.value_limit } : {}),
+           ...(workspaceEmpty ? { workspaceEmpty: true } : {}),
+         },
+-        { knownReads },
++        { knownReads, instructions: workspace?.instructions },
+       )
+     }
+     if (!options.localWorkspace) {
+@@ -3008,7 +3025,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
+       }
+       const media = await promptMedia(parsed, ref.descriptor, () =>
+-        workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
++        workspaceFs(ref.stub, remoteSql, scope, ref.descriptor, ref.env),
+       )
+       await runtime.submit(scope, {
+         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
+@@ -4240,7 +4257,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           }
+         }
+         const media = await promptMedia(input, descriptor, () =>
+-          workspaceFs(session.remoteSql, scope, descriptor, env),
++          workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+         )
+         const submitted = await session.runtime.submit(scope, {
+           ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+@@ -4443,7 +4460,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+               }
+ 
+             const media = await promptMedia(input, descriptor, () =>
+-              workspaceFs(session.remoteSql, scope, descriptor, env),
++              workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+             )
+ 
+             const submitted = await session.runtime.submit(scope, {
+@@ -4672,7 +4689,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                 }
+ 
+               const media = await promptMedia(input, descriptor, () =>
+-                workspaceFs(session.remoteSql, scope, descriptor, env),
++                workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+               )
+ 
+               const submitted = await session.runtime.submit(scope, {
+@@ -5887,15 +5904,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const url = new URL(request.url)
+     if (request.method === 'GET') {
+       const meta = Lease.alive(await stub.readMeta({ scope }))
+-      const fs = workspaceFs(
++      const fs = await workspaceFs(
++        stub,
+         RemoteSql.readOnly(stub, { valueLimit: meta.value_limit }),
+         scope,
+-        params.descriptor,
++        descriptor,
+         env,
+       )
+-      return url.searchParams.has('list')
+-        ? await Files.listing(fs, rest, { root })
+-        : await Files.response(fs, rest, { root })
++      if (url.searchParams.has('list')) return Files.listing(fs, rest, { root })
++      const path = Files.resolve(rest, root)
++      if (!path || path === root) return json({ error: 'invalid file path' }, 400)
++      return fs.download ? fs.download(path) : Files.response(fs, rest, { root })
+     }
+     if (request.method !== 'POST' || rest) return json({ error: 'method not allowed' }, 405)
+     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
+@@ -5910,13 +5929,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     )
+     if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
+     const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
+-    const fs = workspaceFs(remoteSql, scope, params.descriptor, env)
+-    const bytes = new Uint8Array(await request.arrayBuffer())
+-    const uploaded = await Files.upload(fs, url.searchParams.get('name') ?? '', bytes, {
++    const fs = await workspaceFs(stub, remoteSql, scope, descriptor, env)
++    const options = {
++      name: url.searchParams.get('name') ?? '',
+       dir: root + '/uploads',
+       replace: url.searchParams.get('replace') === '1',
+-    })
+-    void env
++    }
++    if (fs.upload) return fs.upload(request, options)
++    const bytes = new Uint8Array(await request.arrayBuffer())
++    const uploaded = await Files.upload(fs, options.name, bytes, options)
+     return uploaded instanceof Response ? uploaded : json(uploaded)
+   }
+ 
+diff --git a/src/cloudflare/internal/SandboxClient.ts b/src/cloudflare/internal/SandboxClient.ts
+index 5600e1d..32bef60 100644
+--- a/src/cloudflare/internal/SandboxClient.ts
++++ b/src/cloudflare/internal/SandboxClient.ts
+@@ -57,7 +57,7 @@ function abortable<T>(
+ export function workspace(
+   service: Service | (() => Service),
+   call: Call,
+-  options?: { knownReads?: Map<string, string | null> | undefined },
++  options?: { instructions?: string; knownReads?: Map<string, string | null> | undefined },
+ ): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+   const current = typeof service === 'function' ? service : () => service
+   const cwd = call.cwd ?? '/workspace'
+@@ -72,7 +72,7 @@ export function workspace(
+         }
+       : { ...stateCall }
+   const host: Contracts.WorkspaceHost = {
+-    instructions,
++    instructions: options?.instructions ?? instructions,
+     read: (path) => {
+       if (knownReads && knownReads.size > 0) {
+         const resolved = FileSystem.resolvePath(cwd, path)
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index 55a1642..0e8f89a 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -32,6 +32,11 @@ export type Attachment = { name: string; path: string; type: string; size: numbe
+ 
+ export type Options = { root?: string; maxBytes?: number }
+ 
++export type Storage = FileSystem & {
++  download?(path: string): Promise<Response>
++  upload?(request: Request, options: UploadOptions & { name: string }): Promise<Response>
++}
++
+ export type UploadOptions = {
+   dir?: string
+   maxBytes?: number
+@@ -189,6 +194,14 @@ export async function upload(
+   const existing = (await fs.stat(dir).catch(() => null))
+     ? await fs.list(dir).catch(() => [] as string[])
+     : []
++  const destination = uploadPath(name, existing, options)
++  if (destination instanceof Response) return destination
++  await write(fs, destination.path, bytes)
++  return { ...destination, type, size: bytes.length }
++}
++
++export function uploadPath(name: string, existing: string[], options: UploadOptions) {
++  const dir = options.dir ?? uploads
+   const safe = safeName(name)
+   const taken = new Set(existing)
+   const replacing = options.replace === true && taken.has(safe)
+@@ -200,8 +213,7 @@ export async function upload(
+   let chosen = safe
+   if (!replacing) for (let n = 2; taken.has(chosen); n++) chosen = stem + '-' + n + extension
+   const path = dir + '/' + chosen
+-  await write(fs, path, bytes)
+-  return { name: chosen, path, type, size: bytes.length }
++  return { name: chosen, path }
+ }
+ 
+ function base64(bytes: Uint8Array): string {

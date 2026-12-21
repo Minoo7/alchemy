@@ -1,0 +1,172 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index 9e7bd69..13d7b3a 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -3908,9 +3908,16 @@ export declare namespace create {
+       | (() => Promise<WebAssembly.Module>)
+     mcp?: {
+       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
++      /**
++       * A function is called again whenever a warm session is acquired, and a changed
++       * list reopens the runtime on the same event log. A rejection fails the request.
++       */
+       servers:
+         | Contracts.McpServer[]
+-        | ((authority: SessionAuthority, env: E) => Contracts.McpServer[])
++        | ((
++            authority: SessionAuthority,
++            env: E,
++          ) => Contracts.McpServer[] | Promise<Contracts.McpServer[]>)
+       store?(env: E): Contracts.McpStore | undefined
+     }
+     onTurnComplete?(event: TurnComplete, env: E): void | Promise<void>
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 6c8ca5a..787c233 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -405,6 +405,8 @@ type RunnerRef<E extends App.Env> = {
+   syncHands?: (() => Promise<void>) | undefined
+   hasSubagentEvents?: boolean | undefined
+   live: (events: Contracts.LoggedEvent[]) => void
++  // The MCP server list the runtime opened with, and the authority that resolved it.
++  mcp?: { authority: App.SessionAuthority; key: string } | undefined
+   metadata: Record<string, string>
+   modelStreamOutcome?:
+     | ((outcome: { producedOutput: boolean; stalled: boolean }) => void)
+@@ -927,6 +929,16 @@ function settledWithin(promise: Promise<unknown>, ms = retireTimeoutMs): Promise
+   })
+ }
+ 
++// workerd refuses I/O through an object another request created. A warm runtime
++// that holds one fails its reads this way until it is reopened.
++function isStaleRequestIo(error: unknown): boolean {
++  const message = error instanceof Error ? error.message : String(error)
++  return (
++    message.startsWith('durability store failed: ') &&
++    message.includes('Cannot perform I/O on behalf of a different request.')
++  )
++}
++
+ export function configDigest(
+   descriptor: App.SessionDescriptor,
+   provider: Contracts.ModelProvider,
+@@ -1819,17 +1831,32 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     })
+   }
+ 
+-  function buildMcp(authority: App.SessionAuthority, env: E) {
++  async function mcpServerList(
++    authority: App.SessionAuthority,
++    env: E,
++  ): Promise<Contracts.McpServer[]> {
+     const rawServers = app.mcp?.servers
+     const servers =
+-      typeof rawServers === 'function' ? rawServers(authority, env) : (rawServers ?? [])
++      typeof rawServers === 'function' ? await rawServers(authority, env) : (rawServers ?? [])
++    return [...servers]
++  }
++
++  // A runtime keeps the MCP servers it opened with, so a warm one is reused only while
++  // the list is unchanged. A failed lookup rejects, so a turn never runs on a stale list.
++  async function mcpUnchanged(ref: RunnerRef<E>, env: E): Promise<boolean> {
++    return !ref.mcp || JSON.stringify(await mcpServerList(ref.mcp.authority, env)) === ref.mcp.key
++  }
++
++  async function buildMcp(authority: App.SessionAuthority, env: E, ref: RunnerRef<E>) {
++    const servers = await mcpServerList(authority, env)
++    ref.mcp = { authority, key: JSON.stringify(servers) }
+     const sessionFetch: SessionOptions.Fetch = app.mcp?.fetch
+       ? app.mcp.fetch(authority, env)
+       : (input, init) => fetch(input, init)
+     return {
+       fetch: (subagent?: Contracts.Subagent): SessionOptions.Fetch =>
+         app.mcp?.fetch ? app.mcp.fetch(authority, env, subagent) : sessionFetch,
+-      servers: [...servers],
++      servers,
+       session: sessionFetch,
+       store: app.mcp?.store?.(env),
+     }
+@@ -2007,7 +2034,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const handsMode =
+       app.hands === 'always' || (app.hands === 'attached' && openOptions.attachedHands.length > 0)
+     const mcp = {
+-      ...buildMcp(authority, env),
++      ...(await buildMcp(authority, env, ref)),
+       waitUntil: (promise: Promise<unknown>) => {
+         if (ref.waitUntil) ref.waitUntil(promise)
+         else void promise
+@@ -3535,9 +3562,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+     const retireBytes = runtimeMemoryBudgetBytes
+     const existing = warm.get(key)
++    const mcpCurrent = !existing || (await mcpUnchanged(existing.ref, env))
+ 
+     if (
+       existing &&
++      mcpCurrent &&
+       !acquireOptions.forceBegin &&
+       !acquireOptions.ifIdle &&
+       acquireOptions.child === undefined &&
+@@ -3629,18 +3658,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const started = subscribing(descriptor, input, env)
+     const mcpStore = app.mcp?.store?.(env)
+     if (mcpStore) {
+-      try {
+-        const rawServers = app.mcp?.servers
+-        const prefetchAuthority: App.SessionAuthority = {
+-          account_id: descriptor.account_id,
+-          ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
+-          session_id: '',
+-          session_name: descriptor.session_name,
+-        }
+-        const servers =
+-          typeof rawServers === 'function' ? rawServers(prefetchAuthority, env) : (rawServers ?? [])
+-        if (servers.length > 0) Mcp.prefetch(mcpStore, servers)
+-      } catch {}
++      // A child resolves its servers as its parent session, as openRuntime does.
++      const child = acquireOptions.child
++        ? (JSON.parse(acquireOptions.child.info) as SessionOptions.Child)
++        : existing?.ref.child
++      const prefetchAuthority: App.SessionAuthority = {
++        account_id: descriptor.account_id,
++        ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
++        session_id: '',
++        session_name: child
++          ? (JSON.parse(child.parent) as { session_name: string }).session_name
++          : descriptor.session_name,
++      }
++      void mcpServerList(prefetchAuthority, env).then(
++        (servers) => {
++          if (servers.length > 0) Mcp.prefetch(mcpStore, servers)
++        },
++        () => undefined,
++      )
+     }
+     // If no reusable warm session exists, check isolate admission BEFORE taking a DO lease
+     // or instantiating WASM so saturated isolates refuse cleanly without OOM-killing active work.
+@@ -3819,6 +3854,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+ 
+       if (
+         existing &&
++        mcpCurrent &&
+         !keepsCrossRequestIo(existing) &&
+         existing.epoch === begun.epoch &&
+         existing.runtime.reusable &&
+@@ -5712,9 +5748,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             return next
+           })
+         } catch (error) {
+-          if (!(error instanceof RemoteSql.StaleLeaseError)) throw error
+-          await evict(key, held)
+-          if (error.deleted) return json({ error: 'session deleted' }, 410)
++          if (error instanceof RemoteSql.StaleLeaseError) {
++            await evict(key, held)
++            if (error.deleted) return json({ error: 'session deleted' }, 410)
++          } else if (isStaleRequestIo(error)) {
++            // Read the same cursor cold. An idle runtime is reopened by its next acquire.
++            if (!driving.has(key) && !isKeyActive(key) && !keepsCrossRequestIo(held))
++              await evict(key, held)
++          } else throw error
+           priorModelCalls = undefined
+         }
+       }

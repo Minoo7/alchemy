@@ -26,7 +26,7 @@ prepare() (
 prepare nanocodex nanocode \
   5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 1a940da0d1441d4950b1f255b8cdbb7b808f68ee
 prepare nanocode-ts nanocode-ts \
-  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad 8cad391dea47cf27d0abfda4f7da6d0f6c987396
+  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad b893168fcfe2853296e145eeadd59773d61a189e
 
 cd "$work/nanocodex"
 date=$(git show -s --format=%cI HEAD)
@@ -38,9 +38,25 @@ cat sdk-revision.json
 node scripts/wasm.mjs
 
 npm ci --ignore-scripts --no-audit --no-fund
-NANOCODE_BUILD_STD=0 NANOCODE_CC="${NANOCODE_CC:-clang-22}" node scripts/build.mjs
+if [[ ${NANOCODE_REUSE_WASM:-0} == 1 ]]; then
+  curl -fsSL --retry 3 -o ../seed.tgz \
+    https://github.com/Plana-Solutions/alchemy/releases/download/nanocode-sdk-6120d9534ed8/nanocode-ts-6120d9534ed8.tgz
+  echo '59203468ce9ccde081cbbd42d68d0af424f0b1ae9dcc94261e45198750727bc5  ../seed.tgz' | sha256sum -c -
+  mkdir ../seed
+  tar xzf ../seed.tgz -C ../seed --strip-components=1 package/dist
+  node --input-type=module <<'JS'
+import { copyFileSync, mkdirSync } from 'node:fs';
+import { current, fingerprint, manifestName, outputs } from './scripts/wasm.mjs';
+if (!current('../seed/dist', fingerprint())) throw Error('WASM inputs changed. Run a full build.');
+mkdirSync('dist', { recursive: true });
+for (const name of [...outputs, manifestName]) copyFileSync('../seed/dist/' + name, 'dist/' + name);
+JS
+else
+  NANOCODE_BUILD_STD=0 NANOCODE_CC="${NANOCODE_CC:-clang-22}" node scripts/build.mjs
+fi
 npm run build:ts
 npm run check:types
+node --test test/cloudflare-mcp-warm.test.ts
 archive=$(npm pack --silent --ignore-scripts --pack-destination "$work")
 mkdir "$work/packed"
 tar xzf "$work/$archive" --strip-components=1 -C "$work/packed"
@@ -48,5 +64,8 @@ node --input-type=module <<'JS'
 import { current, fingerprint } from "./scripts/wasm.mjs";
 if (!current("../packed/dist", fingerprint())) throw Error("Packed WASM failed verification");
 JS
+cp -r "$patches/tests" "$work/packed/"
+ln -s "$PWD/node_modules" "$work/node_modules"
+node --test "$work/packed/tests/"*.ts
 cp "$work/$archive" "$out"
 sha256sum "$out"

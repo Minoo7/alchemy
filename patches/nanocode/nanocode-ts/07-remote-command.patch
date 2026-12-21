@@ -1,0 +1,162 @@
+diff --git a/src/bash/Command.ts b/src/bash/Command.ts
+index 2017c0d..ef70114 100644
+--- a/src/bash/Command.ts
++++ b/src/bash/Command.ts
+@@ -1,2 +1,97 @@
+ export { CommandError, PipeError, streaming } from './internal/Shell.ts'
+ export type { CommandContext as Context, CommandHandler as Handler } from './internal/Shell.ts'
++
++import type { CommandHandler } from './internal/Shell.ts'
++
++export interface RunnerRequest {
++  /** The session's prefix: lowercase letters, digits and `-`. */
++  session: string
++  /** Arguments after the program name. */
++  args: string[]
++  cwd: string
++  /** The shell's exported variables, never the host's. */
++  env: Record<string, string>
++  /** Present only when the command read nonempty standard input. */
++  stdin?: string
++  /** Milliseconds the command may run. */
++  timeoutMs: number
++  /** Whether the command may reach the internet. */
++  network: boolean
++}
++
++/** The runner's JSON reply. A non-2xx status reports a runner failure as text. */
++export interface RunnerResult {
++  stdout: string
++  stderr: string
++  exitCode: number
++}
++
++/** Delegate a command to a private service mounting the same session directory.
++ * Only shell input, arguments and exports travel to the runner. */
++export function remote(
++  runner: { fetch(url: string, init: RequestInit): Promise<Response> },
++  session: string,
++  network = false,
++  url = 'https://runner/run',
++): CommandHandler {
++  return async (ctx) => {
++    const stdin = ctx.stdin.attached ? await ctx.stdin.text() : ''
++    const request: RunnerRequest = {
++      session,
++      args: ctx.args,
++      cwd: ctx.cwd,
++      env: ctx.env,
++      ...(stdin ? { stdin } : {}),
++      timeoutMs: ctx.limits.timeoutMs,
++      network,
++    }
++    const response = await runner.fetch(url, {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify(request),
++      signal: ctx.signal,
++    })
++    const body = await bounded(response, ctx.limits.maxBufferLength)
++    if (body === undefined) {
++      ctx.stderr.write(ctx.name + ": the runner's reply exceeded the shell's buffer\n")
++      return 1
++    }
++    if (!response.ok) {
++      ctx.stderr.write(ctx.name + ': runner failed (' + response.status + '): ' + body + '\n')
++      return 1
++    }
++    const result = parseResult(body)
++    if (!result) {
++      ctx.stderr.write(ctx.name + ": the runner's reply is not a RunnerResult\n")
++      return 1
++    }
++    ctx.stdout.write(result.stdout)
++    ctx.stderr.write(result.stderr)
++    return result.exitCode
++  }
++}
++
++async function bounded(response: Response, maxBytes: number) {
++  const reader = response.body?.getReader()
++  if (!reader) return ''
++  const decoder = new TextDecoder()
++  let body = ''
++  let size = 0
++  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
++    size += chunk.value.byteLength
++    if (size > maxBytes) {
++      await reader.cancel()
++      return undefined
++    }
++    body += decoder.decode(chunk.value, { stream: true })
++  }
++  return body + decoder.decode()
++}
++
++function parseResult(body: string): RunnerResult | undefined {
++  try {
++    const { stdout, stderr, exitCode } = JSON.parse(body)
++    if (typeof stdout === 'string' && typeof stderr === 'string' && Number.isInteger(exitCode))
++      return { stdout, stderr, exitCode }
++  } catch {}
++}
+diff --git a/src/cloudflare/Sandbox.ts b/src/cloudflare/Sandbox.ts
+index 4149387..3b48a9c 100644
+--- a/src/cloudflare/Sandbox.ts
++++ b/src/cloudflare/Sandbox.ts
+@@ -43,7 +43,6 @@ const directFetch = Egress.guard((input, init) => globalThis.fetch(input, init))
+ 
+ export function create<E extends Env = Env>(options: create.Options<E>): create.ReturnType<E> {
+   const idleCache = new Map<string, CachedEntry<E>>()
+-  const activeControllers = new Map<string, AbortController>()
+   const keyGenerations = new Map<string, number>()
+ 
+   IsolateMemory.registerOverhead('sandbox', () => {
+@@ -184,6 +183,25 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
+     }
+   }
+ 
++  return serve<E>(withHost, (call) => {
++    const key = call.object + ':' + call.scope
++    keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1)
++    const entry = idleCache.get(key)
++    idleCache.delete(key)
++    entry?.fs.evictCache(0)
++  })
++}
++
++/** Adapt a workspace host to the split sandbox RPC service, including cancellation. */
++export function serve<E>(
++  withHost: <T>(
++    env: E,
++    call: Call,
++    run: (host: Contracts.WorkspaceHost) => Promise<T>,
++  ) => Promise<T>,
++  invalidate?: (call: Pick<Call, 'object' | 'scope'>) => void,
++): create.ReturnType<E> {
++  const activeControllers = new Map<string, AbortController>()
+   function withAbort<T>(
+     runId: string | undefined,
+     fn: (signal: AbortSignal) => Promise<T>,
+@@ -204,11 +222,7 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
+     }
+ 
+     async invalidate(call: Pick<Call, 'object' | 'scope'>): Promise<void> {
+-      const key = call.object + ':' + call.scope
+-      keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1)
+-      const entry = idleCache.get(key)
+-      idleCache.delete(key)
+-      entry?.fs.evictCache(0)
++      invalidate?.(call)
+     }
+ 
+     read(call: Call, path: string): Promise<string | null> {
+@@ -301,7 +315,7 @@ export declare namespace create {
+     pythonUnavailable?: string | undefined
+   }
+ 
+-  type ReturnType<E extends Env = Env> = {
++  type ReturnType<E = Env> = {
+     default: ExportedHandler<E>
+     SandboxRunner: new (ctx: ExecutionContext, env: E) => WorkerEntrypoint<E> & Service
+   }

@@ -1,0 +1,269 @@
+diff --git a/package.json b/package.json
+index 5405360..649cb3f 100644
+--- a/package.json
++++ b/package.json
+@@ -73,6 +73,10 @@
+       "types": "./dist/cloudflare/Python.d.ts",
+       "default": "./dist/cloudflare/Python.js"
+     },
++    "./cloudflare/workspace": {
++      "types": "./dist/cloudflare/R2Workspace.d.ts",
++      "default": "./dist/cloudflare/R2Workspace.js"
++    },
+     "./cloudflare/sandbox": {
+       "types": "./dist/cloudflare/Sandbox.d.ts",
+       "default": "./dist/cloudflare/Sandbox.js"
+diff --git a/src/cloudflare/R2Workspace.ts b/src/cloudflare/R2Workspace.ts
+new file mode 100644
+index 0000000..c75aab4
+--- /dev/null
++++ b/src/cloudflare/R2Workspace.ts
+@@ -0,0 +1,236 @@
++import * as FileSystem from '../bash/FileSystem.ts'
++import * as MemoryFileSystem from '../bash/MemoryFileSystem.ts'
++import * as Mount from '../bash/Mount.ts'
++import * as Files from '../internal/Files.ts'
++
++export const root = Files.workspace
++const sessionPattern = /^[a-z0-9-]{1,64}$/
++export const defaultFileBytes = 32 * 1024 * 1024
++
++export async function workspacePrefix(account: string, ...scope: string[]): Promise<string> {
++  const encoded = new TextEncoder().encode(JSON.stringify([account, ...scope]))
++  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded))
++  return (
++    'nc-' +
++    Array.from(digest.subarray(0, 20), (byte) => byte.toString(16).padStart(2, '0')).join('')
++  )
++}
++
++/**
++ * The workspace prefix of an Agent session, for uploading files before or
++ * between turns. `sessions` is the Agent's `AgentSession` namespace.
++ */
++export const sessionWorkspacePrefix = (
++  sessions: DurableObjectNamespace,
++  account: string,
++  name: string,
++) =>
++  workspacePrefix(account, sessions.idFromName(JSON.stringify([account, name])).toString(), 'owner')
++
++/**
++ * The bucket key of a workspace path, such as `/workspace/uploads/report.pdf`.
++ *
++ * **Example:** Upload a file a session will find in `/workspace/uploads`
++ * ```ts
++ * const prefix = await sessionWorkspacePrefix(env.SESSIONS, account, "review-1");
++ * await env.FILES.put(workspaceKey(prefix, "/workspace/uploads/report.pdf"), pdf);
++ * ```
++ */
++export const workspaceKey = (session: string, path: string) => {
++  checkSession(session)
++  const target = FileSystem.normalize(path)
++  if (!target.startsWith(root + '/')) throw new RangeError(path + ' is not inside ' + root)
++  return session + target.slice(root.length)
++}
++
++/** Delete every file of a workspace. Deleting an empty workspace does nothing. */
++export async function deleteWorkspace(bucket: R2Bucket, session: string) {
++  checkSession(session)
++  for (;;) {
++    const { objects } = await bucket.list({ prefix: session + '/' })
++    if (!objects.length) return
++    await bucket.delete(objects.map(({ key }) => key))
++  }
++}
++
++function checkSession(session: string) {
++  if (!sessionPattern.test(session))
++    throw new RangeError('A workspace session is 1-64 lowercase letters, digits and -')
++}
++
++async function mediaType(request: Request) {
++  const reader = request.clone().body?.getReader()
++  if (!reader) return 'application/octet-stream'
++  const head = new Uint8Array(12)
++  let length = 0
++  try {
++    while (length < head.length) {
++      const chunk = await reader.read()
++      if (chunk.done) break
++      const bytes = chunk.value.subarray(0, head.length - length)
++      head.set(bytes, length)
++      length += bytes.length
++    }
++  } finally {
++    void reader.cancel().catch(() => undefined)
++  }
++  return Files.sniff(head.subarray(0, length)).split(';')[0]!
++}
++
++/** Mount one session prefix at /workspace. Other directories are local to this invocation. */
++export function storage(
++  bucket: R2Bucket,
++  session: string,
++  maxFileBytes = defaultFileBytes,
++): Files.Storage {
++  checkSession(session)
++  const fs = Mount.create(MemoryFileSystem.create({ maxFileBytes }), {
++    mounts: { [root]: bucketFileSystem(bucket, session + '/', maxFileBytes) },
++  })
++  return Object.assign(fs, {
++    async download(path: string) {
++      const file = await bucket.get(workspaceKey(session, path))
++      if (!file) return Response.json({ error: 'No such file' }, { status: 404 })
++      return new Response(file.body, {
++        headers: {
++          'cache-control': 'private, no-store',
++          'content-type': file.httpMetadata?.contentType ?? 'application/octet-stream',
++          'content-disposition': 'attachment',
++          'x-content-type-options': 'nosniff',
++        },
++      })
++    },
++    async upload(request: Request, options: Files.UploadOptions & { name: string }) {
++      const length = request.headers.get('content-length')
++      if (!length || !request.body)
++        return Response.json({ error: 'Upload requires a known length' }, { status: 411 })
++      const size = Number(length)
++      const type = await mediaType(request)
++      const limit = options.maxBytes ?? Files.maxBytes(type)
++      if (!Number.isSafeInteger(size) || size < 0 || size > limit)
++        return Response.json(
++          { error: 'attachments are at most ' + limit + ' bytes' },
++          { status: 413 },
++        )
++      const directory = workspaceKey(session, options.dir ?? Files.uploads) + '/'
++      const page = await bucket.list({
++        prefix: directory,
++        limit: (options.maxFiles ?? Files.maxUploads) + 1,
++      })
++      const existing = page.objects.map((o) => o.key.slice(directory.length)).filter(Boolean)
++      const target = Files.uploadPath(options.name, existing, options)
++      if (target instanceof Response) return target
++      const replace = options.replace && existing.includes(target.name)
++      if (!replace && page.truncated)
++        return Response.json({ error: 'Too many uploads' }, { status: 409 })
++      const object = await bucket.put(workspaceKey(session, target.path), request.body, {
++        httpMetadata: { contentType: type },
++        ...(replace ? {} : { onlyIf: { etagDoesNotMatch: '*' } }),
++      })
++      if (!object)
++        return Response.json(
++          { error: 'Concurrent upload. Retry with another name' },
++          { status: 409 },
++        )
++      return Response.json({ ...target, type, size: object.size })
++    },
++  })
++}
++
++/** The bucket's keys under `prefix` as a file system. A key ending in `/` marks an empty directory. */
++function bucketFileSystem(bucket: R2Bucket, prefix: string, maxFileBytes: number) {
++  const fail = (code: string, path: string): never => {
++    throw new FileSystem.FsError(code, path)
++  }
++  const fileKey = (path: string) => prefix + FileSystem.normalize(path).slice(1)
++  const dirKey = (path: string) =>
++    FileSystem.normalize(path) === '/' ? prefix : fileKey(path) + '/'
++  const keys = async function* (from: string) {
++    let cursor: string | undefined
++    do {
++      const page = await bucket.list({ prefix: from, cursor })
++      for (const object of page.objects) yield object.key
++      cursor = page.truncated ? page.cursor : undefined
++    } while (cursor)
++  }
++  const stat = async (path: string): Promise<FileSystem.FileStat | null> => {
++    if (FileSystem.normalize(path) === '/')
++      return { kind: 'directory', size: 0, mtime: 0, mode: 0o755 }
++    const object = await bucket.head(fileKey(path))
++    if (object)
++      return { kind: 'file', size: object.size, mtime: object.uploaded.getTime(), mode: 0o644 }
++    const inside = await bucket.list({ prefix: dirKey(path), limit: 1 })
++    return inside.objects.length ? { kind: 'directory', size: 0, mtime: 0, mode: 0o755 } : null
++  }
++  const list = async (path: string) => {
++    const from = dirKey(path)
++    const names = new Set<string>()
++    let cursor: string | undefined
++    do {
++      const page = await bucket.list({ prefix: from, delimiter: '/', cursor })
++      for (const object of page.objects)
++        if (object.key !== from) names.add(object.key.slice(from.length))
++      for (const dir of page.delimitedPrefixes) names.add(dir.slice(from.length, -1))
++      cursor = page.truncated ? page.cursor : undefined
++    } while (cursor)
++    if (!names.size) {
++      const found = await stat(path)
++      if (!found) fail('ENOENT', path)
++      if (found?.kind === 'file') fail('ENOTDIR', path)
++    }
++    return [...names].sort()
++  }
++  return {
++    stat,
++    list,
++    async read(path) {
++      const object = await bucket.get(fileKey(path))
++      if (!object) return fail((await stat(path)) ? 'EISDIR' : 'ENOENT', path)
++      if (object.size > maxFileBytes) {
++        await object.body.cancel()
++        return fail('EFBIG', path)
++      }
++      return new Uint8Array(await object.arrayBuffer())
++    },
++    async write(path, data, append) {
++      const old = append ? await bucket.get(fileKey(path)) : null
++      if ((old?.size ?? 0) + data.byteLength > maxFileBytes) {
++        await old?.body.cancel()
++        fail('EFBIG', path)
++      }
++      const object = await bucket.put(
++        fileKey(path),
++        old ? await new Blob([await old.arrayBuffer(), data.slice()]).arrayBuffer() : data,
++        append ? { onlyIf: old ? { etagMatches: old.etag } : { etagDoesNotMatch: '*' } } : {},
++      )
++      if (!object) fail('EBUSY', path)
++    },
++    async mkdir(path) {
++      if (!(await stat(path))) await bucket.put(dirKey(path), '')
++    },
++    async remove(path) {
++      const found = await stat(path)
++      if (!found) return fail('ENOENT', path)
++      if (found.kind === 'file') return bucket.delete(fileKey(path))
++      if ((await list(path)).length) return fail('ENOTEMPTY', path)
++      await bucket.delete(dirKey(path))
++    },
++    async rename(from, to) {
++      if (FileSystem.normalize(from) === FileSystem.normalize(to)) return
++      const found = await stat(from)
++      if (!found) return fail('ENOENT', from)
++      const moves: [string, string][] = []
++      if (found.kind === 'file') moves.push([fileKey(from), fileKey(to)])
++      else
++        for await (const key of keys(dirKey(from)))
++          moves.push([key, dirKey(to) + key.slice(dirKey(from).length)])
++      for (const [source, target] of moves) {
++        const object = await bucket.get(source)
++        if (object) await bucket.put(target, object.body)
++      }
++      // One delete call takes at most 1000 keys.
++      for (let i = 0; i < moves.length; i += 1000)
++        await bucket.delete(moves.slice(i, i + 1000).map(([source]) => source))
++    },
++  } satisfies FileSystem.FileSystem
++}
+diff --git a/tsconfig.build.json b/tsconfig.build.json
+index 72f4eeb..3d5210a 100644
+--- a/tsconfig.build.json
++++ b/tsconfig.build.json
+@@ -23,6 +23,7 @@
+     "src/cloudflare/Plans.ts",
+     "src/cloudflare/Python.ts",
+     "src/cloudflare/Relay.ts",
++    "src/cloudflare/R2Workspace.ts",
+     "src/cloudflare/Sandbox.ts",
+     "src/cloudflare/Slim.ts",
+     "src/cloudflare/Split.ts",

@@ -15,6 +15,16 @@ jobs:
     if: github.repository == 'Plana-Solutions/alchemy'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    env:
+      NANOCODE_REUSE_WASM: "1"
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: nanocode_test
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -25,6 +35,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Install WASM toolchain
+        if: env.NANOCODE_REUSE_WASM != '1'
         run: |
           sudo rm -rf /opt/ghc /usr/local/.ghcup /usr/local/lib/android /usr/share/dotnet
           rustup toolchain install 1.97.1 --profile minimal --target wasm32-unknown-unknown
@@ -33,6 +44,7 @@ jobs:
           /usr/lib/llvm-22/bin/clang --version
       - name: Build and verify the packed SDK
         env:
+          DATABASE_URL: postgres://postgres:nanocode_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           NANOCODE_CC: /usr/lib/llvm-22/bin/clang
         run: patches/nanocode/build.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

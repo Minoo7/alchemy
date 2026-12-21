@@ -1,0 +1,260 @@
+diff --git a/test/cloudflare-mcp-warm.test.ts b/test/cloudflare-mcp-warm.test.ts
+new file mode 100644
+index 0000000..39c9650
+--- /dev/null
++++ b/test/cloudflare-mcp-warm.test.ts
+@@ -0,0 +1,240 @@
++import * as assert from 'node:assert/strict'
++import { describe, it } from 'node:test'
++import type * as AppTypes from '../src/cloudflare/internal/AppEntry.ts'
++import type * as Contracts from '../src/Contracts.ts'
++import { installDstHooks } from './dst/hooks.ts'
++import {
++  SimDurableObjectState,
++  createExecutionContext,
++  runInWorkerActor,
++  runtimeRegistry,
++  wrapDoActor,
++} from './dst/sim.ts'
++
++installDstHooks()
++const App = await import('../src/cloudflare/internal/AppEntry.ts')
++
++const account = 'acct-mcp'
++const staleIo = 'durability store failed: Cannot perform I/O on behalf of a different request.'
++
++type Options = Omit<Parameters<typeof App.create>[0], 'authenticate' | 'egress' | 'provider'>
++
++function harness(options: Options = {}) {
++  const app = App.create({
++    authenticate: async () => account,
++    egress: () => ({ fetch: () => Promise.resolve(new Response('ok')) }),
++    provider: 'claude',
++    ...options,
++  })
++  const doMap = new Map<string, { instance: unknown; state: SimDurableObjectState }>()
++  const env: Record<string, unknown> = {
++    ANTHROPIC_API_KEY: 'test-key',
++    SESSION_SIGNING_SECRET: 'test-secret',
++  }
++  env.SELF = {
++    fetch(input: RequestInfo | URL, init?: RequestInit) {
++      const request = input instanceof Request ? input : new Request(input, init)
++      return runInWorkerActor(() => app.fetch(request, env as unknown as AppTypes.Env))
++    },
++  }
++  env.SESSIONS = {
++    get(id: { name?: string; toString(): string }) {
++      const raw = id.name ?? id.toString()
++      const key = raw.startsWith('do:') ? raw.slice(3) : raw
++      let entry = doMap.get(key)
++      if (!entry) {
++        const state = new SimDurableObjectState(key)
++        const instance = wrapDoActor(
++          new (app.AgentSession as unknown as new (
++            ctx: SimDurableObjectState,
++            env: AppTypes.Env,
++          ) => object)(state, env as unknown as AppTypes.Env),
++        )
++        entry = { instance, state }
++        doMap.set(key, entry)
++      }
++      return entry.instance
++    },
++    idFromName(name: string) {
++      return { name, toString: () => 'do:' + name }
++    },
++    idFromString(raw: string) {
++      const name = raw.startsWith('do:') ? raw.slice(3) : raw
++      return { name, toString: () => 'do:' + name }
++    },
++  }
++  const driven: string[] = []
++  runtimeRegistry.faults.onDriveStep = async ({ requestId }) => {
++    driven.push(requestId)
++  }
++
++  async function turn(session: string, requestId: string) {
++    const ctx = createExecutionContext(false)
++    const response = await app.fetch(
++      new Request('https://test.local/sessions/' + session + '/turns', {
++        body: JSON.stringify({ prompt: 'p:' + requestId, request_id: requestId }),
++        headers: { 'content-type': 'application/json' },
++        method: 'POST',
++      }),
++      env as unknown as AppTypes.Env,
++      ctx as unknown as ExecutionContext,
++    )
++    await ctx.flush()
++    return response
++  }
++
++  async function events(session: string, after = 0) {
++    const response = await app.fetch(
++      new Request('https://test.local/sessions/' + session + '/events?after=' + after),
++      env as unknown as AppTypes.Env,
++    )
++    assert.equal(response.status, 200)
++    return (await response.json()) as Contracts.LogPage
++  }
++
++  return { app, driven, env, events, turn }
++}
++
++function completed(page: Contracts.LogPage): string[] {
++  return page.events.flatMap((entry) => {
++    const event = (typeof entry.event === 'string' ? JSON.parse(entry.event) : entry.event) as {
++      type?: string
++      payload?: { request_id?: string }
++    }
++    return event.type === 'turn.completed' ? [event.payload!.request_id!] : []
++  })
++}
++
++function latest() {
++  return [...runtimeRegistry.instances.values()].filter((inst) => !inst.readOnly).at(-1)!
++}
++
++describe('Cloudflare warm sessions and MCP servers', () => {
++  it('reuses a warm runtime while its MCP servers are unchanged and reopens it on the same log when they change', async () => {
++    runtimeRegistry.reset()
++    let servers: Contracts.McpServer[] = [{ name: 'docs', url: 'https://mcp.example/r1/mcp' }]
++    const asked: string[] = []
++    const { driven, events, turn } = harness({
++      mcp: {
++        servers: (authority) => {
++          asked.push(authority.session_name)
++          return servers
++        },
++      },
++    })
++    try {
++      assert.equal((await turn('mcp-change', 'req-1')).status, 202)
++      const first = latest()
++      assert.deepEqual(first.lastConfig?.mcp_servers, servers)
++
++      assert.equal((await turn('mcp-change', 'req-2')).status, 202)
++      assert.equal(latest(), first, 'an unchanged list keeps the warm runtime')
++      assert.equal(first.disposed, false)
++      const cursor = (await events('mcp-change')).next_cursor
++
++      servers = [{ name: 'docs', url: 'https://mcp.example/r2/mcp' }]
++      assert.equal((await turn('mcp-change', 'req-3')).status, 202)
++      const second = latest()
++      assert.notEqual(second, first, 'a changed list reopens the runtime')
++      assert.equal(first.disposed, true)
++      assert.deepEqual(second.lastConfig?.mcp_servers, servers)
++
++      assert.deepEqual(completed(await events('mcp-change')), ['req-1', 'req-2', 'req-3'])
++      assert.deepEqual(completed(await events('mcp-change', cursor)), ['req-3'])
++      assert.deepEqual(driven, ['req-1', 'req-2', 'req-3'], 'no turn is driven twice')
++      assert.ok(asked.every((name) => name === 'mcp-change'))
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++
++  it('refuses a turn on a warm session when its MCP servers cannot be resolved', async () => {
++    runtimeRegistry.reset()
++    let failing = false
++    const servers: Contracts.McpServer[] = [{ name: 'docs', url: 'https://mcp.example/r1/mcp' }]
++    const { driven, events, turn } = harness({
++      mcp: {
++        servers: async () => {
++          if (failing) throw new Error('resolver unavailable')
++          return servers
++        },
++      },
++    })
++    try {
++      assert.equal((await turn('mcp-fail', 'req-1')).status, 202)
++      failing = true
++      const refused = await turn('mcp-fail', 'req-2').then(
++        (response) => response.status,
++        () => 'rejected',
++      )
++      assert.ok(refused === 'rejected' || (typeof refused === 'number' && refused >= 500))
++      assert.deepEqual(driven, ['req-1'])
++
++      failing = false
++      assert.equal((await turn('mcp-fail', 'req-3')).status, 202)
++      assert.deepEqual(completed(await events('mcp-fail')), ['req-1', 'req-3'])
++      assert.deepEqual(driven, ['req-1', 'req-3'])
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})
++
++describe('Cloudflare warm event reads', () => {
++  it('reads the same cursor cold when the warm runtime holds another request’s I/O, and reopens it idle', async () => {
++    runtimeRegistry.reset()
++    const { driven, events, turn } = harness()
++    try {
++      assert.equal((await turn('stale-io', 'req-1')).status, 202)
++      assert.equal((await turn('stale-io', 'req-2')).status, 202)
++      const cursor = (await events('stale-io')).events[0]!.seq
++      const expected = await events('stale-io', cursor)
++      const warmRuntime = latest()
++
++      let failed = 0
++      runtimeRegistry.faults.onPage = ({ id }) => {
++        if (id === warmRuntime.id && failed++ === 0) throw new Error(staleIo)
++      }
++      const page = await events('stale-io', cursor)
++      assert.equal(failed, 1, 'the warm read was attempted')
++      assert.deepEqual(completed(page), completed(expected))
++      assert.equal(page.next_cursor, expected.next_cursor)
++      assert.equal(warmRuntime.disposed, true, 'an idle runtime with stale I/O is evicted')
++
++      runtimeRegistry.faults.onPage = undefined
++      assert.equal((await turn('stale-io', 'req-3')).status, 202)
++      assert.notEqual(latest(), warmRuntime)
++      assert.deepEqual(completed(await events('stale-io')), ['req-1', 'req-2', 'req-3'])
++      assert.deepEqual(driven, ['req-1', 'req-2', 'req-3'], 'a fallback read replays no turn')
++    } finally {
++      runtimeRegistry.faults.onPage = undefined
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++
++  it('still fails a warm read on any other runtime error', async () => {
++    runtimeRegistry.reset()
++    const { app, env, turn } = harness()
++    try {
++      assert.equal((await turn('other-error', 'req-1')).status, 202)
++      const warmRuntime = latest()
++      runtimeRegistry.faults.onPage = ({ id }) => {
++        if (id === warmRuntime.id) throw new Error('durability store failed: disk full')
++      }
++      const failed = await app
++        .fetch(
++          new Request('https://test.local/sessions/other-error/events?after=0'),
++          env as unknown as AppTypes.Env,
++        )
++        .then(
++          (response) => response.status,
++          () => 'rejected',
++        )
++      assert.ok(failed === 'rejected' || (typeof failed === 'number' && failed >= 500))
++      assert.equal(warmRuntime.disposed, false)
++    } finally {
++      runtimeRegistry.faults.onPage = undefined
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})
+diff --git a/test/dst/hooks.ts b/test/dst/hooks.ts
+index ab38250..d4cc203 100644
+--- a/test/dst/hooks.ts
++++ b/test/dst/hooks.ts
+@@ -235,6 +235,9 @@ export async function instantiate(_wasm, sql, options = {}) {
+     get memoryBytes() {
+       return inst.memoryBytes
+     },
++    get externalMemoryBytes() {
++      return 0
++    },
+     async open(nextCfg, nextOpts) {
+       checkLive()
+       cfg = nextCfg ?? {}

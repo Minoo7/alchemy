@@ -1,0 +1,331 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 062411c..213035d 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -2712,14 +2712,14 @@ async function create(
+           return internal.recoverTool(id, request)
+         case 'file_read':
+           return await internal.workspace().read(request.path)
+-        case 'file_exists':
+-          return await internal
+-            .workspace()
+-            .read(request.path)
+-            .then(
+-              (found) => found !== null,
+-              () => true,
+-            )
++        case 'file_exists': {
++          const workspace = internal.workspace()
++          if (workspace.exists) return workspace.exists(request.path)
++          return workspace.read(request.path).then(
++            (found) => found !== null,
++            () => true,
++          )
++        }
+         case 'file_write': {
+           const workspace = internal.workspace()
+           const result = (await workspace.write(request.path, request.contents)) ?? null
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index c9b6dbc..d25a3f7 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -515,6 +515,7 @@ export type PdfRange = { first: number; last: number }
+ export type PdfPages = { pageCount: number } & ({ document: string } | { images: string[] })
+ 
+ export type WorkspaceHost = {
++  exists?(path: string): Promise<boolean>
+   instructions?: string
+   read(path: string): Promise<string | null>
+   write(path: string, contents: string): Promise<void>
+diff --git a/src/Workspace.ts b/src/Workspace.ts
+index 2719d1e..a88c7d8 100644
+--- a/src/Workspace.ts
++++ b/src/Workspace.ts
+@@ -1,4 +1,31 @@
+ import type * as Contracts from './Contracts.ts'
++import * as Files from './internal/Files.ts'
++
++/** Decide before encoding whether a file fits inline or needs a workspace path. */
++export function attachment(
++  file: { mediaType: string; data: Uint8Array; fileName?: string | undefined },
++  index: number,
++  inline: number,
++  provider: Contracts.ModelProvider = 'claude',
++  model?: string,
++) {
++  const name = Files.safeName(
++    file.fileName || 'attachment-' + (index + 1) + '.' + file.mediaType.split('/')[1],
++  )
++  const type = file.mediaType
++  if (!Files.promptImageTypes.has(type) && !Files.promptFileTypes.has(type)) return
++  const limit = Files.documentLimit(provider, model)
++  if (
++    inline >= Files.maxPromptAttachments ||
++    !limit ||
++    file.data.byteLength > (Files.promptFileTypes.has(type) ? limit : Files.maxUploadBytes)
++  )
++    return { kind: 'path', name } as const
++  const url = Files.dataUrl(file.data, type)
++  return Files.promptImageTypes.has(type)
++    ? ({ kind: 'image', url } as const)
++    : ({ kind: 'file', file: { file_data: url, filename: name } } as const)
++}
+ 
+ export type Acquired = {
+   workspace: Contracts.WorkspaceHost
+@@ -26,7 +53,7 @@ type State =
+   | { kind: 'acquired'; acquired: Acquired }
+   | { kind: 'closed'; done: Promise<void> }
+ 
+-const optional = ['readBytes', 'writeBytes', 'wasm'] as const
++const optional = ['readBytes', 'writeBytes', 'wasm', 'readPdf', 'exists'] as const
+ 
+ export function lazy(options: LazyOptions): Lazy {
+   const { initial } = options
+@@ -101,6 +128,9 @@ export function lazy(options: LazyOptions): Lazy {
+       return use((host) => host.run(request, signal), signal)
+     },
+   }
++  if (initial.exists) workspace.exists = (path) => use((host) => host.exists!(path))
++  if (initial.readPdf)
++    workspace.readPdf = (path, range) => use((host) => host.readPdf!(path, range))
+   if (initial.readBytes) workspace.readBytes = (path) => use((host) => host.readBytes!(path))
+   if (initial.writeBytes)
+     workspace.writeBytes = (path, data, append) =>
+diff --git a/src/bash/Bash.ts b/src/bash/Bash.ts
+index 1682125..04837ec 100644
+--- a/src/bash/Bash.ts
++++ b/src/bash/Bash.ts
+@@ -736,6 +736,7 @@ export async function create(options: create.Options = {}): Promise<Bash> {
+ 
+     workspace(): Contracts.WorkspaceHost {
+       const host: Contracts.WorkspaceHost = {
++        exists: async (path) => (await fs.stat(FileSystem.resolvePath(cwd, path))) !== null,
+         read: async (path) => {
+           const target = FileSystem.resolvePath(cwd, path)
+           const stat = await fs.stat(target)
+diff --git a/src/bash/Pdf.ts b/src/bash/Pdf.ts
+new file mode 100644
+index 0000000..7be148f
+--- /dev/null
++++ b/src/bash/Pdf.ts
+@@ -0,0 +1,68 @@
++import type { PdfRange } from '../Contracts.ts'
++import { maxResultBytes } from '../internal/Files.ts'
++
++const output = '/tmp/nanocode-pages.json'
++
++// Run both Poppler programs in one sandbox. Binary output stays off the
++// command log and outside the mounted workspace.
++const render = String.raw`
++import base64, json, math, os, pathlib, shutil, subprocess, sys, tempfile
++
++path = pathlib.Path(sys.argv[1]).resolve()
++if not path.is_relative_to("/workspace") or not path.is_file():
++    sys.exit("PDF not found. Check the file path under /workspace.")
++if not shutil.which("pdfinfo") or not shutil.which("pdftoppm"):
++    sys.exit("PDF pages require poppler-utils in the sandbox image.")
++size = path.stat().st_size
++info = subprocess.run(["pdfinfo", path], capture_output=True, env={**os.environ, "LC_ALL": "C"})
++if info.returncode:
++    sys.exit("Cannot open this PDF with pdfinfo. Check whether it is encrypted or damaged.")
++fields = dict(line.split(b":", 1) for line in info.stdout.splitlines() if b":" in line)
++count = int(fields[b"Pages"])
++if count < 1:
++    sys.exit("PDF has no pages")
++budget = ${maxResultBytes}
++if len(sys.argv) == 2 and count <= 10 and size <= budget:
++    with path.open("rb") as f:
++        data = f.read(budget + 1)
++    if len(data) != size:
++        sys.exit("PDF changed during Read. Open it again.")
++    result = dict(document=base64.b64encode(data).decode("ascii"))
++else:
++    first, last = map(int, sys.argv[2:]) if len(sys.argv) > 2 else (1, min(10, count))
++    if not 1 <= first <= last <= count or last - first >= 20:
++        sys.exit(f"PDF has {count} pages. Select up to 20 pages within 1-{count}.")
++    with tempfile.TemporaryDirectory() as temp:
++        prefix = pathlib.Path(temp) / "page"
++        pages = last - first + 1
++        edge = 1600 if pages == 1 else min(1200, math.isqrt(10 * 1200**2 // pages))
++        rendered = subprocess.run(["pdftoppm", "-f", str(first), "-l", str(last), "-scale-to", str(edge),
++                                 "-jpeg", "-jpegopt", "quality=70", path, prefix], stderr=subprocess.DEVNULL)
++        if rendered.returncode:
++            sys.exit(f"Could not render PDF pages {first}-{last} of {count}.")
++        files = sorted(prefix.parent.glob("page-*.jpg"), key=lambda f: int(f.stem.split("-")[1]))
++        if len(files) != pages:
++            sys.exit("Poppler did not produce every requested page")
++        rendered_size = sum(f.stat().st_size for f in files)
++        if rendered_size > budget:
++            sys.exit(f"Pages {first}-{last} use {rendered_size} JPEG bytes, over the {budget}-byte limit. "
++                     "Request fewer pages or use Python to crop the original.")
++        result = dict(images=[base64.b64encode(f.read_bytes()).decode("ascii") for f in files])
++with open("${output}", "x") as out:
++    json.dump(dict(pageCount=count, **result), out)
++`
++
++/** Run once in a fresh sandbox. Read output only when the program exits successfully. */
++export function poppler(path: string, range?: PdfRange) {
++  return {
++    argv: [
++      'python3',
++      '-I',
++      '-c',
++      render,
++      path,
++      ...(range ? [String(range.first), String(range.last)] : []),
++    ] as const,
++    output,
++  }
++}
+diff --git a/src/bash/index.ts b/src/bash/index.ts
+index 163b4c1..29286a4 100644
+--- a/src/bash/index.ts
++++ b/src/bash/index.ts
+@@ -9,6 +9,7 @@ export * as Js from './Js.ts'
+ export * as MemoryFileSystem from './MemoryFileSystem.ts'
+ export * as Mount from './Mount.ts'
+ export * as Node from './Node.ts'
++export * as Pdf from './Pdf.ts'
+ export * as Python from './Python.ts'
+ export * as PythonSci from './PythonSci.ts'
+ export * as PythonWheels from './PythonWheels.ts'
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index edf7b8b..2e13bd7 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -1,4 +1,5 @@
+ import * as AgentRuntime from '../../AgentRuntime.ts'
++import { resolvePath } from '../../bash/FileSystem.ts'
+ import type * as Bash from '../../bash/Bash.ts'
+ import * as SqlFileSystem from '../../bash/SqlFileSystem.ts'
+ import * as PlanModels from '../../client/Plans.ts'
+@@ -1727,7 +1728,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+     )
+       return {}
++    const limit = Files.documentLimit(descriptor.provider ?? 'claude', descriptor.model)
+     const { images, files } = await Files.promptMedia(await fs(), paths, {
++      documentBytes: app.workspace?.storage ? Math.min(limit, Files.maxResultBytes) : limit,
+       root: app.workspace?.cwd ?? '/workspace',
+     })
+     return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+@@ -1781,7 +1784,19 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           ...(sql.value_limit !== undefined ? { valueLimit: sql.value_limit } : {}),
+           ...(workspaceEmpty ? { workspaceEmpty: true } : {}),
+         },
+-        { knownReads, instructions: workspace?.instructions },
++        {
++          knownReads,
++          instructions: workspace?.instructions,
++          exists: workspace?.storage
++            ? async (path) => {
++                const fs = await workspace.storage!(
++                  { account: authority.account_id, object: objectId, scope },
++                  ref.env,
++                )
++                return (await fs.stat(resolvePath(cwd, path))) !== null
++              }
++            : undefined,
++        },
+       )
+     }
+     if (!options.localWorkspace) {
+diff --git a/src/cloudflare/internal/SandboxClient.ts b/src/cloudflare/internal/SandboxClient.ts
+index 32bef60..7343166 100644
+--- a/src/cloudflare/internal/SandboxClient.ts
++++ b/src/cloudflare/internal/SandboxClient.ts
+@@ -57,7 +57,11 @@ function abortable<T>(
+ export function workspace(
+   service: Service | (() => Service),
+   call: Call,
+-  options?: { instructions?: string; knownReads?: Map<string, string | null> | undefined },
++  options?: {
++    exists?: Contracts.WorkspaceHost['exists']
++    instructions?: string
++    knownReads?: Map<string, string | null> | undefined
++  },
+ ): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+   const current = typeof service === 'function' ? service : () => service
+   const cwd = call.cwd ?? '/workspace'
+@@ -72,6 +76,7 @@ export function workspace(
+         }
+       : { ...stateCall }
+   const host: Contracts.WorkspaceHost = {
++    ...(options?.exists ? { exists: options.exists } : {}),
+     instructions: options?.instructions ?? instructions,
+     read: (path) => {
+       if (knownReads && knownReads.size > 0) {
+diff --git a/src/cloudflare/internal/SessionOptions.ts b/src/cloudflare/internal/SessionOptions.ts
+index 75ada3a..438d3e4 100644
+--- a/src/cloudflare/internal/SessionOptions.ts
++++ b/src/cloudflare/internal/SessionOptions.ts
+@@ -1,3 +1,4 @@
++import { workersAiModel } from '../../internal/Files.ts'
+ import type * as Bash from '../../bash/Bash.ts'
+ import * as Contracts from '../../Contracts.ts'
+ import * as HostCells from '../../HostCells.ts'
+@@ -764,8 +765,7 @@ export declare namespace runtime {
+   }
+ }
+ 
+-export const workersAiModel = (model: string | undefined): boolean =>
+-  model === 'glm-5.3' || (model?.startsWith('@cf/') ?? false)
++export { workersAiModel }
+ 
+ function attributed(request: Contracts.RemoteRequest): Contracts.RemoteRequest {
+   if (!request.frames || !request.origins?.some((entry) => entry.subagent)) return request
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index 0e8f89a..6e7baca 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -1,5 +1,16 @@
+ import type { FileKind, FileSystem } from '../bash/FileSystem.ts'
+-import type { PromptFile } from '../Contracts.ts'
++import { wireProvider, type ModelProvider, type PromptFile } from '../Contracts.ts'
++
++/** Maximum decoded media in a shared sandbox PDF reply. */
++export const maxResultBytes = 2 * 1024 * 1024
++
++export const workersAiModel = (model: string | undefined) =>
++  model === 'glm-5.3' || (model?.startsWith('@cf/') ?? false)
++
++export function documentLimit(provider: ModelProvider, model?: string) {
++  if (wireProvider(provider, model) === 'codex' && workersAiModel(model)) return 0
++  return provider === 'claude' ? 10 * 1024 * 1024 : maxPdfBytes
++}
+ 
+ export const workspace = '/workspace'
+ 
+@@ -232,7 +243,7 @@ export type PromptMedia = { images: string[]; files: PromptFile[] }
+ export async function promptMedia(
+   fs: FileSystem,
+   paths: unknown,
+-  options: Options & { max?: number } = {},
++  options: Options & { max?: number; documentBytes?: number } = {},
+ ): Promise<PromptMedia> {
+   const media: PromptMedia = { images: [], files: [] }
+   if (!Array.isArray(paths)) return media
+@@ -241,13 +252,18 @@ export async function promptMedia(
+     const path = resolve(raw, options.root)
+     const stat = path ? await fs.stat(path).catch(() => null) : null
+     if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxPdfBytes)) continue
++    if (media.images.length + media.files.length >= (options.max ?? maxPromptAttachments)) break
++    if (
++      options.documentBytes !== undefined &&
++      stat.size > options.documentBytes &&
++      (stat.size > maxUploadBytes || /\.pdf$/i.test(path))
++    )
++      continue
+     const bytes = await fs.read(path)
+     const type = sniff(bytes)
+     if (stat.size > (options.maxBytes ?? maxBytes(type))) continue
+-    if (promptImageTypes.has(type)) {
+-      if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
+-        media.images.push(dataUrl(bytes, type))
+-    } else if (promptFileTypes.has(type))
++    if (promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
++    else if (promptFileTypes.has(type) && bytes.length <= (options.documentBytes ?? maxPdfBytes))
+       media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+   }
+   return media

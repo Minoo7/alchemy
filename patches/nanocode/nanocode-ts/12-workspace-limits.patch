@@ -1,0 +1,332 @@
+diff --git a/src/bash/Command.ts b/src/bash/Command.ts
+index ef70114..38bbbda 100644
+--- a/src/bash/Command.ts
++++ b/src/bash/Command.ts
+@@ -3,6 +3,7 @@ export type { CommandContext as Context, CommandHandler as Handler } from './int
+ 
+ import type { CommandHandler } from './internal/Shell.ts'
+ 
++/** POST body for a command running under /workspace with a mounted session prefix. */
+ export interface RunnerRequest {
+   /** The session's prefix: lowercase letters, digits and `-`. */
+   session: string
+diff --git a/src/bash/Instructions.ts b/src/bash/Instructions.ts
+index d3b0896..64f0a0a 100644
+--- a/src/bash/Instructions.ts
++++ b/src/bash/Instructions.ts
+@@ -5,7 +5,15 @@ const githubFileInstructions =
+   'For single files, read `https://raw.githubusercontent.com/OWNER/REPO/REF/PATH` (REF may be HEAD), and for archives `https://codeload.github.com/OWNER/REPO/tar.gz/REF`, rather than api.github.com: this host may share its address with others, so the API can answer 403 rate limit exceeded.'
+ 
+ const programInstructions =
+-  "WebAssembly programs built for WASI (wasm32-wasi) run directly: `./prog ARGS`, `./prog.wasm ARGS`, `wasm prog.wasm ARGS` or `wasmtime prog.wasm ARGS`, with stdin, stdout, exit codes, the environment and the files under the working directory (up to 64 MiB, written back when the program exits). C and C++ compile to wasm32-wasip1 via `gcc`, `g++`, `cc`, `c++`, `clang`, and `clang++` (along with `ar`, `ranlib`, `nm`, `objdump`, `objcopy`, `strip`, `size`, `c++filt`, and `wasm-ld`), and WebAssembly text assembles with `wat2wasm prog.wat`. `wasm --invoke NAME FILE ARGS` calls one exported function and prints its result. `sqlite3` and `openssl` are built in. Python 3 runs on nanocode's Python (RustPython compiled to WebAssembly with compiled-in C extensions such as numpy, matplotlib, pyyaml, regex, msgpack, ujson, markupsafe and kiwisolver): `python3 script.py ARGS`, `python3 -c CODE`, `python3 -m MODULE` and stdin work on the workspace's files, and `pip install PKG` installs pure-Python (py3-none-any) wheels from PyPI into the workspace's site-packages; packages that need other compiled code don't install. Python has no network access (urllib, requests and sockets fail), so download files with curl first and read them from Python."
++  'WebAssembly programs built for WASI (wasm32-wasi) run directly: `./prog ARGS`, `./prog.wasm ARGS`, `wasm prog.wasm ARGS` or `wasmtime prog.wasm ARGS`, with stdin, stdout, exit codes, the environment and the files under the working directory (up to 64 MiB, written back when the program exits). C and C++ compile to wasm32-wasip1 via `gcc`, `g++`, `cc`, `c++`, `clang`, and `clang++` (along with `ar`, `ranlib`, `nm`, `objdump`, `objcopy`, `strip`, `size`, `c++filt`, and `wasm-ld`), and WebAssembly text assembles with `wat2wasm prog.wat`. `wasm --invoke NAME FILE ARGS` calls one exported function and prints its result. `sqlite3` and `openssl` are built in.'
+ 
+-export const instructions =
+-  gitInstructions + ' ' + githubFileInstructions + ' ' + programInstructions
++const pythonInstructions =
++  "Python 3 runs on nanocode's Python (RustPython compiled to WebAssembly with compiled-in C extensions such as numpy, matplotlib, pyyaml, regex, msgpack, ujson, markupsafe and kiwisolver): `python3 script.py ARGS`, `python3 -c CODE`, `python3 -m MODULE` and stdin work on the workspace's files, and `pip install PKG` installs pure-Python (py3-none-any) wheels from PyPI into the workspace's site-packages; packages that need other compiled code don't install. Python has no network access (urllib, requests and sockets fail), so download files with curl first and read them from Python."
++
++export function shellInstructions(python = pythonInstructions) {
++  return [gitInstructions, githubFileInstructions, programInstructions, python]
++    .filter(Boolean)
++    .join(' ')
++}
++
++export const instructions = shellInstructions()
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index 13d7b3a..cadbfd2 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -3949,12 +3949,13 @@ export declare namespace create {
+     workspace?:
+       | false
+       | {
+-          /** Shared with the split sandbox. File transport and prompt paths use this storage. */
++          /** Use the sandbox's session prefix for file transfers, prompt paths and existence checks. */
+           storage?(
+             session: { account: string; object: string; scope: string },
+             env: E,
+           ): Promise<Files.Storage>
+-          instructions?: string
++          /** Replace the split shell's RustPython guidance when another runner handles Python. */
++          pythonInstructions?: string
+           blobs?(authority: SessionAuthority, env: E): SqlFileSystem.BlobStore | undefined
+           commands?:
+             | Record<string, Command.Handler>
+diff --git a/src/cloudflare/R2Workspace.ts b/src/cloudflare/R2Workspace.ts
+index c75aab4..ccd9e78 100644
+--- a/src/cloudflare/R2Workspace.ts
++++ b/src/cloudflare/R2Workspace.ts
+@@ -7,6 +7,8 @@ export const root = Files.workspace
+ const sessionPattern = /^[a-z0-9-]{1,64}$/
+ export const defaultFileBytes = 32 * 1024 * 1024
+ 
++/** Use the same account and scope for every writer. The split runner uses the
++ * session object ID and scope ("owner" for the session) to derive nc- plus 40 hex digits. */
+ export async function workspacePrefix(account: string, ...scope: string[]): Promise<string> {
+   const encoded = new TextEncoder().encode(JSON.stringify([account, ...scope]))
+   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded))
+@@ -106,7 +108,7 @@ export function storage(
+         return Response.json({ error: 'Upload requires a known length' }, { status: 411 })
+       const size = Number(length)
+       const type = await mediaType(request)
+-      const limit = options.maxBytes ?? Files.maxBytes(type)
++      const limit = Math.min(maxFileBytes, options.maxBytes ?? Files.maxBytes(type))
+       if (!Number.isSafeInteger(size) || size < 0 || size > limit)
+         return Response.json(
+           { error: 'attachments are at most ' + limit + ' bytes' },
+@@ -226,7 +228,11 @@ function bucketFileSystem(bucket: R2Bucket, prefix: string, maxFileBytes: number
+           moves.push([key, dirKey(to) + key.slice(dirKey(from).length)])
+       for (const [source, target] of moves) {
+         const object = await bucket.get(source)
+-        if (object) await bucket.put(target, object.body)
++        if (object)
++          await bucket.put(target, object.body, {
++            httpMetadata: object.httpMetadata,
++            customMetadata: object.customMetadata,
++          })
+       }
+       // One delete call takes at most 1000 keys.
+       for (let i = 0; i < moves.length; i += 1000)
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 787c233..72e3c6c 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -1727,23 +1727,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+   }
+ 
+   async function promptMedia(
++    prompt: string,
+     input: Record<string, unknown>,
+     descriptor: App.SessionDescriptor,
+     fs: () => Promise<Files.Storage>,
+-  ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
++  ) {
+     const paths = [input.images, input.files].flatMap((list) => (Array.isArray(list) ? list : []))
+-    if (
+-      app.workspace === false ||
+-      paths.length === 0 ||
+-      (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+-    )
+-      return {}
++    if (app.workspace === false || paths.length === 0) return { prompt }
+     const limit = Files.documentLimit(descriptor.provider ?? 'claude', descriptor.model)
+-    const { images, files } = await Files.promptMedia(await fs(), paths, {
++    const media = await Files.promptMedia(await fs(), paths, {
+       documentBytes: app.workspace?.storage ? Math.min(limit, Files.maxResultBytes) : limit,
+       root: app.workspace?.cwd ?? '/workspace',
+     })
+-    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
++    for (const path of media.paths ?? []) {
++      if (!prompt.includes(path)) prompt += '\n\nAttached: ' + JSON.stringify(path)
++    }
++    const { images, files } = media
++    return { prompt, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+   }
+ 
+   async function buildShell(
+@@ -1796,7 +1796,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         },
+         {
+           knownReads,
+-          instructions: workspace?.instructions,
++          pythonInstructions: workspace?.pythonInstructions,
+           exists: workspace?.storage
+             ? async (path) => {
+                 const fs = await workspace.storage!(
+@@ -3064,7 +3064,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         await runtime.setThinking(parsed.thinking as Contracts.Thinking)
+         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
+       }
+-      const media = await promptMedia(parsed, ref.descriptor, () =>
++      const media = await promptMedia(parsed.prompt, parsed, ref.descriptor, () =>
+         workspaceFs(ref.stub, remoteSql, scope, ref.descriptor, ref.env),
+       )
+       await runtime.submit(scope, {
+@@ -3074,7 +3074,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           ? { instruction_revision: parsed.instruction_revision as number }
+           : {}),
+         metadata: ref.descriptor,
+-        prompt: parsed.prompt,
+         request_id: queued.request_id,
+       })
+       remoteSql.commitNext({ clear_pending_turn: queued.request_id })
+@@ -4305,7 +4304,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             }
+           }
+         }
+-        const media = await promptMedia(input, descriptor, () =>
++        const media = await promptMedia(prompt, input, descriptor, () =>
+           workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+         )
+         const submitted = await session.runtime.submit(scope, {
+@@ -4315,7 +4314,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             ? { instruction_revision: input.instruction_revision as number }
+             : {}),
+           metadata: descriptor,
+-          prompt,
+           request_id: requestId,
+         })
+         if (submitted.submitted === 'too_large')
+@@ -4508,7 +4506,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                 },
+               }
+ 
+-            const media = await promptMedia(input, descriptor, () =>
++            const media = await promptMedia(prompt, input, descriptor, () =>
+               workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+             )
+ 
+@@ -4519,7 +4517,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                 ? { instruction_revision: input.instruction_revision as number }
+                 : {}),
+               metadata: descriptor,
+-              prompt,
+               request_id: requestId,
+             })
+ 
+@@ -4737,7 +4734,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                   ),
+                 }
+ 
+-              const media = await promptMedia(input, descriptor, () =>
++              const media = await promptMedia(prompt, input, descriptor, () =>
+                 workspaceFs(session.ref.stub, session.remoteSql, scope, descriptor, env),
+               )
+ 
+@@ -4748,7 +4745,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                   ? { instruction_revision: input.instruction_revision as number }
+                   : {}),
+                 metadata: descriptor,
+-                prompt,
+                 request_id: requestId,
+               })
+               if (submitted.submitted === 'too_large')
+@@ -5983,14 +5979,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       await request.body?.cancel().catch(() => undefined)
+       return json({ error: 'attachments are at most ' + Files.maxPdfBytes + ' bytes' }, 413)
+     }
+-    const key = warmKey(params.account, params.name, scope)
+-    const held = warm.get(key)
+-    const begun = Lease.alive(
+-      await stub.begin({ if_idle: true, ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
+-    )
+-    if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
+-    const remoteSql = RemoteSql.create(stub, { epoch: begun.epoch, valueLimit: begun.value_limit })
+-    const fs = await workspaceFs(stub, remoteSql, scope, descriptor, env)
++    let fs: Files.Storage
++    if (app.workspace?.storage) {
++      Lease.alive(await stub.readMeta({ scope }))
++      fs = (await storage(stub, scope, descriptor, env))!
++    } else {
++      const key = warmKey(params.account, params.name, scope)
++      const held = warm.get(key)
++      const begun = Lease.alive(
++        await stub.begin({ if_idle: true, ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
++      )
++      if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
++      const remoteSql = RemoteSql.create(stub, {
++        epoch: begun.epoch,
++        valueLimit: begun.value_limit,
++      })
++      fs = await workspaceFs(stub, remoteSql, scope, descriptor, env)
++    }
+     const options = {
+       name: url.searchParams.get('name') ?? '',
+       dir: root + '/uploads',
+diff --git a/src/cloudflare/internal/SandboxClient.ts b/src/cloudflare/internal/SandboxClient.ts
+index 7343166..b2f011d 100644
+--- a/src/cloudflare/internal/SandboxClient.ts
++++ b/src/cloudflare/internal/SandboxClient.ts
+@@ -1,6 +1,6 @@
+ import type * as Bash from '../../bash/Bash.ts'
+ import * as FileSystem from '../../bash/FileSystem.ts'
+-import { instructions } from '../../bash/Instructions.ts'
++import { shellInstructions } from '../../bash/Instructions.ts'
+ import type * as Contracts from '../../Contracts.ts'
+ 
+ type ShellRun = Parameters<Contracts.WorkspaceHost['run']>[0]
+@@ -59,7 +59,7 @@ export function workspace(
+   call: Call,
+   options?: {
+     exists?: Contracts.WorkspaceHost['exists']
+-    instructions?: string
++    pythonInstructions?: string
+     knownReads?: Map<string, string | null> | undefined
+   },
+ ): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+@@ -77,7 +77,7 @@ export function workspace(
+       : { ...stateCall }
+   const host: Contracts.WorkspaceHost = {
+     ...(options?.exists ? { exists: options.exists } : {}),
+-    instructions: options?.instructions ?? instructions,
++    instructions: shellInstructions(options?.pythonInstructions),
+     read: (path) => {
+       if (knownReads && knownReads.size > 0) {
+         const resolved = FileSystem.resolvePath(cwd, path)
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index 6e7baca..43c8dd5 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -1,15 +1,17 @@
+ import type { FileKind, FileSystem } from '../bash/FileSystem.ts'
+ import { wireProvider, type ModelProvider, type PromptFile } from '../Contracts.ts'
+ 
+-/** Maximum decoded media in a shared sandbox PDF reply. */
++/** Maximum decoded PDF or page images per shared sandbox read or inline document. */
+ export const maxResultBytes = 2 * 1024 * 1024
+ 
+ export const workersAiModel = (model: string | undefined) =>
+   model === 'glm-5.3' || (model?.startsWith('@cf/') ?? false)
+ 
+ export function documentLimit(provider: ModelProvider, model?: string) {
+-  if (wireProvider(provider, model) === 'codex' && workersAiModel(model)) return 0
+-  return provider === 'claude' ? 10 * 1024 * 1024 : maxPdfBytes
++  const wire = wireProvider(provider, model)
++  if (wire === 'codex' && workersAiModel(model)) return 0
++  // The Claude harness parses the document before it can switch wire providers.
++  return provider === 'claude' || wire === 'claude' ? 10 * 1024 * 1024 : maxPdfBytes
+ }
+ 
+ export const workspace = '/workspace'
+@@ -238,7 +240,7 @@ export function dataUrl(bytes: Uint8Array, type = sniff(bytes)): string {
+   return 'data:' + type + ';base64,' + base64(bytes)
+ }
+ 
+-export type PromptMedia = { images: string[]; files: PromptFile[] }
++export type PromptMedia = { images: string[]; files: PromptFile[]; paths?: string[] }
+ 
+ export async function promptMedia(
+   fs: FileSystem,
+@@ -251,20 +253,25 @@ export async function promptMedia(
+     if (typeof raw !== 'string') continue
+     const path = resolve(raw, options.root)
+     const stat = path ? await fs.stat(path).catch(() => null) : null
+-    if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxPdfBytes)) continue
++    if (!path || stat?.kind !== 'file') continue
+     if (media.images.length + media.files.length >= (options.max ?? maxPromptAttachments)) break
+     if (
+-      options.documentBytes !== undefined &&
+-      stat.size > options.documentBytes &&
+-      (stat.size > maxUploadBytes || /\.pdf$/i.test(path))
+-    )
++      stat.size > (options.maxBytes ?? maxPdfBytes) ||
++      options.documentBytes === 0 ||
++      (options.documentBytes !== undefined &&
++        stat.size > options.documentBytes &&
++        (stat.size > maxUploadBytes || /\.pdf$/i.test(path)))
++    ) {
++      ;(media.paths ??= []).push(path)
+       continue
++    }
+     const bytes = await fs.read(path)
+     const type = sniff(bytes)
+-    if (stat.size > (options.maxBytes ?? maxBytes(type))) continue
++    if (bytes.length > (options.maxBytes ?? maxBytes(type))) continue
+     if (promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
+     else if (promptFileTypes.has(type) && bytes.length <= (options.documentBytes ?? maxPdfBytes))
+       media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
++    else (media.paths ??= []).push(path)
+   }
+   return media
+ }

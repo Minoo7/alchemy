@@ -1,0 +1,295 @@
+diff --git a/src/GateLog.ts b/src/GateLog.ts
+new file mode 100644
+index 0000000..76fb4dc
+--- /dev/null
++++ b/src/GateLog.ts
+@@ -0,0 +1,58 @@
++import type * as Contracts from './Contracts.ts'
++
++// The tables a GateLog keeps on a SQLite host, by name in both its SQL and its sqlite_master
++// lookups.
++const tables = new Set(['nanocode_formats', 'mws_root', 'mws_gate', 'mws_spill', 'mws_template'])
++
++const word = /\b\w+\b/g
++
++function checkPrefix(prefix: string): void {
++  if (!/^[a-zA-Z_]\w*$/.test(prefix))
++    throw new Error('A GateLog prefix must be letters, digits and underscores, got ' + prefix)
++}
++
++/**
++ * A SQLite host whose GateLog tables are named prefix + their own name, so several sessions keep
++ * separate GateLogs in one database. Throws on schema changes to any other table, before they can
++ * create state the sessions would share.
++ */
++export function scoped(sql: Contracts.SqlHost, prefix: string): Contracts.SqlHost {
++  checkPrefix(prefix)
++  const scope = ([query, ...params]: Contracts.Statement): Contracts.Statement => {
++    if (/^\s*(CREATE|DROP|ALTER)\b/i.test(query)) {
++      const table = /^\s*(?:CREATE|ALTER|DROP) TABLE (?:IF (?:NOT )?EXISTS )?(\w+)\b/i.exec(
++        query,
++      )?.[1]
++      if (!table || !tables.has(table)) throw new Error('Unsupported GateLog schema change')
++    }
++    return [query.replace(word, (name) => (tables.has(name) ? prefix + name : name)), ...params]
++  }
++  return {
++    ...sql,
++    transaction: (kind, operation, statements, access, reach) =>
++      sql.transaction(kind, operation, statements.map(scope), access, reach),
++  }
++}
++
++/**
++ * The statements that drop every table named with prefix on a SQLite host: the GateLog scoped
++ * stores there, and any table its caller named with the same prefix. Run them in the caller's
++ * own transaction to delete the scope with its other records.
++ */
++export async function drops(
++  sql: Contracts.SqlHost,
++  prefix: string,
++): Promise<Contracts.Statement[]> {
++  checkPrefix(prefix)
++  const [names] = await sql.transaction(
++    'store',
++    'drop',
++    [["SELECT name FROM sqlite_master WHERE type='table' AND name GLOB ?", prefix + '*']],
++    'read',
++  )
++  return names!.map(([name]): Contracts.Statement => {
++    if (typeof name !== 'string' || !/^\w+$/.test(name) || !name.startsWith(prefix))
++      throw new Error('Invalid GateLog table')
++    return ['DROP TABLE IF EXISTS ' + name]
++  })
++}
+diff --git a/src/index.ts b/src/index.ts
+index e2e07a0..e12f8f5 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -3,6 +3,7 @@ export * as Board from './BoardPool.ts'
+ export * as Bridge from './Bridge.ts'
+ export * as Contracts from './Contracts.ts'
+ export * as EventHub from './EventHub.ts'
++export * as GateLog from './GateLog.ts'
+ export * as Hand from './Hand.ts'
+ export * as HostCells from './HostCells.ts'
+ export * as Mcp from './Mcp.ts'
+diff --git a/src/postgres/Gates.ts b/src/postgres/Gates.ts
+new file mode 100644
+index 0000000..11469c0
+--- /dev/null
++++ b/src/postgres/Gates.ts
+@@ -0,0 +1,205 @@
++import type * as Contracts from '../Contracts.ts'
++
++export type Options = {
++  /** Prefix of the gate tables: <tables>head, <tables>gate and <tables>template (default 'nanocode_'). */
++  readonly tables?: string
++  /** Prepended to every session id, so owners sharing the tables keep separate sessions (default ''). */
++  readonly namespace?: string
++}
++
++/** A Postgres GateLog for HostOptions.gate_shard, with the statements that forget a session. */
++export type Gates = Contracts.GateShardHost & {
++  /** Statements that delete a session's gates and head. Templates are shared, so they stay. */
++  remove(sessionId: string): Contracts.Statement[]
++}
++
++function names(options: Options) {
++  const tables = options.tables ?? 'nanocode_'
++  if (!/^[A-Za-z_]\w*$/.test(tables))
++    throw new Error('tables must be an identifier prefix, got ' + JSON.stringify(tables))
++  return { head: tables + 'head', gate: tables + 'gate', template: tables + 'template' }
++}
++
++/**
++ * Creates the gate tables if missing, in one schema transaction. Run it once before make; a host
++ * that adds statements to each write (an ownership check, say) can then skip its own.
++ */
++export async function initialize(sql: Contracts.SqlHost, options: Options = {}): Promise<void> {
++  const { head, gate, template } = names(options)
++  await sql.transaction(
++    'log',
++    'initialize',
++    [
++      [
++        'CREATE TABLE IF NOT EXISTS ' +
++          head +
++          ' (id TEXT PRIMARY KEY,epoch BIGINT NOT NULL,tail BIGINT NOT NULL,root BIGINT NOT NULL)',
++      ],
++      [
++        'CREATE TABLE IF NOT EXISTS ' +
++          gate +
++          ' (id TEXT NOT NULL,seq BIGINT NOT NULL,body BYTEA NOT NULL,chunks BYTEA NOT NULL,PRIMARY KEY(id,seq))',
++      ],
++      [
++        'CREATE TABLE IF NOT EXISTS ' +
++          template +
++          ' (digest BYTEA PRIMARY KEY,body BYTEA NOT NULL)',
++      ],
++    ],
++    'schema',
++  )
++}
++
++/**
++ * One gate shard on a Postgres host, in the tables initialize made. An append commits only when
++ * the writer's epoch and the previous tail still match, in the same statement as its insert, so a
++ * fenced writer never stores a gate.
++ */
++export function make(sql: Contracts.SqlHost, options: Options = {}): Gates {
++  const tables = names(options)
++  const namespace = options.namespace ?? ''
++  const query = async (statement: Contracts.Statement, access: Contracts.SqlAccess = 'read') =>
++    (await sql.transaction('log', 'gates', [statement], access))[0]!
++  const shard: Contracts.GateShard = {
++    async claim({ id }) {
++      const rows = await query(
++        [
++          `INSERT INTO ${tables.head} VALUES ($1,1,0,0)
++        ON CONFLICT (id) DO UPDATE SET epoch=${tables.head}.epoch+1 RETURNING epoch,tail,root`,
++          namespace + id,
++        ],
++        'write',
++      )
++      return head(rows[0]!)
++    },
++    async tip({ id }) {
++      const [row] = await query([
++        `SELECT epoch,tail,root,substring(body FROM octet_length(body)-7)
++        FROM ${tables.head} h LEFT JOIN ${tables.gate} g ON g.id=h.id AND g.seq=h.tail WHERE h.id=$1`,
++        namespace + id,
++      ])
++      if (!row) return null
++      const check =
++        row[3] === null ? null : new DataView(binary(row[3]).buffer).getBigUint64(0, true)
++      return { head: head(row), check }
++    },
++    async live({ id }) {
++      const rows = await query([
++        `SELECT epoch,tail,root,body FROM ${tables.head} h
++        LEFT JOIN ${tables.gate} g ON g.id=h.id AND g.seq BETWEEN h.root AND h.tail WHERE h.id=$1 ORDER BY g.seq`,
++        namespace + id,
++      ])
++      if (!rows.length) return { head: { epoch: 0, last: 0, root: 0 }, gates: [] }
++      return {
++        head: head(rows[0]!),
++        gates: rows.flatMap((row) => (row[3] === null ? [] : [binary(row[3])])),
++      }
++    },
++    async append({ session, epoch, seq, head: previous, compaction, gate, chunks }) {
++      if (seq !== previous.last + 1 || previous.epoch !== epoch)
++        throw new Error('Invalid gate sequence')
++      const [row] = await query(
++        [
++          `WITH advanced AS (
++        UPDATE ${tables.head} SET tail=$3,root=CASE WHEN $4::boolean THEN $3 ELSE root END
++        WHERE id=$1 AND epoch=$2 AND tail=$5 RETURNING id,epoch,tail,root
++      ), stored AS (
++        INSERT INTO ${tables.gate} SELECT id,tail,$6::bytea,$7::bytea FROM advanced
++      ) SELECT epoch,tail,root FROM advanced`,
++          namespace + session.id,
++          epoch,
++          seq,
++          String(compaction),
++          previous.last,
++          gate.slice().buffer,
++          chunks.slice().buffer,
++        ],
++        'write',
++      )
++      if (row) return { status: 'committed', head: head(row) }
++      const tip = await shard.tip(session)
++      if (!tip) throw new Error('Missing gate session head')
++      return { status: 'fenced', head: tip.head }
++    },
++    async chunks({ session, keys }) {
++      const parts = new Map<number, Chunk[]>()
++      for (const { seq } of keys) {
++        if (parts.has(seq)) continue
++        const [row] = await query([
++          `SELECT chunks FROM ${tables.gate} WHERE id=$1 AND seq=$2`,
++          namespace + session.id,
++          seq,
++        ])
++        parts.set(seq, unpack(binary(row?.[0])))
++      }
++      return keys.map(({ seq, ord, hash }) => {
++        const part = parts.get(seq)?.[ord]
++        if (!part || !equal(hash, part.hash)) throw new Error('Gate chunk digest mismatch')
++        return part.body
++      })
++    },
++    async putTemplate({ digest, body }) {
++      await query(
++        [
++          `INSERT INTO ${tables.template} VALUES ($1,$2) ON CONFLICT DO NOTHING`,
++          digest.slice().buffer,
++          body.slice().buffer,
++        ],
++        'write',
++      )
++    },
++    async template(digest) {
++      const [row] = await query([
++        `SELECT body FROM ${tables.template} WHERE digest=$1`,
++        digest.slice().buffer,
++      ])
++      return row ? binary(row[0]) : null
++    },
++  }
++  return {
++    shards: 1,
++    namespace: { getByName: () => shard },
++    remove: (sessionId) => [
++      [`DELETE FROM ${tables.gate} WHERE id=$1`, namespace + sessionId],
++      [`DELETE FROM ${tables.head} WHERE id=$1`, namespace + sessionId],
++    ],
++  }
++}
++
++function binary(value: Contracts.SqlValue | undefined) {
++  if (!(value instanceof ArrayBuffer)) throw new Error('Missing gate data')
++  return new Uint8Array(value)
++}
++
++function head(row: Contracts.SqlValue[]): Contracts.GateHead {
++  const [epoch, last, root] = row.slice(0, 3).map(Number)
++  if (![epoch, last, root].every(Number.isSafeInteger)) throw new Error('Invalid gate head')
++  return { epoch: epoch!, last: last!, root: root! }
++}
++
++type Chunk = { hash: Uint8Array; body: Uint8Array }
++
++// An append's chunks are, each in turn, a 32-byte digest, an unsigned LEB128 length and the body.
++function unpack(data: Uint8Array): Chunk[] {
++  const parts: Chunk[] = []
++  let pos = 0
++  while (pos < data.length) {
++    const hash = data.subarray(pos, pos + 32)
++    pos += 32
++    let length = 0
++    for (let shift = 0; ; shift += 7) {
++      if (pos >= data.length || shift > 28) throw new Error('Invalid gate chunk length')
++      const byte = data[pos++]!
++      length += (byte & 127) * 2 ** shift
++      if (byte < 128) break
++    }
++    if (pos + length > data.length) throw new Error('Truncated gate chunk')
++    parts.push({ hash, body: data.subarray(pos, pos + length) })
++    pos += length
++  }
++  return parts
++}
++
++function equal(left: Uint8Array, right: Uint8Array) {
++  return left.length === right.length && left.every((byte, index) => byte === right[index])
++}
+diff --git a/src/postgres/index.ts b/src/postgres/index.ts
+index eb6650f..2d62e5b 100644
+--- a/src/postgres/index.ts
++++ b/src/postgres/index.ts
+@@ -1,2 +1,3 @@
+ export * as Board from '../BoardPool.ts'
++export * as Gates from './Gates.ts'
+ export * as Sql from './Sql.ts'

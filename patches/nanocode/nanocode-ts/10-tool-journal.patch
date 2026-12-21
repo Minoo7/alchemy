@@ -1,0 +1,402 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 213035d..db45c2f 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -3,6 +3,7 @@ import * as Mcp from './Mcp.ts'
+ import * as InstructionsCache from './internal/InstructionsCache.ts'
+ import * as Remote from './Remote.ts'
+ import * as Published from './internal/Published.ts'
++import * as Recovery from './internal/Recovery.ts'
+ import * as Resume from './internal/Resume.ts'
+ import * as Utf8 from './internal/Utf8.ts'
+ import * as WasmModule from './internal/WasmModule.ts'
+@@ -4040,9 +4041,25 @@ async function create(
+     ): Promise<void> {
+       if (state.opened || self.closed) throw new Error('agent runtime cannot be opened again')
+       state.opened = true
++      const journal = options.tools?.journal
++      // Recovery corrects replayed model requests, which a socket never shows the host.
++      const journaled = journal
++        ? {
++            socket: undefined,
++            ...(await Recovery.journaled({
++              journal,
++              tools: options.tools!,
++              definitions: config.tools ?? [],
++              dispatch: options.dispatch,
++              log: () => Recovery.sessionLog((after) => self.page(config.scope, after, 128)),
++            })),
++          }
++        : undefined
++      const dispatch = journaled?.dispatch ?? options.dispatch
+       state.options = {
+         ...options,
+-        dispatch: Mcp.defer(options.dispatch, config.mcp_servers, options.mcp),
++        ...journaled,
++        dispatch: Mcp.defer(dispatch, config.mcp_servers, options.mcp),
+         published: state.options.published,
+         live: state.options.live,
+         wake: state.options.wake,
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index d25a3f7..acb652a 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -274,6 +274,36 @@ export type ToolCallContext = {
+   subagent: Subagent | null
+ }
+ 
++/** An external tool call a host journaled before running it. */
++export type JournaledCall = {
++  name: string
++  context: ToolCallContext
++  /** The result the host confirmed for the call, if any. */
++  receipt?: string
++}
++
++/**
++ * A host's durable record of external tool calls. With a journal, the runtime
++ * never runs an external call twice: after a restart it settles a call from its
++ * receipt or `tools.recover`, and corrects the replayed model request to match.
++ * Model requests then go over HTTP, never over `socket`.
++ */
++export type ToolJournal = {
++  /** Record a call before it runs. Resolve false when the call ID was already dispatched. */
++  begin(name: string, context: ToolCallContext): Promise<boolean>
++  /** The call returned an error. Never reconcile it. */
++  failed(call_id: string): Promise<void>
++  /** Keep a receipt `tools.recover` confirmed after a restart. */
++  receipt(call_id: string, receipt: string): Promise<void>
++  /** Calls earlier runtimes journaled and did not fail. */
++  list(): Promise<JournaledCall[]>
++}
++
++/** Child agents' events are paged from this sequence on, apart from the session's own. */
++export const childSeqBase = 4_398_046_511_104
++
++export const isChildSeq = (seq: number): boolean => seq >= childSeqBase
++
+ export type Subagent = {
+   id: number
+   parent: number | null
+@@ -777,6 +807,8 @@ export type RuntimeOptions = {
+       context: ToolCallContext,
+     ): Promise<unknown>
+     recover?(name: string, signal: AbortSignal, context: ToolCallContext): Promise<unknown>
++    /** Journal calls to tools whose `effect` is `external`. Needs `recover`. */
++    journal?: ToolJournal
+   }
+   workspace?: WorkspaceHost
+   fetch?(input: string, init: RequestInit, subagent: Subagent | null): Promise<Response>
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 2e13bd7..6c8ca5a 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -443,8 +443,6 @@ type WarmSession<E extends App.Env> = {
+   watched: boolean
+ }
+ 
+-const subagentSeqBase = 4_398_046_511_104
+-
+ const runnerReads = ['model.call.completed', 'run.started']
+ 
+ const runConfigKeys = [
+@@ -5671,14 +5669,21 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     let codexCalls: string | undefined
+     let priorModelCalls: Map<string, number> | undefined
+     let hasSubagentEvents = false
+-    if (after >= subagentSeqBase) {
++    if (Contracts.isChildSeq(after)) {
+       const sub = stub.readSubagentEvents
+         ? Lease.alive(
+-            await stub.readSubagentEvents({ after_id: after - subagentSeqBase, limit, scope }),
++            await stub.readSubagentEvents({
++              after_id: after - Contracts.childSeqBase,
++              limit,
++              scope,
++            }),
+           )
+         : { events: [], has_more: false }
+       if ('deleted' in sub && sub.deleted) return json({ error: 'session deleted' }, 410)
+-      const rebased = sub.events.map((event) => ({ ...event, seq: subagentSeqBase + event.seq }))
++      const rebased = sub.events.map((event) => ({
++        ...event,
++        seq: Contracts.childSeqBase + event.seq,
++      }))
+       page = {
+         events: rebased,
+         has_more: sub.has_more,
+@@ -5761,7 +5766,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           )
+           const rebased = sub.events.map((event) => ({
+             ...event,
+-            seq: subagentSeqBase + event.seq,
++            seq: Contracts.childSeqBase + event.seq,
+           }))
+           if (rebased.length > 0) {
+             page = {
+@@ -6131,7 +6136,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       if (hasStoredSubagents && stub.readSubagentEvents) {
+         const members = new Set<number>([id])
+         const matched: Contracts.LoggedEvent[] = []
+-        let afterId = after >= subagentSeqBase ? after - subagentSeqBase : after
++        let afterId = Contracts.isChildSeq(after) ? after - Contracts.childSeqBase : after
+         let cursor = after
+         let hasMore = false
+         for (let scanned = 0; scanned < subagentScanPages; scanned++) {
+@@ -6139,7 +6144,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             await stub.readSubagentEvents({ after_id: afterId, limit: maxPage, scope }),
+           )
+           for (const rawEvent of page.events) {
+-            const event = { ...rawEvent, seq: subagentSeqBase + rawEvent.seq }
++            const event = { ...rawEvent, seq: Contracts.childSeqBase + rawEvent.seq }
+             afterId = rawEvent.seq
+             const updated = Subagents.update(event)
+             if (updated && Subagents.belongs(updated, { members, subtree })) {
+diff --git a/src/internal/Recovery.ts b/src/internal/Recovery.ts
+new file mode 100644
+index 0000000..7af976e
+--- /dev/null
++++ b/src/internal/Recovery.ts
+@@ -0,0 +1,242 @@
++import * as Contracts from '../Contracts.ts'
++
++type Tools = NonNullable<Contracts.RuntimeOptions['tools']>
++type Dispatch = Contracts.RuntimeOptions['dispatch']
++type Request = Parameters<Dispatch>[0]
++type Text = { type: string; text?: string }
++type Block = { type: string; tool_use_id: string; content: unknown; is_error?: boolean }
++type Output = { type: string; call_id: string; output: unknown }
++type GoogleCall = { id?: string; name: string; args?: unknown }
++type GoogleResult = { id?: string; name: string; response: { error?: string; output?: string } }
++type Body = {
++  messages?: Array<{ role: string; content: string | Block[] }>
++  input?: string | Output[]
++  contents?: Array<{
++    parts?: Array<{ functionCall?: GoogleCall; functionResponse?: GoogleResult }>
++  }>
++}
++
++/** The calls and failed results in a session's own log, in order. */
++export type Logged = {
++  calls: Array<{ id: string; name: string; input: unknown }>
++  failed: Set<string>
++}
++
++/** Read a session's own events, stopping where its children's begin. */
++export async function sessionLog(
++  page: (after: number) => Promise<Contracts.LogPage>,
++): Promise<Logged> {
++  const logged: Logged = { calls: [], failed: new Set() }
++  let cursor = 0
++  while (true) {
++    const next = await page(cursor)
++    for (const { seq, event } of next.events) {
++      if (Contracts.isChildSeq(seq)) return logged
++      const envelope = event as {
++        source?: string
++        event?: { type?: string; payload?: Record<string, unknown> }
++      } | null
++      const agent = envelope?.source === 'agent' ? envelope.event : undefined
++      if (!agent?.payload) continue
++      const payload = agent.payload
++      if (agent.type === 'tool.call')
++        logged.calls.push({
++          id: String(payload.call_id),
++          name: String(payload.tool),
++          input: payload.arguments,
++        })
++      else if (agent.type === 'tool.result') {
++        const result = payload.result as { success?: boolean } | null
++        if (result?.success === undefined ? payload.status !== 'completed' : !result.success)
++          logged.failed.add(String(payload.call_id))
++      }
++    }
++    if (!next.has_more || Contracts.isChildSeq(next.next_cursor)) return logged
++    if (next.next_cursor <= cursor) throw new Error('Nanocode log cursor did not advance')
++    cursor = next.next_cursor
++  }
++}
++
++const stable = (value: unknown): unknown =>
++  Array.isArray(value)
++    ? value.map(stable)
++    : value !== null &&
++        typeof value === 'object' &&
++        Object.getPrototypeOf(value) === Object.prototype
++      ? Object.fromEntries(
++          Object.entries(value)
++            .filter(([, nested]) => nested !== undefined)
++            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
++            .map(([key, nested]) => [key, stable(nested)]),
++        )
++      : value
++
++// Gemini omits call IDs. Name results by the logged calls only when the
++// request's calls line up with them one for one; a compacted request may not.
++function googleIds(calls: GoogleCall[], results: GoogleResult[], logged: Logged['calls']) {
++  const ids = results.map((result) => result.id)
++  if (calls.length !== results.length || logged.length !== calls.length) return ids
++  for (const [i, log] of logged.entries()) {
++    const call = calls[i]!
++    const result = results[i]!
++    if (
++      log.name !== call.name ||
++      log.name !== result.name ||
++      (call.id !== undefined && call.id !== log.id) ||
++      (result.id !== undefined && result.id !== log.id) ||
++      JSON.stringify(stable(log.input)) !== JSON.stringify(stable(call.args ?? {}))
++    )
++      return ids
++  }
++  return logged.map((log) => log.id)
++}
++
++const append = (content: unknown, note: string, type: string) =>
++  typeof content === 'string'
++    ? content + '\n\n' + note
++    : Array.isArray(content)
++      ? [...(content as Text[]), { type, text: note }]
++      : content
++
++/**
++ * Journal external tool calls and reconcile the ones an earlier runtime left
++ * unsettled. The log can settle a crashed call without asking the host, and
++ * settles a crashed write inside a Code Mode cell as unknown. So the model
++ * request is corrected instead: a direct call by its result's ID, a nested
++ * call by the ID of the cell that ran it.
++ */
++export async function journaled(options: {
++  journal: Contracts.ToolJournal
++  tools: Tools
++  definitions: readonly Contracts.HostTool[]
++  dispatch: Dispatch
++  log(): Promise<Logged>
++}): Promise<{ tools: Tools; dispatch: Dispatch }> {
++  const { journal, tools, dispatch, log } = options
++  const recover = tools.recover
++  if (!recover) throw new Error('A tool journal needs tools.recover')
++  const prior = new Map((await journal.list()).map((call) => [call.context.call_id, call]))
++  const external = new Set(
++    options.definitions.filter((tool) => tool.effect === 'external').map((tool) => tool.name),
++  )
++
++  const resolve = async (id: string, signal: AbortSignal) => {
++    const call = prior.get(id)
++    if (!call) return
++    if (call.receipt !== undefined) return call.receipt
++    signal.throwIfAborted()
++    const result = await recover(call.name, signal, call.context)
++    if (result === undefined || typeof result === 'symbol') {
++      prior.delete(id)
++      return
++    }
++    const receipt = typeof result === 'string' ? result : JSON.stringify(result)
++    await journal.receipt(id, receipt)
++    call.receipt = receipt
++    return receipt
++  }
++
++  const correct = async (body: Body, request: Request, signal: AbortSignal) => {
++    let logged: Logged | undefined
++    const history = async () => (logged ??= await log())
++    // A cell's output is its script's, so a nested result inside it cannot be
++    // replaced. Report each confirmed nested write after it instead.
++    const nested = async (cell: string) => {
++      const notes: string[] = []
++      for (const call of prior.values()) {
++        const id = call.context.call_id
++        if (!id.startsWith(cell + '/code-') || call.context.subagent) continue
++        if (call.receipt === undefined && !(await history()).failed.has(id)) continue
++        const receipt = await resolve(id, signal)
++        if (receipt !== undefined)
++          notes.push(
++            `The host confirmed that nested call ${id} (${call.name}) completed before the interruption. Its result: ${receipt}`,
++          )
++      }
++      return notes.length ? notes.join('\n') : undefined
++    }
++
++    for (const message of body.messages ?? []) {
++      if (message.role !== 'user' || !Array.isArray(message.content)) continue
++      for (const block of message.content) {
++        if (block.type !== 'tool_result') continue
++        const note = await nested(block.tool_use_id)
++        if (note !== undefined) block.content = append(block.content, note, 'text')
++        if (!block.is_error) continue
++        const receipt = await resolve(block.tool_use_id, signal)
++        if (receipt === undefined) continue
++        block.content = receipt
++        block.is_error = false
++      }
++    }
++
++    // Responses API outputs carry no error flag. The log records the result status.
++    if (Array.isArray(body.input))
++      for (const item of body.input) {
++        if (item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output')
++          continue
++        const call = prior.get(item.call_id)
++        if (call?.receipt !== undefined) item.output = call.receipt
++        else if (call && (await history()).failed.has(item.call_id))
++          item.output = (await resolve(item.call_id, signal)) ?? item.output
++        const note = await nested(item.call_id)
++        if (note !== undefined) item.output = append(item.output, note, 'input_text')
++      }
++
++    if (body.contents) {
++      const parts = body.contents.flatMap((content) => content.parts ?? [])
++      const results = parts.flatMap((part) => part.functionResponse ?? [])
++      const names = new Set([...prior.values()].map((call) => call.name))
++      const candidate = (result: GoogleResult) =>
++        result.response.error !== undefined && names.has(result.name)
++      let ids = results.map((result) => result.id)
++      if (
++        request.subagent === null &&
++        results.some((result) => result.id === undefined && candidate(result))
++      )
++        ids = googleIds(
++          parts.flatMap((part) => part.functionCall ?? []),
++          results,
++          (await history()).calls,
++        )
++      for (const [i, result] of results.entries()) {
++        const id = ids[i]
++        if (!id || !candidate(result) || prior.get(id)?.name !== result.name) continue
++        const receipt = await resolve(id, signal)
++        if (receipt !== undefined) result.response = { output: receipt }
++      }
++    }
++  }
++
++  return {
++    tools: {
++      ...tools,
++      async call(name, input, signal, context) {
++        if (!external.has(name)) return tools.call(name, input, signal, context)
++        if (!(await journal.begin(name, context))) {
++          signal.throwIfAborted()
++          const receipt =
++            prior.get(context.call_id)?.receipt ?? (await recover(name, signal, context))
++          if (receipt === undefined) throw new Error('Tool already dispatched, outcome unknown')
++          return receipt
++        }
++        try {
++          return await tools.call(name, input, signal, context)
++        } catch (error) {
++          if (!signal.aborted) await journal.failed(context.call_id)
++          throw error
++        }
++      },
++    },
++    async dispatch(request, signal, timing) {
++      if (!prior.size || request.provider === null) return dispatch(request, signal, timing)
++      const body: Body = await new Response(
++        request.body instanceof Uint8Array ? request.body.slice() : request.body,
++      ).json()
++      await correct(body, request, signal)
++      const bytes = new TextEncoder().encode(JSON.stringify(body))
++      const headers = request.headers.filter(([name]) => name.toLowerCase() !== 'content-length')
++      return dispatch({ ...request, headers, body: bytes, length: bytes.length }, signal, timing)
++    },
++  }
++}
