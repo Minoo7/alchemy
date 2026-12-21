@@ -1,0 +1,242 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index cadbfd2377bd06c2193d35946dd9a55bcd19682b..e3d5be90ece6912afeda8c4cc0314e3652ab07e4 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -308,40 +308,6 @@ function isFatalHandFailure(failure: string): boolean {
+   return /max_frame_bytes|JSON text frames|deadline elapsed|refused|session deleted/i.test(failure)
+ }
+ 
+-function eventsShowProgress(events: readonly Contracts.LoggedEvent[]): boolean {
+-  for (const entry of events) {
+-    const raw = entry.event
+-    let outer: Record<string, unknown> | undefined
+-    if (typeof raw === 'string') {
+-      try {
+-        const parsed = JSON.parse(raw) as unknown
+-        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
+-      } catch {
+-        continue
+-      }
+-    } else if (raw && typeof raw === 'object') {
+-      outer = raw as Record<string, unknown>
+-    }
+-    if (!outer) continue
+-    const inner =
+-      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+-        ? (outer.event as Record<string, unknown>)
+-        : outer
+-    const type = inner.type
+-    if (type === 'turn.completed' || type === 'assistant.message') return true
+-    if (type === 'model.call.completed') {
+-      const payload = inner.payload as { usage?: { output_tokens?: unknown } } | undefined
+-      if (typeof payload?.usage?.output_tokens === 'number' && payload.usage.output_tokens > 0)
+-        return true
+-    }
+-    if (type === 'tool.result') {
+-      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
+-      if (!text.includes('interrupted by a host crash')) return true
+-    }
+-  }
+-  return false
+-}
+-
+ function runtimeOf(catalog: string | undefined): string | undefined {
+   if (!catalog) return undefined
+   try {
+@@ -1248,7 +1214,7 @@ export function compose<E extends Env>(
+       const epoch = Lease.current(this.metadata)
+       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+       if (request.published?.length) {
+-        if (eventsShowProgress(request.published)) this.metadata.delete('recovery_failures')
++        if (Lease.progressed(request.published)) this.metadata.delete('recovery_failures')
+         this.published(request.scope, request.published, request.published_bytes ?? [])
+       }
+       if (request.live?.length) this.lived(request.scope, request.live)
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 72e3c6cf686b0d03b3431f8fef37343193df754f..9fe118d017bc94a1f20edc15bbe79ab2fe7ff6d2 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -3394,37 +3394,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       }
+       declare()
+       if (!ref.watched) {
+-        if (
+-          ref.hadRecovery &&
+-          events.some((entry) => {
+-            let o: unknown = entry.event
+-            if (typeof o === 'string') {
+-              try {
+-                o = JSON.parse(o)
+-              } catch {
+-                return false
+-              }
+-            }
+-            const ev =
+-              o &&
+-              typeof o === 'object' &&
+-              (o as { source?: unknown }).source === 'agent' &&
+-              (o as { event?: unknown }).event
+-                ? (o as { event: Record<string, unknown> }).event
+-                : (o as Record<string, unknown> | null)
+-            const t = ev?.type
+-            return (
+-              t === 'tool.result' ||
+-              t === 'turn.completed' ||
+-              t === 'assistant.message' ||
+-              (t === 'model.call.completed' &&
+-                Number(
+-                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
+-                    ?.output_tokens ?? 0,
+-                ) > 0)
+-            )
+-          })
+-        ) {
++        if (ref.hadRecovery && Lease.progressed(events)) {
+           ref.hadRecovery = false
+           enqueuePublished(() => ({ bytes, events }))
+         }
+@@ -5477,7 +5447,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     let after = 0
+     const seenCodex = new Map<string, number>()
+     for (;;) {
+-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
++      const page = await runtime.page(scope, after, pageSize, {
++        max_bytes: eventPageDefaultBytes,
++        request_id: report.request_id,
++      })
+       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
+       for (const logged of events) {
+         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
+diff --git a/src/cloudflare/internal/Lease.ts b/src/cloudflare/internal/Lease.ts
+index ed2b1f489109a3e639915a920ab6a1e04c85b732..90fc4dfdfd4d98613f47722c76b7cd879f060221 100644
+--- a/src/cloudflare/internal/Lease.ts
++++ b/src/cloudflare/internal/Lease.ts
+@@ -198,6 +198,34 @@ export declare namespace put {
+   type ReturnType = Stale | { kind: 'stored' }
+ }
+ 
++export function progressed(events: readonly Contracts.LoggedEvent[]): boolean {
++  for (const entry of events) {
++    const raw = entry.event
++    let outer: Record<string, unknown> | undefined
++    if (typeof raw === 'string') {
++      try {
++        const parsed = JSON.parse(raw) as unknown
++        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
++      } catch {
++        continue
++      }
++    } else if (raw && typeof raw === 'object') {
++      outer = raw as Record<string, unknown>
++    }
++    if (!outer) continue
++    const inner =
++      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
++        ? (outer.event as Record<string, unknown>)
++        : outer
++    if (inner.type === 'turn.completed') return true
++    if (inner.type === 'tool.result') {
++      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
++      if (!text.includes('interrupted by a host crash')) return true
++    }
++  }
++  return false
++}
++
+ export type SqlError = {
+   bytes?: number | undefined
+   kind: 'error'
+diff --git a/test/cloudflare-crash-loop-and-deadlocks.test.ts b/test/cloudflare-crash-loop-and-deadlocks.test.ts
+index 56060fd1a2a1a22f09496762121bc9da4ae74956..6347fc34a845293cf13061b510c1c682d9e11f24 100644
+--- a/test/cloudflare-crash-loop-and-deadlocks.test.ts
++++ b/test/cloudflare-crash-loop-and-deadlocks.test.ts
+@@ -986,7 +986,7 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
+         {
+           created_at: Date.now(),
+           event: {
+-            event: { payload: { usage: { output_tokens: 42 } }, type: 'model.call.completed' },
++            event: { payload: { content: 'ok', status: 'success' }, type: 'tool.result' },
+             source: 'agent',
+           },
+           request_id: 'req-p1',
+@@ -1001,7 +1001,79 @@ describe('cloudflare session deletion, crash-loop bounds, and deadlock preventio
+     assert.equal(
+       afterProgressReset.crash_loop,
+       undefined,
+-      'real model output progress must reset consecutive crash_recoveries counter',
++      'a completed tool result must reset consecutive crash_recoveries counter',
++    )
++
++    for (const entry of doMap.values()) entry.state.close()
++  })
++
++  it('counts recoveries that only repeat model output toward the crash-loop limit', async () => {
++    runtimeRegistry.reset()
++    const doMap = new Map<string, { instance: unknown; state: SimDurableObjectState }>()
++    const maxCrashRecoveries = 2
++    const app = App.create({
++      authenticate: async () => 'acct-replay',
++      egress: () => ({ fetch: () => Promise.resolve(new Response('ok')) }),
++      maxCrashRecoveries,
++      recoveryDelayMs: 40,
++    })
++
++    const env = makeEnv(
++      doMap,
++      app.AgentSession as unknown as new (ctx: unknown, env: unknown) => unknown,
++      async (request, currentEnv) => {
++        if (request.url.endsWith('/recover')) return new Response('crash', { status: 500 })
++        return app.fetch(request, currentEnv)
++      },
++    )
++
++    const key = JSON.stringify(['acct-replay', 'replay-sess'])
++    const sessions = env.SESSIONS as unknown as {
++      get(id: unknown): {
++        alarm(): Promise<void>
++        begin(req: unknown): Promise<{ crash_loop?: true; epoch?: number; kind: string }>
++        deliverEvents(req: unknown): Promise<unknown>
++        saveMetadata(req: { entries: Record<string, string>; epoch: number }): Promise<unknown>
++      }
++      idFromName(n: string): unknown
++    }
++    const stub = sessions.get(sessions.idFromName(key))
++    const begun = await stub.begin({ request_id: 'req-r1', scope: 'owner' })
++    assert.equal(begun.kind, 'leased')
++    await stub.saveMetadata({
++      entries: {
++        authority: JSON.stringify({ account_id: 'acct-replay', session_name: 'replay-sess' }),
++      },
++      epoch: begun.epoch!,
++    })
++
++    const replayed = [
++      { payload: { usage: { output_tokens: 42 } }, type: 'model.call.completed' },
++      { payload: { text: 'Rendering the preview again.' }, type: 'assistant.message' },
++    ]
++    const outcomes: string[] = []
++    let seq = 0
++    for (let attempt = 0; attempt < maxCrashRecoveries; attempt++) {
++      await stub.alarm()
++      const lease = await stub.begin({ scope: 'owner' })
++      outcomes.push(lease.crash_loop ? 'crash_loop' : lease.kind)
++      if (lease.crash_loop) break
++      await stub.deliverEvents({
++        epoch: lease.epoch!,
++        published: replayed.map((event) => ({
++          created_at: Date.now(),
++          event: { event, source: 'agent' },
++          request_id: 'req-r1',
++          seq: ++seq,
++        })),
++        scope: 'owner',
++      })
++    }
++
++    assert.deepEqual(
++      outcomes,
++      ['leased', 'crash_loop'],
++      'model output that every recovery repeats must not reset the crash-loop budget',
+     )
+ 
+     for (const entry of doMap.values()) entry.state.close()

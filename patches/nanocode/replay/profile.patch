@@ -1,0 +1,225 @@
+--- a/bench/memory/model.ts
++++ b/bench/memory/model.ts
+@@ -1,3 +1,4 @@
++import * as Fs from 'node:fs'
+ import * as Crypto from 'node:crypto'
+ import * as Http from 'node:http'
+ 
+@@ -117,19 +118,14 @@
+       const id = 'toolu_' + n + '_' + Crypto.randomBytes(8).toString('hex')
+       needles.push(Buffer.from(id))
+       await send('content_block_start', {
+-        content_block: { id, input: {}, name: 'sink', type: 'tool_use' },
++        content_block: { id, input: {}, name: 'exec', type: 'tool_use' },
+         index,
+         type: 'content_block_start',
+       })
+       const partial = (text: string) => ({ partial_json: text, type: 'input_json_delta' })
++      const code = `const {screenshot,...meta}=await tools.preview({index:${reply.inputBytes}}); text(meta); image('data:image/png;base64,'+screenshot.data)`
+       await send('content_block_delta', {
+-        delta: partial('{"data":"'),
+-        index,
+-        type: 'content_block_delta',
+-      })
+-      await deltas(reply.inputBytes, partial)
+-      await send('content_block_delta', {
+-        delta: partial('"}'),
++        delta: partial(JSON.stringify({ code })),
+         index,
+         type: 'content_block_delta',
+       })
+@@ -147,6 +143,11 @@
+   }
+ 
+   const server = Http.createServer(async (request, response) => {
++    if (/^\/image\/[1-4]$/.test(request.url ?? '')) {
++      response.end(Fs.readFileSync('../synthetic/' + request.url!.at(-1) + '.json'))
++      return
++    }
++    const chunks: Buffer[] = []
+     const n = ++serial
+     const began = performance.now()
+     const hash = Crypto.createHash('sha256')
+@@ -161,6 +162,7 @@
+       for await (const chunk of request as AsyncIterable<Buffer>) {
+         firstByteMs ??= performance.now() - began
+         bodyBytes += chunk.length
++        chunks.push(chunk)
+         hash.update(chunk)
+         const window = tail.length === 0 ? chunk : Buffer.concat([tail, chunk])
+         for (const [index, needle] of needles.entries())
+@@ -181,6 +183,14 @@
+     }
+ 
+     const path = new URL(request.url ?? '/', 'http://model').pathname
++    const images: string[] = []
++    JSON.parse(Buffer.concat(chunks).toString(), (_, v) => {
++      if (v?.type === 'image')
++        images.push(Crypto.createHash('sha256').update(v.source.data).digest('hex'))
++      if (v?.is_error) throw new Error('tool error')
++      return v
++    })
++    console.log('images', JSON.stringify(images))
+     const entry: Request = {
+       bodyBytes,
+       echoed: seen.size,
+--- a/bench/memory/run.ts
++++ b/bench/memory/run.ts
+@@ -192,6 +192,7 @@
+       '  modules = [' + modules.join(', ') + '],',
+       '  compatibilityDate = "2026-10-16",',
+       '  bindings = [',
++      '    (name = "LOADER", workerLoader = (id = "test")),',
+       '    (name = "SESSIONS", durableObjectNamespace = "AgentSession"),',
+       ...Object.entries(vars).map(
+         ([name, value]) =>
+@@ -524,7 +525,7 @@
+   const id = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+   const submitted = await fetch(worker.base + '/sessions/' + options.session + '/turns', {
+     body: JSON.stringify({
+-      claude_orchestration: 'direct',
++      claude_orchestration: 'code_mode',
+       model,
+       prompt: 'Run the scripted step ' + options.label + '.',
+       provider: 'claude',
+@@ -627,7 +628,7 @@
+   endpoint.queue.push(...options.replies)
+   const submitted = await fetch(worker.base + '/sessions/' + options.session + '/turns', {
+     body: JSON.stringify({
+-      claude_orchestration: 'direct',
++      claude_orchestration: 'code_mode',
+       model,
+       prompt: 'Run the next scripted step.',
+       provider: 'claude',
+@@ -750,27 +751,23 @@
+           ],
+         })
+       }
+-    else if (name === 'tool')
+-      for (const megabytes of config.tool)
+-        found.push({
+-          name: 'tool ' + megabytes + 'MB',
+-          steps: [
+-            {
+-              label: 'tool ' + megabytes + 'MB',
+-              replies: [
+-                {
+-                  inputBytes: megabytes * mebibyte,
+-                  kind: 'tool',
+-                  textBytes: 0,
+-                  thinkingBytes: 4096,
+-                },
+-                small,
+-              ],
+-            },
+-            { label: 'next turn', replies: [small] },
+-          ],
+-        })
+-    else throw new Error('unknown scenario ' + name)
++    else if (name === 'tool') {
++      const tools: Model.Reply[] = config.tool.map((inputBytes) => ({
++        kind: 'tool',
++        inputBytes,
++        textBytes: 0,
++        thinkingBytes: 0,
++      }))
++      found.push({
++        name: 'images',
++        steps: [
++          { label: 'previews', replies: [...tools, small] },
++          { label: 'next', replies: [small] },
++          { label: 'reopen' },
++          { label: 'cold', replies: [small] },
++        ],
++      })
++    } else throw new Error('unknown scenario ' + name)
+   }
+   return found
+ }
+@@ -828,6 +825,42 @@
+       if (!('replies' in step)) await reopen()
+       else await record(step.label, step.replies)
+     }
++    if (unit.name === 'images') {
++      let after = 0
++      let results = 0
++      for (;;) {
++        const response = await fetch(worker.base + '/sessions/memory/events?after=' + after, {
++          headers: { authorization: 'Bearer ' + token },
++        })
++        if (!response.ok) throw new Error('archive ' + response.status)
++        const page = await response.json()
++        for (const row of page.events) {
++          const outer = typeof row.event === 'string' ? JSON.parse(row.event) : row.event
++          const event = outer.event ?? outer
++          if (event.type !== 'tool.result') continue
++          const p = event.payload
++          const child = p.result?.metadata?._nanocode_code?.calls?.[0]
++          const result = child?.structured_result ?? p.structured_result
++          const text = child?.output ?? p.result?.text
++          const index = Math.floor(results / 2) + 1
++          const expected = JSON.parse(Fs.readFileSync('../synthetic/' + index + '.json', 'utf8'))
++          if (
++            (results % 2 === 0 ? 'preview' : 'exec') !== p.tool ||
++            text !== JSON.stringify(result) ||
++            result.screenshot.data !== expected.screenshot.data ||
++            result.title !== expected.title ||
++            child?.output_from_structured !== undefined
++          )
++            throw new Error('changed archive at result ' + results)
++          results++
++        }
++        if (!page.has_more) break
++        if (page.next_cursor <= after) throw new Error('archive stalled')
++        after = page.next_cursor
++      }
++      if (results !== 8) throw new Error('expected four child and four parent results')
++      console.log('archive', build.name, results)
++    }
+     if (unit.name === 'grow') {
+       let conversation = 0
+       let growth = 0
+--- a/bench/memory/worker.ts
++++ b/bench/memory/worker.ts
+@@ -289,6 +289,19 @@
+   return wrapped as WebAssembly.Exports
+ }
+ 
++WebAssembly.Instance = new Proxy(WebAssembly.Instance, {
++  construct(target, [source, imports]) {
++    const hold: { counted?: Counted; ops: Map<number, string> } = { ops: new Map() }
++    const instance = new target(source, imports ? counting(imports, hold) : imports)
++    const memory = instance.exports.memory
++    if (memory instanceof WebAssembly.Memory)
++      tracked.push({ bytes: memory.buffer.byteLength, memory: new WeakRef(memory) })
++    if (typeof instance.exports.heap_live !== 'function') return instance
++    hold.counted = instance.exports
++    counteds.push(new WeakRef(hold.counted))
++    return { exports: replying(instance.exports, hold) }
++  },
++})
+ WebAssembly.instantiate = (async (...args: Parameters<typeof WebAssembly.instantiate>) => {
+   const hold: { counted?: Counted; ops: Map<number, string> } = { ops: new Map() }
+   const [source, imports] = args
+@@ -381,16 +394,15 @@
+   subagents: false,
+   tools: {
+     call: async (call) => {
+-      const input = call.input as { data?: unknown } | null
+-      return { bytes: typeof input?.data === 'string' ? input.data.length : 0 }
++      return (await fetch(options.MODEL_URL + '/image/' + call.input.index)).json()
+     },
+     definitions: [
+       {
+-        description: 'Stores the data it is given and returns its length.',
+-        name: 'sink',
++        description: 'Returns a synthetic PNG.',
++        name: 'preview',
+         parameters: {
+-          properties: { data: { type: 'string' } },
+-          required: ['data'],
++          properties: { index: { type: 'number' } },
++          required: ['index'],
+           type: 'object',
+         },
+       },

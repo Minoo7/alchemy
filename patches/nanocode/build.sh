@@ -24,9 +24,9 @@ prepare() (
 )
 
 prepare nanocodex nanocode \
-  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 1a940da0d1441d4950b1f255b8cdbb7b808f68ee
+  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 09f27a21ddcdbd26db0134e79bea2ac92bd103f0
 prepare nanocode-ts nanocode-ts \
-  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad b893168fcfe2853296e145eeadd59773d61a189e
+  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad 471c4448bcdf8014b32140b504753984fc385d98
 
 cd "$work/nanocodex"
 date=$(git show -s --format=%cI HEAD)
@@ -40,8 +40,8 @@ node scripts/wasm.mjs
 npm ci --ignore-scripts --no-audit --no-fund
 if [[ ${NANOCODE_REUSE_WASM:-0} == 1 ]]; then
   curl -fsSL --retry 3 -o ../seed.tgz \
-    https://github.com/Plana-Solutions/alchemy/releases/download/nanocode-sdk-6120d9534ed8/nanocode-ts-6120d9534ed8.tgz
-  echo '59203468ce9ccde081cbbd42d68d0af424f0b1ae9dcc94261e45198750727bc5  ../seed.tgz' | sha256sum -c -
+    https://github.com/Plana-Solutions/alchemy/releases/download/nanocode-sdk-92b99920b2b4/nanocode-ts-92b99920b2b4.tgz
+  echo 'd88eecabbd14282deeb4e415a2b6fe246ef0e5587fd3e5c345dd366c0227e0f3  ../seed.tgz' | sha256sum -c -
   mkdir ../seed
   tar xzf ../seed.tgz -C ../seed --strip-components=1 package/dist
   node --input-type=module <<'JS'
@@ -56,7 +56,7 @@ else
 fi
 npm run build:ts
 npm run check:types
-node --test test/cloudflare-mcp-warm.test.ts
+node --test test/cloudflare-{mcp-warm,crash-loop-and-deadlocks}.test.ts
 archive=$(npm pack --silent --ignore-scripts --pack-destination "$work")
 mkdir "$work/packed"
 tar xzf "$work/$archive" --strip-components=1 -C "$work/packed"

@@ -16,7 +16,7 @@ full build, update the archive URL and digest before enabling reuse again.
 
 ## Ownership and removal
 
-The Rust patches add native PDF input and page reads. The TypeScript patches
+The Rust patches add native PDF input, page reads and Code Mode replay. The TypeScript patches
 apply in order. When upgrading, drop the patches covered by the new SDK,
 then rebase the remaining patches and run their regression tests.
 
@@ -29,13 +29,14 @@ then rebase the remaining patches and run their regression tests.
 | 11 | Per-session MCP discovery and recovery of stale event reads |
 | 12 | Workspace upload concurrency, prompt paths and shell guidance |
 | 13 | Cloudflare warm session tests and the simulator's memory reading |
+| 14 | Crash recovery progress and byte-bounded reads of completed reports |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns
 the MCP gateway, approvals and credentials. It can pass the private gateway
 to `Agent` as `mcpResolver`.
 
-The build runs the warm session tests on the patched SDK source and tests
+The build runs the warm session and recovery tests on the patched SDK source and tests
 the unpacked archive with Node. Set `DATABASE_URL` to a disposable PostgreSQL
 database to include the four gate storage tests. CI supplies PostgreSQL 17.
 
@@ -56,3 +57,13 @@ database to include the four gate storage tests. CI supplies PostgreSQL 17.
    the Python asset directory and the lockfile. Test the packed provider in
    a fresh project before pushing to `preview/nanocode`. Repeat the check
    with the published preview.
+
+## Replay and recovery patches
+
+- [Rust 07](nanocodex/07-code-output.patch) tracks [Nanocode #1603](https://github.com/nanocodexyz/nanocode/pull/1603). The reader reconstructs nested text from the structured result. An older reader still sees the structured value but cannot reconstruct the text. Keep reader support when rolling back a writer.
+- [TypeScript 14](nanocode-ts/14-recovery-and-reports.patch) tracks [Nanocode TS #343](https://github.com/nanocodexyz/nanocode-ts/pull/343). Model output alone cannot reset the crash counter. Report reads follow the existing byte budget.
+
+At each repin, drop the hunks covered by upstream. Run the
+[synthetic replay](replay/README.md), the SDK crash-loop simulator and
+the provider consumer checks. Verify the hosted client with an attached
+subscriber, reconnect, eviction, Stop and a new turn before deployment to users.
