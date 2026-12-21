@@ -15,7 +15,7 @@ concurrency:
 jobs:
   publish:
     if: >-
-      github.repository == 'Minoo7/alchemy' &&
+      github.repository == 'Plana-Solutions/alchemy' &&
       contains(fromJSON('["preview/braintrust", "preview/daytona", "preview/depot", "preview/cloudflare"]'), github.ref_name)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
