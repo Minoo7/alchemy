@@ -10,7 +10,7 @@ checkout in the SDK fingerprint. By default the script builds WASM from source.
 For a TypeScript change, set `NANOCODE_REUSE_WASM=1` to use the previous
 release's generated files. The script checks the archive SHA-256, computes
 the WASM fingerprint from the patched sources and checks every generated
-file against the manifest. A mismatch fails the build. CI currently builds WASM from source.
+file against the manifest. A mismatch fails the build. CI currently reuses the verified WASM from c7f676eb4bc2.
 Set the workflow variable to `"0"` when changing any WASM input. After a
 full build, update the archive URL and digest before enabling reuse again.
 
@@ -37,6 +37,8 @@ then rebase the remaining patches and run their regression tests.
 | 19 | Authorization before workspace, shell, host tool and MCP operations |
 | 20 | Per-turn Claude model selection within the same provider and runtime limits |
 | 21 | Isolated queued settings, terminal model refusals and session-scoped child budgets |
+| 22 | Authenticated session requests, admission error codes, steer receipts and child log pagination |
+| 23 | Session status, cancellation, recovery and idle workspace claims through SessionControl |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns

@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      NANOCODE_REUSE_WASM: "0"
+      NANOCODE_REUSE_WASM: "1"
     services:
       postgres:
         image: postgres:17-alpine

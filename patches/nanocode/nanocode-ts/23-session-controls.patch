@@ -1,0 +1,490 @@
+diff --git a/package.json b/package.json
+index 649cb3f9aed8898b2a553b5e4dcc553ec092e5b4..1304228ae7025ca8db6397d2aab59eb17b9e4831 100644
+--- a/package.json
++++ b/package.json
+@@ -81,6 +81,10 @@
+       "types": "./dist/cloudflare/Sandbox.d.ts",
+       "default": "./dist/cloudflare/Sandbox.js"
+     },
++    "./cloudflare/session-control": {
++      "types": "./dist/cloudflare/SessionControl.d.ts",
++      "default": "./dist/cloudflare/SessionControl.js"
++    },
+     "./cloudflare/transport": {
+       "types": "./dist/cloudflare/Transport.d.ts",
+       "default": "./dist/cloudflare/Transport.js"
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index ba8273d3af7556c1c665ca41be8d91b7b0615505..67eecffb63de266d438e925ec7483850b197a645 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -35,6 +35,7 @@ import {
+ } from './internal/SessionOptions.ts'
+ import type * as Plans from './Plans.ts'
+ import * as Relay from './Relay.ts'
++import * as SessionControl from './SessionControl.ts'
+ import * as Sql from './Sql.ts'
+ 
+ export type Env = {
+@@ -244,7 +245,7 @@ const handTag = 'hand'
+ const invalidHand =
+   'hand names are 1 to 48 lowercase letters, digits, _ or -, starting with a letter or digit; pass --name'
+ 
+-const ownerScope = 'owner'
++const ownerScope = SessionControl.ownerScope
+ 
+ function uuidv7(now = Date.now()): string {
+   const bytes = new Uint8Array(16)
+@@ -470,12 +471,8 @@ function resetAfterDelete(error: unknown): boolean {
+   return /deleted|reset|abort/i.test(message)
+ }
+ 
+-function sessionKey(options: Pick<Binding, 'account' | 'name'>): string {
+-  return JSON.stringify([options.account, options.name])
+-}
+-
+ function sessionObject(env: Env, options: Binding): DurableObjectStub {
+-  return env.SESSIONS.get(env.SESSIONS.idFromName(sessionKey(options)))
++  return env.SESSIONS.get(env.SESSIONS.idFromName(SessionControl.sessionKey(options)))
+ }
+ 
+ // Builds the session object class and the Worker's routes around a runner. App.create passes the
+@@ -514,7 +511,10 @@ export function compose<E extends Env>(
+   const egress = (env: E): PrivateBinding =>
+     plans ? plans.egress(env as E & Plans.Env) : options.egress(env)
+ 
+-  class AgentSession extends DurableObject<E> implements AppRunner.AgentSessionStub {
++  class AgentSession
++    extends DurableObject<E>
++    implements AppRunner.AgentSessionStub, SessionControl.Rpc
++  {
+     private activeCache = new Map<string, { allowed: boolean; at: number }>()
+     private readonly blobs: Blobs.Blobs
+     private readonly cancelled = new Set<string>()
+@@ -1193,6 +1193,43 @@ export function compose<E extends Env>(
+       return turn === undefined ? null : (JSON.parse(turn) as AppRunner.ChildPending)
+     }
+ 
++    /**
++     * Takes a new epoch only while no runner holds the lease, no recovery is in flight and
++     * nothing but `request_id` is queued. Unlike begin, it leaves child notices for the runner.
++     */
++    async claimIdle(request: {
++      request_id?: string | undefined
++      scope: string
++    }): Promise<SessionControl.Claim> {
++      if (this.deleted) return { kind: 'deleted' }
++      this.counts.rpcs++
++      if (
++        this.recovering ||
++        this.isLeaseActive() ||
++        this.pendingTurns(request.scope).some((turn) => turn.request_id !== request.request_id)
++      )
++        return { kind: 'busy' }
++      const epoch = this.metadata.transaction(() => {
++        this.sessionId(request.scope)
++        return Lease.take(this.metadata)
++      })
++      this.leaseEpoch = epoch
++      this.leaseActiveAt = null
++      this.leaseHeartbeatAt = null
++      this.leaseRequestId = null
++      this.fenceControlSockets(epoch)
++      for (const entry of this.connections.values()) entry.executor.claim({})
++      return {
++        epoch,
++        kind: 'claimed',
++        pending_steers: this.pendingSteers(request.scope).map(({ id, request_id }) => ({
++          id,
++          request_id,
++        })),
++        value_limit: valueLimit,
++      }
++    }
++
+     async clearCancelled(request: {
+       epoch: number
+       request_id: string
+@@ -1212,6 +1249,40 @@ export function compose<E extends Env>(
+       return { kind: 'cleared' }
+     }
+ 
++    /** One snapshot of queue, steers, lease and, given `request_id`, where that request stands. */
++    async controlStatus(request: {
++      request_id?: string | undefined
++      scope: string
++    }): Promise<SessionControl.Status> {
++      if (this.deleted) return { kind: 'deleted' }
++      this.counts.rpcs++
++      const active = this.recovering || this.isLeaseActive()
++      const turns = this.pendingTurns(request.scope)
++      const steers = this.pendingSteers(request.scope)
++      const id = request.request_id
++      let state: SessionControl.Request | undefined
++      if (id !== undefined) {
++        const report = this.readTurnReport(request.scope, id)
++        if (report !== undefined) state = { report, state: 'reported' }
++        else if (turns.some((turn) => turn.request_id === id)) state = { state: 'queued' }
++        else if (
++          (this.isLeaseActive() && this.leaseRequestId === id) ||
++          (this.recovering && this.lastActiveRequestId === id)
++        )
++          state = { state: 'running' }
++        else if (steers.some((steer) => steer.request_id === id)) state = { state: 'steering' }
++        else state = { state: 'unknown' }
++      }
++      return {
++        active,
++        idle: !active && turns.length === 0,
++        kind: 'open',
++        pending_steers: steers.length,
++        pending_turns: turns.length,
++        ...(state === undefined ? {} : { request: state }),
++      }
++    }
++
+     async deliverEvents(
+       request: Lease.DeliverEventsRequest,
+     ): Promise<Lease.Stale | { kind: 'delivered'; watched: boolean }> {
+diff --git a/src/cloudflare/SessionControl.ts b/src/cloudflare/SessionControl.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8fdc17b30dfe46c1f1827ed1f4461a9f6596c7a
+--- /dev/null
++++ b/src/cloudflare/SessionControl.ts
+@@ -0,0 +1,125 @@
++import type * as Lease from './internal/Lease.ts'
++import type { Call } from './internal/SandboxClient.ts'
++
++export const ownerScope = 'owner'
++
++export function sessionKey(options: { account: string; name: string }): string {
++  return JSON.stringify([options.account, options.name])
++}
++
++/** What one request is to the session, read in the same object call as the rest of a Status. */
++export type Request =
++  | { state: 'reported'; report: string }
++  | { state: 'queued' }
++  | { state: 'running' }
++  | { state: 'steering' }
++  | { state: 'unknown' }
++
++export type Status =
++  | Lease.Deleted
++  | {
++      kind: 'open'
++      /** A runner holds a fresh lease or a recovery dispatch is in flight. */
++      active: boolean
++      /** Not active and nothing queued: no runner will pick up a pending steer by itself. */
++      idle: boolean
++      pending_steers: number
++      pending_turns: number
++      request?: Request | undefined
++    }
++
++/** An epoch taken only while the session was idle, fencing any earlier runner. */
++export type Claim =
++  | Lease.Deleted
++  | { kind: 'busy' }
++  | {
++      epoch: number
++      kind: 'claimed'
++      pending_steers: { id: number; request_id: string }[]
++      value_limit: number
++    }
++
++/** The session object's control RPCs. AgentSession implements them. */
++export type Rpc = {
++  ackSteers(request: {
++    epoch: number
++    ids: readonly number[]
++  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'acked' }>
++  armRecoveryAlarm(request: { delay_ms: number; handoff?: boolean }): Promise<void>
++  cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult | Lease.Deleted>
++  claimIdle(request: { request_id?: string | undefined; scope: string }): Promise<Claim>
++  clearCancelled(request: {
++    epoch: number
++    request_id: string
++  }): Promise<Lease.Deleted | Lease.Stale | { kind: 'cleared' }>
++  controlStatus(request: { request_id?: string | undefined; scope: string }): Promise<Status>
++}
++
++export type Namespace<Id> = {
++  get(id: Id): unknown
++  idFromName(name: string): Id
++}
++
++export type Session = {
++  readonly object: string
++  status(requestId?: string): Promise<Status>
++  cancel(requestId: string): Promise<'cancelling' | 'deleted'>
++  /** Runs a recovery now unless one is running or a runner holds the lease. */
++  wake(): Promise<void>
++  /**
++   * Takes back a steer the session queued but no runner consumed, while the session is idle.
++   * `hold` records it on the caller's side before the session forgets it, so a crash in between
++   * leaves it on both sides rather than neither.
++   */
++  holdSteer(
++    requestId: string,
++    hold: () => void | Promise<void>,
++  ): Promise<'held' | 'absent' | 'busy' | 'stale' | 'deleted'>
++  /** Forgets a cancelled request once the session is idle, so the next drive is not aborted. */
++  clearCancelled(requestId: string): Promise<'cleared' | 'busy' | 'stale' | 'deleted'>
++  /** A workspace call fenced to an epoch claimed while the session was idle. */
++  workspace(): Promise<Call | 'busy' | 'deleted'>
++}
++
++export function open<Id>(
++  namespace: Namespace<Id>,
++  options: { account: string; name: string },
++): Session {
++  const id = namespace.idFromName(sessionKey(options))
++  const rpc = namespace.get(id) as Rpc
++  const scope = ownerScope
++  return {
++    object: String(id),
++    status: (requestId) => rpc.controlStatus({ request_id: requestId, scope }),
++    async cancel(requestId) {
++      const result = await rpc.cancelTurn({ request_id: requestId, scope })
++      return 'kind' in result || result.deleted ? 'deleted' : 'cancelling'
++    },
++    wake: () => rpc.armRecoveryAlarm({ delay_ms: 0 }),
++    async holdSteer(requestId, hold) {
++      const claim = await rpc.claimIdle({ scope })
++      if (claim.kind !== 'claimed') return claim.kind
++      const ids = claim.pending_steers.filter((s) => s.request_id === requestId).map((s) => s.id)
++      if (!ids.length) return 'absent'
++      await hold()
++      const ack = await rpc.ackSteers({ epoch: claim.epoch, ids })
++      return ack.kind === 'acked' ? 'held' : ack.kind
++    },
++    async clearCancelled(requestId) {
++      const claim = await rpc.claimIdle({ request_id: requestId, scope })
++      if (claim.kind !== 'claimed') return claim.kind
++      return (await rpc.clearCancelled({ epoch: claim.epoch, request_id: requestId })).kind
++    },
++    async workspace() {
++      const claim = await rpc.claimIdle({ scope })
++      if (claim.kind !== 'claimed') return claim.kind
++      return {
++        account: options.account,
++        epoch: claim.epoch,
++        object: String(id),
++        scope,
++        valueLimit: claim.value_limit,
++      }
++    },
++  }
++}
+diff --git a/src/cloudflare/index.ts b/src/cloudflare/index.ts
+index df9aeaeadd098914316145e4039145f4ce4b89a0..cf2407c158f30de0bda01b1517e7f9e85b5167de 100644
+--- a/src/cloudflare/index.ts
++++ b/src/cloudflare/index.ts
+@@ -7,6 +7,7 @@ export * as LoaderCells from './LoaderCells.ts'
+ export * as Objects from './Objects.ts'
+ export * as Plans from './Plans.ts'
+ export * as Relay from './Relay.ts'
++export * as SessionControl from './SessionControl.ts'
+ export * as Split from './Split.ts'
+ export * as Sql from './Sql.ts'
+ 
+diff --git a/test/session-control.test.ts b/test/session-control.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..de30fe2c6af7ed3b00ac91ee65317a070d3233eb
+--- /dev/null
++++ b/test/session-control.test.ts
+@@ -0,0 +1,182 @@
++import * as assert from 'node:assert/strict'
++import { test } from 'node:test'
++import { installDstHooks } from './dst/hooks.ts'
++import { SimDurableObjectState, wrapDoActor } from './dst/sim.ts'
++
++installDstHooks()
++const App = await import('../src/cloudflare/internal/AppEntry.ts')
++import * as SessionControl from '../src/cloudflare/SessionControl.ts'
++
++const recoveryDelayMs = 20
++const scope = 'owner'
++
++function fixture() {
++  const app = App.create({
++    authenticate: async () => 'acct',
++    egress: () => ({ fetch: async () => Response.json({}) }),
++    recoveryDelayMs,
++  })
++  const states = new Map<string, SimDurableObjectState>()
++  const env: Record<string, unknown> = {}
++  const objects = new Map<string, unknown>()
++  const namespace = {
++    idFromName: (name: string) => ({ name, toString: () => 'do:' + name }),
++    get(id: { name: string }) {
++      let object = objects.get(id.name)
++      if (!object) {
++        const state = new SimDurableObjectState(id.name)
++        states.set(id.name, state)
++        const AgentSession = app.AgentSession as unknown as new (s: unknown, e: unknown) => object
++        object = wrapDoActor(new AgentSession(state, env))
++        objects.set(id.name, object)
++      }
++      return object
++    },
++  }
++  env.SESSIONS = namespace
++  const options = { account: 'acct', name: 'thread-1' }
++  const key = SessionControl.sessionKey(options)
++  const session = SessionControl.open(namespace, options)
++  const runner = namespace.get(namespace.idFromName(key)) as SessionControl.Rpc & {
++    begin(request: {
++      request_id?: string
++      scope: string
++    }): Promise<{ child_notices?: unknown[]; epoch: number; kind: string }>
++    childDone(request: unknown): Promise<unknown>
++    destroy(): Promise<Response>
++    enqueueSteer(request: { prompt: string; request_id: string; scope: string }): Promise<unknown>
++    enqueueTurn(request: {
++      alarm_ms: number
++      epoch: number
++      input: string
++      request_id: string
++      scope: string
++    }): Promise<unknown>
++    saveTurnReport(request: {
++      epoch: number
++      report: string
++      request_id: string
++      scope: string
++    }): Promise<{ kind: string }>
++  }
++  return { key, runner, session, state: () => states.get(key)! }
++}
++
++const open = (status: SessionControl.Status) => {
++  assert.equal(status.kind, 'open')
++  return status as Extract<SessionControl.Status, { kind: 'open' }>
++}
++
++test('a steer left after its turn is held by the caller before the session drops it', async () => {
++  const { runner, session, state } = fixture()
++  const lease = await runner.begin({ request_id: 'turn-1', scope })
++  await runner.enqueueSteer({ prompt: 'also this', request_id: 'steer-1', scope })
++
++  const running = open(await session.status('turn-1'))
++  assert.deepEqual(running.request, { state: 'running' })
++  assert.equal(running.active, true)
++  assert.equal(running.idle, false)
++  assert.deepEqual(open(await session.status('steer-1')).request, { state: 'steering' })
++  let held = false
++  assert.equal(await session.holdSteer('steer-1', () => void (held = true)), 'busy')
++  assert.equal(held, false)
++
++  const report = JSON.stringify({ request_id: 'turn-1', status: 'completed' })
++  await runner.saveTurnReport({ epoch: lease.epoch, report, request_id: 'turn-1', scope })
++  const settled = open(await session.status('turn-1'))
++  assert.deepEqual(settled.request, { report, state: 'reported' })
++  assert.equal(settled.idle, true)
++  assert.equal(settled.pending_steers, 1)
++  await session.wake()
++  assert.notEqual(state().alarmAt, null)
++
++  assert.equal(await session.holdSteer('other', () => assert.fail('nothing to hold')), 'absent')
++  const outcome = await session.holdSteer('steer-1', async () => {
++    held = true
++    assert.deepEqual(open(await session.status('steer-1')).request, { state: 'steering' })
++  })
++  assert.equal(outcome, 'held')
++  assert.equal(held, true)
++  const after = open(await session.status('steer-1'))
++  assert.deepEqual(after.request, { state: 'unknown' })
++  assert.equal(after.pending_steers, 0)
++  assert.equal((await runner.ackSteers({ epoch: lease.epoch, ids: [] })).kind, 'stale')
++})
++
++test('a cancelled turn is cleared and a workspace claimed only when idle', async () => {
++  const { key, runner, session } = fixture()
++  const lease = await runner.begin({ scope })
++  await runner.enqueueTurn({
++    alarm_ms: 60_000,
++    epoch: lease.epoch,
++    input: '{}',
++    request_id: 'turn-2',
++    scope,
++  })
++  assert.equal(await session.cancel('turn-2'), 'cancelling')
++  assert.equal(await session.clearCancelled('turn-2'), 'busy')
++  assert.equal(await session.workspace(), 'busy')
++
++  await new Promise((resolve) => setTimeout(resolve, recoveryDelayMs * 2))
++  const queued = open(await session.status('turn-2'))
++  assert.deepEqual(queued.request, { state: 'queued' })
++  assert.equal(queued.active, false)
++  assert.equal(queued.idle, false)
++  assert.equal(await session.workspace(), 'busy')
++
++  assert.equal(await session.clearCancelled('turn-2'), 'cleared')
++  const idle = open(await session.status('turn-2'))
++  assert.equal(idle.pending_turns, 0)
++  assert.equal(idle.idle, true)
++
++  const call = await session.workspace()
++  assert.ok(typeof call === 'object')
++  assert.deepEqual(
++    { account: call.account, object: call.object, scope: call.scope },
++    { account: 'acct', object: 'do:' + key, scope },
++  )
++  assert.ok(call.epoch > lease.epoch)
++  assert.ok(call.valueLimit! > 0)
++  assert.equal(
++    (await runner.saveTurnReport({ epoch: lease.epoch, report: '{}', request_id: 'turn-2', scope }))
++      .kind,
++    'stale',
++  )
++})
++
++test('claiming an idle session leaves child notices for the runner', async () => {
++  const { runner, session } = fixture()
++  await runner.begin({ scope })
++  const notice = {
++    request_id: 'child-turn',
++    session_id: 'child',
++    turn: { detail: 'done', status: 'failed' },
++  }
++  await runner.childDone(notice)
++  assert.equal(typeof (await session.workspace()), 'object')
++  assert.deepEqual((await runner.begin({ scope })).child_notices, [notice])
++})
++
++test('every control reports a deleted session', async () => {
++  const { runner, session } = fixture()
++  await runner.begin({ scope })
++  await runner.destroy()
++  assert.deepEqual(await session.status('turn'), { kind: 'deleted' })
++  assert.equal(await session.cancel('turn'), 'deleted')
++  assert.equal(await session.holdSteer('steer', () => assert.fail('deleted')), 'deleted')
++  assert.equal(await session.clearCancelled('turn'), 'deleted')
++  assert.equal(await session.workspace(), 'deleted')
++})
++
++test('a failed hold or an intervening runner leaves the steer recoverable', async () => {
++  const { runner, session } = fixture()
++  await runner.begin({ scope })
++  await runner.enqueueSteer({ prompt: 'unsaved', request_id: 's', scope })
++  await assert.rejects(session.holdSteer('s', async () => { throw Error('disk full') }), /disk full/)
++  assert.equal(open(await session.status('s')).request?.state, 'steering')
++  assert.equal(await session.holdSteer('s', async () => {
++    await runner.begin({ scope })
++  }), 'stale')
++  assert.equal(open(await session.status('s')).request?.state, 'steering')
++  assert.equal(await session.holdSteer('s', () => {}), 'held')
++})
+diff --git a/tsconfig.build.json b/tsconfig.build.json
+index 3d5210a3dddfde0ee3db5e14a647ecd1f9506ac3..d65f56eb4f29410a8adc434740162cec74919055 100644
+--- a/tsconfig.build.json
++++ b/tsconfig.build.json
+@@ -25,6 +25,7 @@
+     "src/cloudflare/Relay.ts",
+     "src/cloudflare/R2Workspace.ts",
+     "src/cloudflare/Sandbox.ts",
++    "src/cloudflare/SessionControl.ts",
+     "src/cloudflare/Slim.ts",
+     "src/cloudflare/Split.ts",
+     "src/cloudflare/index.ts",

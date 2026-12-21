@@ -1,0 +1,452 @@
+diff --git a/src/client/EventLog.ts b/src/client/EventLog.ts
+index 0150797ff393d0eb8871bd8a5fb48e505eaeee64..678f5ac6ec7a8962f922fb672012db3c57087520 100644
+--- a/src/client/EventLog.ts
++++ b/src/client/EventLog.ts
+@@ -27,19 +27,29 @@ const agentType = (row: Contracts.LoggedEvent) => {
+  * begin. Pages until the log has no more, and fails if a page does not move
+  * the cursor forward.
+  */
+-export async function* rows(page: Page, after = 0): AsyncGenerator<Contracts.LoggedEvent> {
++export function rows(page: Page, after = 0) {
++  return iterate(page, after, false)
++}
++
++/** Resume only the child event stream from its last delivered sequence. */
++export async function* children(page: Page, after = Contracts.childSeqBase) {
++  if (!Contracts.isChildSeq(after)) throw new Error('Invalid child cursor')
++  yield* iterate(page, after, true)
++}
++
++async function* iterate(page: Page, after: number, child: boolean): AsyncGenerator<Contracts.LoggedEvent> {
+   if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid event cursor')
+   let cursor = after
+   for (;;) {
+     const before = cursor
+     const next = await page(cursor)
+     for (const row of next.events) {
+-      if (Contracts.isChildSeq(row.seq)) return
+       if (row.seq <= cursor) continue
++      if (Contracts.isChildSeq(row.seq) !== child) return
+       yield row
+       cursor = row.seq
+     }
+-    if (!next.has_more || Contracts.isChildSeq(next.next_cursor)) return
++    if (!next.has_more || (!child && Contracts.isChildSeq(next.next_cursor))) return
+     cursor = Math.max(cursor, next.next_cursor)
+     if (!Number.isSafeInteger(cursor) || cursor <= before) throw new Error('Nanocode log cursor did not advance')
+   }
+@@ -90,3 +100,22 @@ export async function* live(body: ReadableStream<Uint8Array>): AsyncGenerator<Co
+     await body.cancel().catch(() => undefined)
+   }
+ }
++
++/** Classify the durable evidence for messages sent while a turn was running. */
++export function steers(events: readonly Contracts.LoggedEvent[], requestId: string) {
++  const delivered = new Set<string>()
++  const independent = new Set<string>()
++  for (const row of events) {
++    if (row.request_id !== requestId) {
++      if (row.request_id) independent.add(row.request_id)
++      continue
++    }
++    const body = row.event as { event?: { type?: string; payload?: { kind?: unknown; request_id?: unknown; message_id?: unknown } } } | null
++    const payload = body?.event?.payload
++    const type = body?.event?.type
++    if (type === 'run.steered' && typeof payload?.message_id === 'string') delivered.add(payload.message_id)
++    if (type === 'input.accepted' && payload?.kind === 'steer' && typeof payload.request_id === 'string')
++      delivered.add(payload.request_id)
++  }
++  return { delivered, independent }
++}
+diff --git a/src/client/Retry.ts b/src/client/Retry.ts
+index 30c75123c58b7685153ad4723b3a0838884eda4d..c18ed8a9976d9bd723aea832e9ec78d352db5b48 100644
+--- a/src/client/Retry.ts
++++ b/src/client/Retry.ts
+@@ -86,3 +86,20 @@ export function deadline(ms: number, options: deadline.Options): () => void {
+ export declare namespace deadline {
+   type Options = { expire: (reason: DOMException) => void }
+ }
++
++/**
++ * Classify a refused submission without repeating it. Retry keeps the request ID.
++ * Only a steer rejected for lack of a running turn may become a follow-up.
++ */
++export async function admission(response: Response): Promise<{
++  action: 'retry' | 'followup' | 'reject'
++  message: string
++}> {
++  const refusal = await response.json().catch(() => null) as { code?: unknown; error?: unknown } | null
++  const code = response.status === 409 ? refusal?.code : undefined
++  const message = typeof refusal?.error === 'string' ? refusal.error : 'submission ' + response.status
++  if (code === 'no_running_turn') return { action: 'followup', message }
++  if (code === 'lease_moved' || code === 'session_busy' || response.status === 429 || response.status >= 500)
++    return { action: 'retry', message }
++  return { action: 'reject', message }
++}
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index a3ead1263c24f97ba0d677daafe54dff36fe10ef..1bb2ab687ed06d4cc3c5f30d0a27e615807acfa8 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -1,3 +1,4 @@
++import * as Retry from '../client/Retry.ts'
+ import * as LiveEvent from '../client/LiveEvent.ts'
+ import * as Pause from '../client/internal/Pause.ts'
+ import * as Relay from '../client/Relay.ts'
+@@ -65,11 +66,24 @@ function identifier(prefix: string): string {
+ /** Share the runner's child controls with authenticated service bindings. */
+ export function childControls(
+   control: (suffix: string, init: RequestInit) => Promise<unknown>,
+-): Required<Omit<import('../client/Subagents.ts').Control, 'agents'>> {
++): Required<import('../client/Subagents.ts').Control> {
+   const target = (options: { session_id?: string | undefined }) =>
+     options.session_id ? { body: JSON.stringify({ session_id: options.session_id }) } : {}
+ 
+   return {
++    async agents({ signal } = {}) {
++      const agents: Contracts.AgentDirectoryEntry[] = []
++      let after = 0
++      for (;;) {
++        const path = after ? 'subagents?after=' + after : 'subagents'
++        const page = await control(path, signal ? { signal } : {}) as Contracts.AgentDirectoryPage
++        agents.push(...page.agents)
++        const next = page.next_after_agent_id
++        if (next == null) return agents
++        if (!Number.isSafeInteger(next) || next <= after) throw new Error('Child cursor did not advance')
++        after = next
++      }
++    },
+     async setBudget(id, budget_usd, options = {}) {
+       const result = await control(`subagents/${id}/budget`, {
+         method: 'POST',
+@@ -114,6 +128,66 @@ export function childControls(
+   }
+ }
+ 
++function segment(value: string) {
++  if (!value || value === '.' || value === '..') throw new Error('Invalid session path segment')
++  return encodeURIComponent(value)
++}
++
++function sessionPath(base: string, name: string, suffix: string) {
++  return base + 'sessions/' + segment(name) + '/' + suffix
++}
++
++/**
++ * Low-level session operations for hosts that persist their own request IDs and
++ * cursors. Each call sends one request. The caller owns response bodies and retries.
++ */
++export function sessionClient(options: {
++  session: string
++  url: string
++  headers?(): Record<string, string>
++  fetch(url: string, init: RequestInit): Promise<Response>
++}) {
++  const base = options.url.endsWith('/') ? options.url : options.url + '/'
++  const send = (suffix: string, init: RequestInit = {}) => {
++    const headers = new Headers(init.headers)
++    if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
++    for (const [name, value] of Object.entries(options.headers?.() ?? {})) headers.set(name, value)
++    return options.fetch(sessionPath(base, options.session, suffix), { ...init, headers })
++  }
++  const live = { accept: 'text/event-stream' }
++  return {
++    submit(input: { request_id: string; prompt: string; [field: string]: unknown }, stream?: { after: number; signal?: AbortSignal }) {
++      return send(stream ? 'turns?live=1&after=' + stream.after : 'turns', {
++        method: 'POST', body: JSON.stringify(input),
++        ...(stream ? { headers: live, signal: stream.signal } : {}),
++      })
++    },
++    report(id: string) {
++      return send('turns/' + segment(id))
++    },
++    events(after: number, read?: { live: true; signal?: AbortSignal } | { durable: true }) {
++      if (read && 'live' in read)
++        return send('events?live=1&after=' + after, { headers: live, signal: read.signal })
++      return send((read ? 'events?durable=1&after=' : 'events?after=') + after)
++    },
++    file(path: string, list = false) {
++      if (!path.startsWith('/')) throw new Error('Expected an absolute workspace path')
++      const encoded = path.slice(1).split('/').map(segment).join('/')
++      return send('files/' + encoded + (list ? '?list' : ''))
++    },
++    upload(name: string, type: string, body: BodyInit, replace = false) {
++      return send('files?' + (replace ? 'replace=1&' : '') + 'name=' + encodeURIComponent(name), {
++        method: 'POST', headers: { 'content-type': type }, body,
++      })
++    },
++    subagents: childControls(async (suffix, init) => {
++      const response = await send(suffix, init)
++      if (!response.ok) throw new Error('Child control HTTP ' + response.status + ' ' + await response.text())
++      return response.json()
++    }),
++  }
++}
++
+ export function create(options: create.Options): create.ReturnType {
+   const base = options.url ?? ''
+   const ceilingMs = 15_000
+@@ -138,7 +212,7 @@ export function create(options: create.Options): create.ReturnType {
+   }
+   const headers = (extra: Record<string, string> = {}) => ({ ...extra, ...options.headers?.() })
+   const path = (suffix: string, session = state) =>
+-    `${base}sessions/${encodeURIComponent(session.id!)}/${suffix}`
++    sessionPath(base, session.id!, suffix)
+   const pause = (signal: AbortSignal | undefined, ms = reconnectMs) => Pause.pause(signal, ms)
+ 
+   const receive = (logged: Contracts.LoggedEvent, requestId: string, sink: Sink): boolean => {
+@@ -388,6 +462,8 @@ export function create(options: create.Options): create.ReturnType {
+     return await response.json()
+   }
+ 
++  const children = childControls(control)
++
+   const listing = async (): Promise<Relay.Listing> => {
+     const id = state.id ?? warmed
+     if (!id) return { hands: [], toolsOnly: [] }
+@@ -466,11 +542,12 @@ export function create(options: create.Options): create.ReturnType {
+         }),
+       })
+       if (response.ok) return true
+-      if (response.status === 409) {
++      const refusal = await Retry.admission(response)
++      if (refusal.action === 'followup') {
+         queued.push(prompt)
+         return false
+       }
+-      throw new Error(`${response.status} ${await response.text()}`)
++      throw new Error(refusal.message)
+     },
+     async cancel() {
+       if (!state.open || !state.id) return
+@@ -497,15 +574,8 @@ export function create(options: create.Options): create.ReturnType {
+     session: () => state,
+     snapshot: () => ({ ...state }),
+     subagents: {
+-      async agents(options = {}) {
+-        if (!state.id) return []
+-        return (
+-          (await control('subagents', options.signal ? { signal: options.signal } : {})) as {
+-            agents: Contracts.AgentDirectoryEntry[]
+-          }
+-        ).agents
+-      },
+-      ...childControls(control),
++      ...children,
++      agents: options => state.id ? children.agents(options) : Promise.resolve([]),
+     },
+     restore(saved) {
+       state = saved && typeof saved === 'object' ? { ...(saved as Session) } : {}
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 3755116f34611c6b95a2a0afeef1c59bf3181f8c..0ddc59af70a453612af1627027661c05a51c2764 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -47,6 +47,14 @@ import {
+   workersAiModel,
+ } from './SessionOptions.ts'
+ 
++function busyConflict() {
++  return json({ code: 'session_busy', error: 'session is busy' }, 409)
++}
++
++function movedConflict() {
++  return json({ code: 'lease_moved', error: 'runner lease moved; retry request' }, 409)
++}
++
+ export type ReadMeta = {
+   active_cancelled?: boolean | undefined
+   active_running?: boolean | undefined
+@@ -3770,7 +3778,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         }),
+       )
+       if (begun.kind === 'busy')
+-        return { busy: true, error: json({ error: 'session is busy' }, 409) }
++        return { busy: true, error: busyConflict() }
+       const pending = begun.pending_turns ?? []
+       const hasExplicitInput = Object.keys(input).length > 0
+       let effectiveInput: Record<string, unknown> = input
+@@ -4463,7 +4471,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       // only in memory until it writes its log.
+       const queued = Lease.alive(await stub.enqueueSteer({ prompt, request_id: requestId, scope }))
+       if (!queued.accepted)
+-        return json({ error: 'no running turn takes steering; submit the message as a turn' }, 409)
++        return json({ code: 'no_running_turn', error: 'no running turn takes steering; submit the message as a turn' }, 409)
+       const active = driving.get(key)
+       if (active && queued.id !== undefined)
+         await active.steer({
+@@ -4521,7 +4529,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         try {
+           if (warm.get(key) !== session || !session.runtime.reusable) {
+             if (attempt < 2) continue
+-            return { error: json({ error: 'runner lease moved; retry request' }, 409) }
++            return { error: movedConflict() }
+           }
+           const preDrive = await withWarmRead(key, session.runtime, async () => {
+             const rejected = await session.runtime.admit(
+@@ -4597,7 +4605,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           }
+           if (warm.get(key) !== session || !session.runtime.reusable) {
+             if (attempt < 2) continue
+-            return { error: json({ error: 'runner lease moved; retry request' }, 409) }
++            return { error: movedConflict() }
+           }
+ 
+           const report = await driveToCompletion({
+@@ -4753,7 +4761,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           try {
+             if (warm.get(key) !== session || !session.runtime.reusable) {
+               if (attempt === 0) continue
+-              return json({ error: 'runner lease moved; retry request' }, 409)
++              return movedConflict()
+             }
+             const prep = await withWarmRead(key, session.runtime, async () => {
+               const rejected = await session.runtime.admit(
+@@ -4827,11 +4835,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                 await evict(key, session)
+                 if (queued.deleted) return json({ error: 'session deleted' }, 410)
+                 if (attempt === 0) continue
+-                return json({ error: 'runner lease moved; retry request' }, 409)
++                return movedConflict()
+               }
+               if (warm.get(key) !== session || !session.runtime.reusable) {
+                 if (attempt === 0) continue
+-                return json({ error: 'runner lease moved; retry request' }, 409)
++                return movedConflict()
+               }
+               session.remoteSql.commitNext({ clear_pending_turn: requestId })
+               const slice = {
+@@ -5039,14 +5047,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+               (error instanceof Error && error.message === 'turn requires reopen')
+             if (moved) {
+               if (attempt === 0) continue
+-              return json({ error: 'runner lease moved; retry request' }, 409)
++              return movedConflict()
+             }
+             throw error
+           } finally {
+             if (!handedToBackground) endUse(key, session)
+           }
+         }
+-        return json({ error: 'runner lease moved; retry request' }, 409)
++        return movedConflict()
+       }
+ 
+       const outcome = await runWithRetry(
+@@ -6035,7 +6043,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       const begun = Lease.alive(
+         await stub.begin({ if_idle: true, ...(held ? { reuse_epoch: held.epoch } : {}), scope }),
+       )
+-      if (begun.kind === 'busy') return json({ error: 'session is busy' }, 409)
++      if (begun.kind === 'busy') return busyConflict()
+       const remoteSql = RemoteSql.create(stub, {
+         epoch: begun.epoch,
+         valueLimit: begun.value_limit,
+diff --git a/test/cloudflare-turn-model.test.ts b/test/cloudflare-turn-model.test.ts
+index 0030a2d9a3cfdf3cb4f61452c4bf44e34ca3acda..0d4d2f2466988d0bca2708db4e06f2be28b63df2 100644
+--- a/test/cloudflare-turn-model.test.ts
++++ b/test/cloudflare-turn-model.test.ts
+@@ -168,3 +168,14 @@ describe('Cloudflare per-turn model', () => {
+     }
+   })
+ })
++
++it('distinguishes an idle steer from permanent admission conflicts', async () => {
++  runtimeRegistry.reset()
++  try {
++    const response = await harness().turn('idle-steer', 'follow-up', { steer: true, model: sonnet })
++    assert.equal(response.status, 409)
++    assert.equal((await response.json() as { code?: string }).code, 'no_running_turn')
++  } finally {
++    runtimeRegistry.reset()
++  }
++})
+diff --git a/test/event-log.test.ts b/test/event-log.test.ts
+index 4d1ccf03faf7781b82aa9db79a47fb2a0097fb2b..d61bbf3460f68180ff0a365d414b0142181fcd64 100644
+--- a/test/event-log.test.ts
++++ b/test/event-log.test.ts
+@@ -110,3 +110,28 @@ describe('EventLog.live', () => {
+     Assert.equal(cancelled, true)
+   })
+ })
++
++test('reading child updates skips overlaps, mode switches and stale page cursors', async () => {
++  const base = Contracts.childSeqBase
++  const log = [row(1, 'a', 'run.started'), row(base + 1, 'a', 'first'), row(base + 2, 'b', 'second')]
++  const seen: number[] = []
++  for await (const event of EventLog.children(server(log, 1).page)) seen.push(event.seq)
++  Assert.deepEqual(seen, [base + 1, base + 2])
++  await Assert.rejects(EventLog.children(async after => ({ events: [], next_cursor: after, has_more: true })).next(), /cursor did not advance/)
++  await Assert.rejects(EventLog.children(server(log).page, 1).next(), /child cursor/)
++})
++
++test('steer receipts distinguish independent requests from in-turn delivery', () => {
++  const accepted = (type: string, payload: unknown) => ({
++    ...row(1, 'parent', type), event: { source: 'agent', event: { type, payload } },
++  })
++  const log = [
++    accepted('run.steered', { message_id: 'a' }),
++    accepted('input.accepted', { kind: 'steer', request_id: 'b' }),
++    accepted('input.accepted', { kind: 'prompt', request_id: 'c' }),
++    row(4, 'child', 'run.started'),
++  ]
++  const { delivered, independent } = EventLog.steers(log, 'parent')
++  Assert.deepEqual([...delivered], ['a', 'b'])
++  Assert.deepEqual([...independent], ['child'])
++})
+diff --git a/test/session-http.test.ts b/test/session-http.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8acba9ab9e6a04e626dd425cff1b7171918fc5f0
+--- /dev/null
++++ b/test/session-http.test.ts
+@@ -0,0 +1,52 @@
++import * as assert from 'node:assert/strict'
++import { test } from 'node:test'
++import * as Transport from '../src/cloudflare/Transport.ts'
++import * as Retry from '../src/client/Retry.ts'
++
++test('only named transient admission conflicts invite a retry with the same id', async () => {
++  for (const [status, code, action] of [
++    [409, 'lease_moved', 'retry'], [409, 'session_busy', 'retry'],
++    [409, 'no_running_turn', 'followup'], [409, 'immutable', 'reject'],
++    [403, 'session_busy', 'reject'], [429, '', 'retry'], [503, '', 'retry'],
++  ] as const) {
++    const response = Response.json({ code, error: 'message may change' }, { status })
++    assert.deepEqual(await Retry.admission(response), { action, message: 'message may change' })
++  }
++  assert.equal((await Retry.admission(new Response('bad', { status: 409 }))).action, 'reject')
++})
++
++test('one session carries the same credentials for turns, SSE, files and paged controls', async () => {
++  const calls: { url: string; init: RequestInit }[] = []
++  const api = Transport.sessionClient({
++    url: 'https://runner/base/', session: 'case/a', headers: () => ({ authorization: 'Bearer test' }),
++    async fetch(url, init) {
++      calls.push({ url, init })
++      return Response.json(url.endsWith('/subagents')
++        ? { agents: [{ agent_id: 1 }], next_after_agent_id: 1 }
++        : { agents: [{ agent_id: 2 }] })
++    },
++  })
++  const input = { prompt: 'test', request_id: 'a/b' }
++  const signal = new AbortController().signal
++  await api.submit(input)
++  await api.submit(input, { after: 7, signal })
++  await api.report(input.request_id)
++  await api.events(8, { durable: true })
++  await api.events(9, { live: true, signal })
++  await api.file('/workspace/a #.pdf', true)
++  const stream = new ReadableStream()
++  await api.upload('a b.pdf', 'application/pdf', stream, true)
++  assert.deepEqual(await api.subagents.agents(), [{ agent_id: 1 }, { agent_id: 2 }])
++  assert.deepEqual(calls.map(c => c.url), [
++    'turns', 'turns?live=1&after=7', 'turns/a%2Fb', 'events?durable=1&after=8',
++    'events?live=1&after=9', 'files/workspace/a%20%23.pdf?list',
++    'files?replace=1&name=a%20b.pdf', 'subagents', 'subagents?after=1',
++  ].map(path => 'https://runner/base/sessions/case%2Fa/' + path))
++  for (const { init } of calls) assert.equal(new Headers(init.headers).get('authorization'), 'Bearer test')
++  assert.equal(calls[0]!.init.body, JSON.stringify(input))
++  assert.equal(calls[1]!.init.signal, signal)
++  assert.equal(new Headers(calls[4]!.init.headers).get('accept'), 'text/event-stream')
++  assert.equal(calls[6]!.init.body, stream)
++  assert.throws(() => api.file('/workspace/../other'))
++  assert.throws(() => api.report('..'))
++})
