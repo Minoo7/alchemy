@@ -152,6 +152,12 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       "inbox",
       "id TEXT UNIQUE, prompt TEXT, model TEXT, images TEXT, files TEXT",
     );
+    const parts = rows("inbox_media", "id TEXT, part INTEGER, data TEXT, PRIMARY KEY(id,part)");
+    const limited = !postgres && sql.value_limit !== undefined;
+    const clearMessage = (id: string) => [
+      messages.remove("id=?", id),
+      ...(limited ? [parts.remove("id=?", id)] : []),
+    ];
     const receipts = rows(
       "calls",
       "id TEXT PRIMARY KEY, turn TEXT, name TEXT, context TEXT, receipt TEXT",
@@ -220,7 +226,7 @@ export function store(sql: Contracts.SqlHost, entity = "") {
             ),
             ["UPDATE alchemy_nanocode SET value=? WHERE key=?", checkpoint, entity + key],
           ];
-          if (turn !== undefined) statements.push(messages.remove("id=?", turn));
+          if (turn !== undefined) statements.push(...clearMessage(turn));
           if (recover && turn !== undefined)
             statements.push(receipts.remove("turn=? AND receipt IS NULL", turn));
           await sql.transaction("store", "checkpoint", statements);
@@ -297,25 +303,49 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       const execute = (statement: Contracts.Statement) => messages.execute("inbox", statement);
       return {
         pending: async () => (await execute(messages.select("1", "", " LIMIT 1"))).length > 0,
-        add: (
+        add: async (
           request: string,
           text: string,
           model?: string,
           images?: string[],
           files?: Contracts.PromptFile[],
-        ) =>
-          execute(
+        ) => {
+          const insert = (pictures: string | null, documents: string | null) =>
             messages.insert(
               "id,prompt,model,images,files",
               " ON CONFLICT DO NOTHING",
               request,
               text,
               model ?? null,
-              images ? JSON.stringify(images) : null,
-              files ? JSON.stringify(files) : null,
-            ),
-          ),
-        clear: (request: string) => execute(messages.remove("id=?", request)),
+              pictures,
+              documents,
+            );
+          if (!limited || !files?.length)
+            return execute(
+              insert(images ? JSON.stringify(images) : null, files ? JSON.stringify(files) : null),
+            );
+
+          // Base64 and sanitized filenames are ASCII. Leave half the binding limit for the key.
+          const size = Math.floor(sql.value_limit! / 2);
+          if (!size) throw new Error("SQL value limit cannot hold an attachment");
+          const media = JSON.stringify({ images, files });
+          const statements: Contracts.Statement[] = [
+            ...messages.init,
+            ...parts.init,
+            insert(null, ""),
+          ];
+          // A duplicate request inserts no row, so changes() stays zero throughout its batch.
+          for (let offset = 0; offset < media.length; offset += size)
+            statements.push([
+              "INSERT INTO " + prefix + "inbox_media SELECT ?,?,? WHERE changes()=1",
+              request,
+              offset,
+              media.slice(offset, offset + size),
+            ]);
+          return sql.transaction("store", "inbox", statements);
+        },
+        clear: async (request: string) =>
+          sql.transaction("store", "inbox", [...messages.init, ...clearMessage(request)]),
         list: async () => {
           if (!postgres) {
             const columns = await execute(["PRAGMA table_info(" + prefix + "inbox)"]);
@@ -323,16 +353,31 @@ export function store(sql: Contracts.SqlHost, entity = "") {
               if (!columns.some((existing) => existing[1] === column))
                 await execute(["ALTER TABLE " + prefix + "inbox ADD COLUMN " + column + " TEXT"]);
           }
-          return (
-            await execute(messages.select("id,prompt,model,images,files", "", " ORDER BY rowid"))
-          ).map(([id, text, model, images, files]) => ({
-            images: typeof images === "string" ? (JSON.parse(images) as string[]) : undefined,
-            files:
-              typeof files === "string" ? (JSON.parse(files) as Contracts.PromptFile[]) : undefined,
-            id: id as string,
-            text: text as string,
-            model: typeof model === "string" ? model : undefined,
-          }));
+          if (limited) await sql.transaction("store", "inbox", parts.init);
+          const pending = await execute(
+            messages.select("id,prompt,model,images,files", "", " ORDER BY rowid"),
+          );
+          return Promise.all(
+            pending.map(async ([id, text, model, images, files]) => {
+              const media: { images?: string[]; files?: Contracts.PromptFile[] } =
+                files === ""
+                  ? JSON.parse(
+                      (await execute(parts.select("data", "id=?", " ORDER BY part", id!)))
+                        .map(([data]) => data)
+                        .join(""),
+                    )
+                  : {
+                      images: typeof images === "string" ? JSON.parse(images) : undefined,
+                      files: typeof files === "string" ? JSON.parse(files) : undefined,
+                    };
+              return {
+                ...media,
+                id: id as string,
+                text: text as string,
+                model: typeof model === "string" ? model : undefined,
+              };
+            }),
+          );
         },
       };
     }

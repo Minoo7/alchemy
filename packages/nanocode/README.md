@@ -56,9 +56,11 @@ const answer = yield* session.prompt("Compare the screenshot with the report.", 
 const checkpoint = yield* session.snapshot;
 ```
 
-Both `send` and `prompt` persist image inputs with the queued message. A PDF
-is written to `uploads/` in the session workspace and referenced in the prompt,
-except on Antigravity without a workspace, where it is sent inline. The SDK
+Both `send` and `prompt` persist image and PDF inputs with the queued message.
+The Plana preview sends PDFs up to 20 MiB each directly to supported models.
+Codex receives them as `input_file`. The provider's total request limit still
+applies. PDFs over the limit or beyond the four attachment slots need a session
+workspace. The agent can read those files from `uploads/`. The SDK
 formats file references as prompt text. A reference does not upload data or
 grant file access. The SDK returns `{ snapshot: true }` when it writes a checkpoint and
 `{ snapshot: false }` when no checkpoint is due. If it returns

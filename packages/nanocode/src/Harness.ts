@@ -137,11 +137,8 @@ const attempt = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call
 const refuse = (message: string) => Effect.fail(failure(new Error(message)));
 
 const images = /^image\/(png|jpeg|gif|webp)$/;
-// A SQLite-backed Durable Object row holds at most 8 MB, and the inbox row inlines base64.
-const inlineBytes = 5_000_000;
-// Nanocode sends at most four prompt attachments, each up to 5 MiB.
 const promptAttachments = 4;
-const promptFileBytes = 5 * 1024 * 1024;
+const promptPdfBytes = 20 * 1024 * 1024;
 type Workspace = Effect.Success<ReturnType<typeof toolset>>["workspace"];
 
 /** A Workers AI model behind Codex takes no files, as Nanocode's runner decides. */
@@ -150,7 +147,7 @@ const workersAi = (model: string) => model === "glm-5.3" || model.startsWith("@c
 /**
  * The prompt, inline images and inline PDFs that carry `attachments` to
  * `model`. A PDF goes to the model whole while it fits Nanocode's prompt
- * limits and the inbox row. Otherwise, and for a model that takes no files,
+ * limits. Otherwise, and for a model that takes no files,
  * it is written to the session's workspace and named in the prompt, for the
  * model's read tool.
  */
@@ -169,7 +166,6 @@ const attach = Effect.fnUntraced(function* (
     !!native &&
     Contracts.wireProvider(native.provider, native.model) === "codex" &&
     workersAi(native.model);
-  let inlined = 0;
   for (const [index, { mediaType, data, fileName }] of attachments.entries()) {
     const unsupported = (detail: string) =>
       new UnsupportedAttachment({ mediaType, model: name, detail });
@@ -181,7 +177,6 @@ const attach = Effect.fnUntraced(function* (
     const url = () => "data:" + mediaType + ";base64," + bytesToBase64(data);
     if (!pdf) {
       inline.push(url());
-      inlined += data.byteLength;
       continue;
     }
     const file =
@@ -192,11 +187,9 @@ const attach = Effect.fnUntraced(function* (
     if (
       !fileless &&
       inline.length + files.length < promptAttachments &&
-      data.byteLength <= promptFileBytes &&
-      inlined + data.byteLength <= inlineBytes
+      data.byteLength <= promptPdfBytes
     ) {
       files.push({ file_data: url(), filename: file });
-      inlined += data.byteLength;
       continue;
     }
     if (!workspace)
