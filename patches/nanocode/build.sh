@@ -24,7 +24,7 @@ prepare() (
 )
 
 prepare nanocodex nanocode \
-  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 0d177a84f4a03decdfed34ca11f057466a29d283
+  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 3b79dc73efaa1bb16ef340ac6bbfbc9a5314cb08
 prepare nanocode-ts nanocode-ts \
   405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad f201a16237f4b531b7bac51cb17e27451a724d3d
 

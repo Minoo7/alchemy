@@ -16,7 +16,7 @@ full build, update the archive URL and digest before enabling reuse again.
 
 ## Ownership and removal
 
-The Rust patches cover PDF input, page reads, Code Mode replay, the Claude media window (08), child identity (09) and Claude model selection and compatible thinking levels (10–11). The TypeScript patches
+The Rust patches cover PDF input, page reads, Code Mode replay, the Claude media window (08), child identity and durable results (09, 12) and Claude model selection and compatible thinking levels (10–11). The TypeScript patches
 apply in order. When upgrading, drop the patches covered by the new SDK,
 then rebase the remaining patches and run their regression tests.
 

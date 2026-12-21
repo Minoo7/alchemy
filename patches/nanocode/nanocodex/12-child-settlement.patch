@@ -1,0 +1,14 @@
+diff --git a/crates/runtime/subagents/src/runtime.rs b/crates/runtime/subagents/src/runtime.rs
+index 313ea8fbff413e210a4f799d99db4b989fa58136..c9990ee464fdd06118dcbf5573bcfe0d1149ab77 100644
+--- a/crates/runtime/subagents/src/runtime.rs
++++ b/crates/runtime/subagents/src/runtime.rs
+@@ -3955,9 +3955,6 @@ impl Registry {
+         else {
+             return;
+         };
+-        if !self.facts_is_remote(&session_id) {
+-            return;
+-        }
+         if let Err(error) =
+             crate::facts::record_settled(&*host.logs, &session_id, revision, &status).await
+         {
