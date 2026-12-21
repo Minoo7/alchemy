@@ -1,0 +1,410 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 43b831cf5434b5f0f4178876a5c03df2c5131536..56b858cb9b791f62831f8c628315ce1a17ee1163 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -4643,9 +4643,11 @@ async function create(
+       async setBudget(
+         agent_id: number,
+         budget_usd: number | null,
++        options: { session_id?: string | undefined } = {},
+       ): Promise<Contracts.AgentSummary> {
+         return (await internal.command('set_budget', {
+           agent_id,
++          session_id: options.session_id,
+           budget_usd,
+         })) as Contracts.AgentSummary
+       },
+@@ -4678,8 +4680,8 @@ async function create(
+         | null
+     },
+ 
+-    async checkThinking(thinking: Contracts.Thinking): Promise<void> {
+-      await internal.command('settings', { thinking, apply: false })
++    async checkThinking(thinking: Contracts.Thinking, model?: string): Promise<void> {
++      await internal.command('settings', { model, thinking, apply: false })
+     },
+ 
+     async setThinking(thinking: Contracts.Thinking): Promise<void> {
+diff --git a/src/client/Subagents.ts b/src/client/Subagents.ts
+index bf27598d70a9603492c28c56f6c18fcd431c1d4a..e3d240ccf37790385f77d45dfdb4b7b3bbd8822b 100644
+--- a/src/client/Subagents.ts
++++ b/src/client/Subagents.ts
+@@ -5,6 +5,7 @@ export const firstSeq = Contracts.childSeqBase
+ 
+ export type Control = {
+   agents(options?: agents.Options): Promise<readonly Contracts.AgentDirectoryEntry[]>
++  setBudget?(id: number, usd: number | null, options?: Target): Promise<Contracts.AgentSummary>
+   close(id: number, options?: Target): Promise<readonly Contracts.AgentSummary[]>
+   interrupt(id: number, options?: Target): Promise<readonly Contracts.AgentSummary[]>
+   sendUserMessage(id: number, options: sendUserMessage.Options): Promise<Contracts.MessageReceipt>
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index f75bf2dfd6774957bf82eab8f3e63fee792223ea..a3ead1263c24f97ba0d677daafe54dff36fe10ef 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -65,11 +65,18 @@ function identifier(prefix: string): string {
+ /** Share the runner's child controls with authenticated service bindings. */
+ export function childControls(
+   control: (suffix: string, init: RequestInit) => Promise<unknown>,
+-): Omit<import('../client/Subagents.ts').Control, 'agents'> {
++): Required<Omit<import('../client/Subagents.ts').Control, 'agents'>> {
+   const target = (options: { session_id?: string | undefined }) =>
+     options.session_id ? { body: JSON.stringify({ session_id: options.session_id }) } : {}
+ 
+   return {
++    async setBudget(id, budget_usd, options = {}) {
++      const result = await control(`subagents/${id}/budget`, {
++        method: 'POST',
++        body: JSON.stringify({ budget_usd, session_id: options.session_id }),
++      }) as { agent: Contracts.AgentSummary }
++      return result.agent
++    },
+     async close(id, options = {}) {
+       return (
+         (await control(`subagents/${id}/close`, { method: 'POST', ...target(options) })) as {
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index b8f88bd65948bc2c76b01d3f86ca19a0fb85df89..3755116f34611c6b95a2a0afeef1c59bf3181f8c 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -2752,8 +2752,39 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+     driveEntry.release = releaseDrive
+ 
+-    let appliedThinking = descriptor.thinking
+     let appliedModel: string | undefined
++    let appliedThinking: Contracts.Thinking | undefined
++    const applyTurn = async (id: string, metadata: unknown) => {
++      const selected = metadata as { model?: unknown; thinking?: unknown } | null
++      const model = !ref.child && (descriptor.provider ?? 'claude') === 'claude'
++        ? typeof selected?.model === 'string' && selected.model
++          ? selected.model
++          : ref.defaultModel ?? defaultModel(ref.env, 'claude')
++        : undefined
++      const thinking = thinkingLevels.includes(selected?.thinking as Contracts.Thinking)
++        ? selected?.thinking as Contracts.Thinking
++        : undefined
++      if (model === appliedModel && (!thinking || thinking === appliedThinking)) return true
++      try {
++        await runtime.settings({
++          ...(model ? { model } : {}),
++          ...(thinking ? { thinking } : {}),
++        })
++        appliedModel = model
++        appliedThinking = thinking
++        return true
++      } catch (error) {
++        if (error instanceof RemoteSql.StaleLeaseError || !runtime.reusable) throw error
++        await runtime.finish(scope, id, 'failed', {
++          error: {
++            code: 'model_rejected',
++            message: error instanceof Error ? error.message : String(error),
++          },
++        })
++        await persistTurnReport({ env: ref.env, epoch: ref.epoch, ref, requestId: id, runtime, scope, sessionId })
++        return false
++      }
++    }
+     const sliceStartedAt = Date.now()
+     let sliceSteps = 0
+     let consecutiveEmptyModelCalls = 0
+@@ -2850,26 +2881,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         if (activeId !== requestId) {
+           remoteSql.commitNext({ clear_pending_turn: activeId })
+         }
+-        const wantedModel = (next.metadata as { model?: unknown } | null)?.model
+-        if (!ref.child && (descriptor.provider ?? 'claude') === 'claude') {
+-          const selected = typeof wantedModel === 'string' && wantedModel
+-            ? wantedModel
+-            : ref.defaultModel ?? defaultModel(ref.env, 'claude')
+-          if (selected !== appliedModel) {
+-            await runtime.settings({ model: selected })
+-            appliedModel = selected
+-          }
+-        }
+-        const wanted = (next.metadata as { thinking?: unknown } | null)?.thinking
+-        if (
+-          typeof wanted === 'string' &&
+-          thinkingLevels.includes(wanted as Contracts.Thinking) &&
+-          wanted !== appliedThinking
+-        ) {
+-          await runtime.setThinking(wanted as Contracts.Thinking)
+-          appliedThinking = wanted as Contracts.Thinking
+-          ref.descriptor.thinking = appliedThinking
+-        }
++        if (!(await applyTurn(activeId, next.metadata))) continue
+         await syncHands(runtime, ref, scope)
+         let driven: Contracts.Driven
+         ref.driving = true
+@@ -2990,6 +3002,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           ref.takenSteers.add(steer.id)
+           acked.push(steer.id)
+           if (submitted.submitted === 'accepted') {
++            if (!(await applyTurn(steer.request_id, descriptor))) continue
+             for (;;) {
+               const driven = await runtime.drive(steer.request_id)
+               if (driven.retry) throw new Error('turn requires reopen')
+@@ -3069,20 +3082,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         }
+       })()
+       if (typeof parsed.prompt !== 'string' || !parsed.prompt) continue
+-      shapeTurn(ref.descriptor, parsed)
+-      ref.descriptor.model =
++      const descriptor: App.SessionDescriptor = { ...ref.descriptor }
++      delete descriptor.thinking
++      shapeTurn(descriptor, parsed)
++      descriptor.model =
+         typeof parsed.model === 'string' && parsed.model ? parsed.model : ref.defaultModel
+-      if (!ref.child && (ref.descriptor.provider ?? 'claude') === 'claude' && ref.descriptor.model)
+-        await runtime.settings({ model: ref.descriptor.model })
+-      if (
+-        typeof parsed.thinking === 'string' &&
+-        thinkingLevels.includes(parsed.thinking as Contracts.Thinking)
+-      ) {
+-        await runtime.setThinking(parsed.thinking as Contracts.Thinking)
+-        ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
+-      }
+-      const media = await promptMedia(parsed.prompt, parsed, ref.descriptor, () =>
+-        workspaceFs(ref.stub, remoteSql, scope, ref.descriptor, ref.env),
++      if (typeof parsed.thinking === 'string' && thinkingLevels.includes(parsed.thinking as Contracts.Thinking))
++        descriptor.thinking = parsed.thinking as Contracts.Thinking
++      const media = await promptMedia(parsed.prompt, parsed, descriptor, () =>
++        workspaceFs(ref.stub, remoteSql, scope, descriptor, ref.env),
+       )
+       await runtime.submit(scope, {
+         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
+@@ -3090,13 +3098,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         ...(Number.isSafeInteger(parsed.instruction_revision)
+           ? { instruction_revision: parsed.instruction_revision as number }
+           : {}),
+-        metadata: ref.descriptor,
++        metadata: descriptor,
+         request_id: queued.request_id,
+       })
+       remoteSql.commitNext({ clear_pending_turn: queued.request_id })
+       await driveToCompletion({
+         activeKey: queuedOptions.activeKey,
+-        descriptor: ref.descriptor,
++        descriptor,
+         ref,
+         remoteSql,
+         requestId: queued.request_id,
+@@ -3109,12 +3117,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+   }
+ 
+-  async function applyThinking(
++  async function checkThinking(
+     runtime: AgentRuntime.AgentRuntime,
+     thinking: Contracts.Thinking,
++    descriptor: App.SessionDescriptor,
+   ): Promise<Response | undefined> {
+     try {
+-      await runtime.setThinking(thinking)
++      await runtime.checkThinking(thinking, descriptor.model)
+       return undefined
+     } catch (error) {
+       if (error instanceof RemoteSql.StaleLeaseError || !runtime.reusable) throw error
+@@ -3673,7 +3682,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           await evict(key, existing)
+         } else {
+           if (descriptor.thinking !== undefined) {
+-            const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
++            const thinkingError = await checkThinking(existing.runtime, descriptor.thinking, descriptor)
+             if (thinkingError) return { error: thinkingError }
+           }
+           existing.ref.descriptor = descriptor
+@@ -3920,7 +3929,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           }
+         }
+         if (descriptor.thinking !== undefined) {
+-          const thinkingError = await applyThinking(existing.runtime, descriptor.thinking)
++          const thinkingError = await checkThinking(existing.runtime, descriptor.thinking, descriptor)
+           if (thinkingError) return { error: thinkingError }
+         }
+         existing.ref.descriptor = descriptor
+@@ -4225,7 +4234,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         descriptor.thinking = input.thinking as Contracts.Thinking
+         let thinkingError: Response | undefined
+         try {
+-          thinkingError = await applyThinking(runtime, descriptor.thinking)
++          thinkingError = await checkThinking(runtime, descriptor.thinking, descriptor)
+         } catch (error) {
+           await runtime.dispose().catch(() => undefined)
+           runtimeIsolateIds.delete(runtime)
+@@ -4323,7 +4332,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           typeof session.runtime.checkThinking === 'function'
+         ) {
+           try {
+-            await session.runtime.checkThinking(descriptor.thinking)
++            await session.runtime.checkThinking(descriptor.thinking, descriptor.model)
+           } catch (error) {
+             if (error instanceof RemoteSql.StaleLeaseError || !session.runtime.reusable) throw error
+             return {
+@@ -4396,10 +4405,6 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           session.ref.env = env
+           session.ref.stub = stub
+           session.ref.waitUntil = (promise) => ctx.waitUntil(promise)
+-          if (descriptor.thinking !== undefined) {
+-            await session.runtime.setThinking(descriptor.thinking)
+-            session.ref.descriptor.thinking = descriptor.thinking
+-          }
+           session.remoteSql.commitNext({ clear_pending_turn: requestId })
+           await driveToCompletion({
+             activeKey: key,
+@@ -6357,7 +6362,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         )
+       if (action === 'budget')
+         return json({
+-          agent: await session.runtime.subagents.setBudget(id, input.budget_usd as number | null),
++          agent: await session.runtime.subagents.setBudget(id, input.budget_usd as number | null, target),
+         })
+       const agents =
+         action === 'interrupt'
+diff --git a/src/wasm.rs b/src/wasm.rs
+index 0a4e1639f0031347ca4b271ea55608cbb158e16e..bdca15af8d768903ade50b87212b90feb97a5827 100644
+--- a/src/wasm.rs
++++ b/src/wasm.rs
+@@ -3431,6 +3431,7 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+         #[cfg(not(nanocode_gates_only))]
+         SetBudget {
+             agent_id: u64,
++            session_id: Option<String>,
+             #[serde(default)]
+             budget_usd: Option<f64>,
+         },
+@@ -3770,6 +3771,7 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+         #[cfg(not(nanocode_gates_only))]
+         Cold::SetBudget {
+             agent_id,
++            session_id,
+             budget_usd,
+         } => pending_value(async move {
+             let budget = match budget_usd {
+@@ -3788,6 +3790,7 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+                 None => None,
+             };
+             let session = ready()?;
++            same_child(&session, agent_id, session_id.as_deref()).await?;
+             let summary = session
+                 .subagents()?
+                 .set_budget(session.inbox.session_id(), AgentId::new(agent_id), budget)
+diff --git a/test/silent-failures-hooked.test.ts b/test/silent-failures-hooked.test.ts
+index ef96f25c4906e64c6dbd614b30c440f78f6f37bf..4f63b1b77ee6acaf436ac5c7babbe4ac392824c3 100644
+--- a/test/silent-failures-hooked.test.ts
++++ b/test/silent-failures-hooked.test.ts
+@@ -11,6 +11,7 @@ type MockState = {
+   checkThinkingError: Error | undefined
+   driveHook: ((requestId: string) => Promise<void>) | undefined
+   openConfigs: Record<string, unknown>[]
++  failed: { request_id: string; error: { code: string } }[]
+   settings: string[]
+   setThinkingCalls: { level: string; runtimeId: number }[]
+   setThinkingError: Error | undefined
+@@ -26,6 +27,7 @@ const mockState: MockState = {
+   checkThinkingError: undefined,
+   driveHook: undefined,
+   openConfigs: [],
++  failed: [],
+   settings: [],
+   setThinkingCalls: [],
+   setThinkingError: undefined,
+@@ -85,7 +87,16 @@ export async function create() {
+       if (state.checkThinkingError) throw state.checkThinkingError
+       void level
+     },
+-    async settings({ model }) { state.settings.push(model) },
++    async settings({ model, thinking }) {
++      if (model) state.settings.push(model)
++      if (thinking) await this.setThinking(thinking)
++    },
++    async finish(scope, requestId, status, fields) {
++      const view = turns.get(requestId)
++      view.report = { request_id: requestId, status, ...fields }
++      state.failed.push(view.report)
++      view.last_seq = 2
++    },
+     async setThinking(level) {
+       state.setThinkingCalls.push({ level, runtimeId })
+       if (state.setThinkingError) throw state.setThinkingError
+@@ -265,6 +276,7 @@ function resetMock() {
+   mockState.driveHook = undefined
+   mockState.openConfigs.length = 0
+   mockState.settings.length = 0
++  mockState.failed.length = 0
+   mockState.setThinkingCalls.length = 0
+   mockState.setThinkingError = undefined
+   mockState.steerCalls.length = 0
+@@ -525,7 +537,7 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and
+       ['medium', 'xhigh'],
+     )
+ 
+-    mockState.setThinkingError = new Error('model does not support thinking=max')
++    mockState.checkThinkingError = new Error('model does not support thinking=max')
+     const warmErr = await runner.handleTurn(
+       new Request('https://app.example/sessions/s2/turns?stream=0', {
+         method: 'POST',
+@@ -540,6 +552,37 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and
+     assert.match(await warmErr.text(), /does not support thinking=max/)
+   })
+ 
++  test('a rejected queued setting fails only that turn and releases the next request', async () => {
++    resetMock()
++    const holder = makeStub()
++    holder.setPendingTurns([{ request_id: 'rejected', input: JSON.stringify({ prompt: 'bad', thinking: 'medium' }) }])
++    const runner = AppRunner.create({
++      app: { authenticate: () => 'acct-1', module: {} as WebAssembly.Module },
++      localWorkspace: LocalWorkspace.create,
++      session: async () => holder.stub as unknown as Parameters<typeof runner.handleTurn>[3]['stub'],
++      valueLimit: 1024 * 1024,
++    })
++    const stub = holder.stub as unknown as Parameters<typeof runner.handleTurn>[3]['stub']
++    const driven: string[] = []
++    mockState.driveHook = async id => { driven.push(id) }
++    mockState.setThinkingError = new Error('incompatible model')
++    const response = await runner.handleTurn(
++      new Request('https://app.example/sessions/rejection/turns', {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ prompt: 'next', request_id: 'next' }),
++      }),
++      fakeEnv(), undefined, {
++        account: 'acct-1', name: 'rejection', scope: 'owner', stub,
++        descriptor: { account_id: 'acct-1', name: 'rejection', scope: 'owner', session_id: 'sid-1', subscription: false },
++      },
++    )
++    assert.equal(response.status, 200, await response.clone().text())
++    assert.equal(mockState.submitted[0]?.input.request_id, 'rejected')
++    assert.equal(mockState.failed[0]?.error.code, 'model_rejected')
++    assert.deepEqual(driven, ['next'])
++  })
++
+   test('NANOCODE-TS-007: handleSubagents forwards { after } instead of { after_agent_id } on warm and cold paths', async () => {
+     resetMock()
+     const holder = makeStub()
+diff --git a/test/subagent-identity.test.ts b/test/subagent-identity.test.ts
+index ad5b19cfb04afd7b6c3a1adf317542bacd1c031c..b3849560e7dfc092c8baa28826ee776993213038 100644
+--- a/test/subagent-identity.test.ts
++++ b/test/subagent-identity.test.ts
+@@ -19,6 +19,7 @@ function client() {
+     })
+     if (url.pathname.endsWith('/close') || url.pathname.endsWith('/interrupt'))
+       return Response.json({ agents: [] })
++    if (url.pathname.endsWith('/budget')) return Response.json({ agent: { agent_id: 1 } })
+     if (url.pathname.endsWith('/side_question')) return Response.json({ text: 'ok', usage: null })
+     return Response.json({ disposition: 'queued' })
+   }) as typeof fetch
+@@ -35,6 +36,7 @@ test('controls name the child session beside its agent ID', async () => {
+   const session_id = '019b-child'
+   await session.subagents.sideQuestion(1, { question: 'status?', session_id })
+   await session.subagents.sendUserMessage(1, { message: 'stop', session_id })
++  await session.subagents.setBudget!(1, 0.25, { session_id })
+   await session.subagents.interrupt(1, { session_id })
+   await session.subagents.close(1, { session_id })
+   assert.deepEqual(calls, [
+@@ -43,6 +45,7 @@ test('controls name the child session beside its agent ID', async () => {
+       body: { question: 'status?', session_id },
+     },
+     { path: '/sessions/root/subagents/1/messages', body: { message: 'stop', session_id } },
++    { path: '/sessions/root/subagents/1/budget', body: { budget_usd: 0.25, session_id } },
+     { path: '/sessions/root/subagents/1/interrupt', body: { session_id } },
+     { path: '/sessions/root/subagents/1/close', body: { session_id } },
+   ])

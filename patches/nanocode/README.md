@@ -16,7 +16,7 @@ full build, update the archive URL and digest before enabling reuse again.
 
 ## Ownership and removal
 
-The Rust patches cover PDF input, page reads, Code Mode replay, the Claude media window (08), child identity (09) and Claude model selection (10). The TypeScript patches
+The Rust patches cover PDF input, page reads, Code Mode replay, the Claude media window (08), child identity (09) and Claude model selection and compatible thinking levels (10–11). The TypeScript patches
 apply in order. When upgrading, drop the patches covered by the new SDK,
 then rebase the remaining patches and run their regression tests.
 
@@ -36,6 +36,7 @@ then rebase the remaining patches and run their regression tests.
 | 18 | Per-call Code Mode identities and child controls scoped by session ID |
 | 19 | Authorization before workspace, shell, host tool and MCP operations |
 | 20 | Per-turn Claude model selection within the same provider and runtime limits |
+| 21 | Isolated queued settings, terminal model refusals and session-scoped child budgets |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns

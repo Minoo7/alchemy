@@ -1,0 +1,22 @@
+diff --git a/crates/backends/claude/src/agent.rs b/crates/backends/claude/src/agent.rs
+index 76a15da873caa2f2b374d84f183c8bc18aed9781..8c4816901701b78ab7e70931d015edb6d311526e 100644
+--- a/crates/backends/claude/src/agent.rs
++++ b/crates/backends/claude/src/agent.rs
+@@ -8378,8 +8378,16 @@ impl LifecycleBackend for Driver {
+                         ));
+                     }
+                     let capabilities = model.capabilities(ModelTransport::Native);
+-                    capabilities.check_thinking(state.selected_thinking(&model))?;
+                     capabilities.check_fast_mode(state.fast_mode.load(Ordering::SeqCst))?;
++                    if capabilities
++                        .check_thinking(state.selected_thinking(&model))
++                        .is_err()
++                    {
++                        let thinking = model.default_thinking();
++                        capabilities.check_thinking(thinking)?;
++                        state.effort.set(thinking_effort(thinking));
++                        state.thinking_mode.set(ThinkingMode::selected(thinking));
++                    }
+                     state.switch_model(next);
+                     Ok(())
+                 })
