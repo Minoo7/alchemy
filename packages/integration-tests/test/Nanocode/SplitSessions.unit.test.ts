@@ -348,11 +348,16 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
       expect(yield* Fiber.join(paging)).toEqual({ agents: [child(1)], next_after_agent_id: 1 });
       expect(yield* kids.agents).toEqual(directory);
       expect(yield* kids.events(1, { after: 5, limit: 1, subtree: true })).toEqual(childEvents);
-      expect(yield* kids.setBudget(2, 0.25)).toEqual({ ...summary(2), budget_usd: 0.25 });
+      const target = { sessionId: "stable-child" };
+      expect(yield* kids.setBudget(2, 0.25, target)).toEqual({ ...summary(2), budget_usd: 0.25 });
+
+      expect(yield* kids.sideQuestion(2, "why", target)).toEqual({ text: "because", usage: null });
+      expect(yield* kids.interrupt(2, target)).toEqual([summary(2)]);
+      expect(yield* kids.close(2, target)).toEqual([summary(2)]);
 
       busy = 1;
       const message = yield* kids
-        .sendUserMessage(2, "work-more")
+        .sendUserMessage(2, "work-more", undefined, target)
         .pipe(Effect.flip, Effect.forkChild);
       yield* TestClock.adjust("60 seconds");
       expect((yield* Fiber.join(message))._tag).toBe("HarnessError");
@@ -361,8 +366,11 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
         "GET /subagents?limit=1",
         "GET /subagents?limit=100",
         "GET /subagents/1/events?after=5&limit=1&subtree=1",
-        'POST /subagents/2/budget {"budget_usd":0.25}',
-        'POST /subagents/2/messages {"message":"work-more"}',
+        'POST /subagents/2/budget {"budget_usd":0.25,"session_id":"stable-child"}',
+        'POST /subagents/2/side_question {"question":"why","session_id":"stable-child"}',
+        'POST /subagents/2/interrupt {"session_id":"stable-child"}',
+        'POST /subagents/2/close {"session_id":"stable-child"}',
+        'POST /subagents/2/messages {"message":"work-more","session_id":"stable-child"}',
       ]);
     }).pipe(
       Effect.provide(
@@ -383,6 +391,10 @@ describe("Split runner protocol", { tags: ["unit", "provider:nanocode"] }, () =>
             });
           }
           if (path === "/subagents/1/events") return Response.json(childEvents);
+          if (path === "/subagents/2/side_question")
+            return Response.json({ text: "because", usage: null });
+          if (path === "/subagents/2/interrupt" || path === "/subagents/2/close")
+            return Response.json({ agents: [summary(2)] });
           if (path === "/subagents/2/budget")
             return Response.json({ agent: { ...summary(2), budget_usd: 0.25 } });
           return new Response("unexpected", { status: 500 });

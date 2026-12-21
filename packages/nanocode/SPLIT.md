@@ -134,10 +134,14 @@ For native packages such as PyMuPDF and Pillow, use the
 [Daytona v2 example](../../examples/cloudflare-nanocode/daytona/README.md).
 Set `workspace: { storage: "r2", bucket, runner }` to share one R2 prefix
 between the session file API, Bash in WASM and a private Python command Worker.
-The Worker can use `PythonCommand` from
-`@alchemy.run/nanocode/Cloudflare/PythonCommand` to acquire a disposable
-sandbox per invocation. Both environments have network access disabled by
-default. Set `network: true` in the workspace to enable it.
+For Daytona v2, import `bucketVolume` and `execution` from
+`@alchemy.run/nanocode/Cloudflare/Daytona`. Create the volume with
+`yield* bucketVolume("Workspace", bucket)` in the same stack. The private
+Worker uses `execution({ image, volume })` to mount the session prefix, run
+one command and delete its sandbox. Other sandbox providers can implement
+the same contract with `PythonCommand`. Bash and Python start with network
+access disabled. Set `workspace.network` to `true` to allow outbound requests.
+PDF rendering runs with networking disabled.
 
 Upload to `POST /sessions/{name}/files?name=plan.pdf` with a known length.
 Put the returned path in the prompt. Python can read the original in place.
@@ -176,6 +180,40 @@ to list them and `yield* Nanocode.subagents(client).interrupt(id)` to interrupt 
 The runner accepts the default `model` and any additional entries in
 `models`. Each entry is a catalog model or an SDK model ID. All entries use
 the same backend, wire protocol and credential.
+
+### Turn models and child identity
+
+On the Claude harness, a turn can name a different allowed `model` with
+compatible limits. The first binding remains the session default for turns
+that omit `model`. Queued turns retain their selection across recovery.
+Use `subagentModels` to restrict the child choices to a subset of the
+agent's allowed models. A child keeps its own selection.
+
+Store the returned `session_id` alongside `agent_id`. To ask a side question,
+call `children.sideQuestion(id, question, { sessionId })`. The same target
+works on interrupt, close, setBudget and sendUserMessage. A stale numeric ID paired
+with the wrong session fails before dispatch.
+
+### Permission decisions
+
+Pass a private Worker as `authorize` to check workspace operations, host
+tools and configured MCP tool calls. The runner sends an
+`App.ToolAuthorizationCall` to `POST /authorize`. Reply with HTTP 200 and
+`{ allow: true }` or `{ allow: false, reason }`. The SDK denies the operation
+if the Worker fails or returns an invalid decision. Use the authority on
+the call to choose the tenant and session. Treat request inputs as sensitive.
+The hook leaves network controls, hand capabilities and application
+authentication to their existing policies.
+
+### Catch up after a disconnect
+
+Use `EventLog.live` from `@alchemy.run/nanocode/Client` for the live response
+body. To reconcile a terminal report, pass a page function that reads
+`GET /sessions/{name}/events?durable=1&after={cursor}` to
+`EventLog.turn(page, requestId, previousCursor)`. Save the cursor alongside
+the projection. The SDK reads the parent log, stops before child events
+and checks from the beginning if the saved cursor misses the turn start.
+The durable route bypasses the warm stream buffer.
 
 ## Declare the Workers
 

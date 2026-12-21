@@ -1,8 +1,8 @@
 # @alchemy.run/nanocode
 
 Run [Nanocode 1.0](https://nanocode.xyz/) in an Alchemy process. The npm package includes
-the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-d2b417f4ae64)
-and its licenses. Consumers install the SDK from the package itself.
+the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-c7f676eb4bc2)
+and its licenses. Bun may also download the pinned release during installation.
 
 ```sh
 pnpm add @alchemy.run/nanocode @alchemy.run/ai alchemy effect
@@ -34,8 +34,12 @@ const session = harness.session("issue-42", { instructions: "Find related issues
 const reply = yield* session.prompt("Find duplicate reports", { requestId: "delivery-1" });
 ```
 
-A session keeps its model, tools and instructions across restarts. Use a new
-name or delete the session to change them. Give each harness in the same
+A local harness session keeps its tools, instructions and current model across restarts.
+Pass a registered tag to `session.prompt(text, { model: Other })` to select the
+model for this and following turns. Native switching requires two Claude
+configurations with the same wire provider and runtime options, without
+per-session socket or discovery services. Start a new session to change those
+options, the tools or the instructions. Give each harness in the same
 host a distinct `name`. For tools or models that need a session identity,
 open the session with `{ as: Owner.context(userId) }`. Later calls can omit
 `as` to reuse the saved identity. Authorize the session key before opening it.
@@ -66,7 +70,8 @@ The SDK names those paths in the prompt so the agent can read them on demand.
 The shared R2 workspace keeps inline PDFs and page reads within 2 MiB each.
 For a long scan, Claude's `Read` can return the first ten pages and fetch later
 pages by range. The original stays available to Python. The SDK
-formats file references as prompt text. A reference does not upload data or
+formats file references as prompt text and counts encoded images and
+documents together in Claude’s 20 MiB media budget. A reference does not upload data or
 grant file access. The SDK returns `{ snapshot: true }` when it writes a checkpoint and
 `{ snapshot: false }` when no checkpoint is due. If it returns
 `{ busy: true }`, wait until the turn finishes before trying again.
@@ -109,7 +114,9 @@ MCP Worker's tool listing per account in its Durable Objects, so a server must
 list the same tools for every session of an account.
 For per-session tools, pass a private Worker as `mcpResolver`. The SDK checks
 the server list again before warm reuse and reopens the session on the same
-event log when the list changes. The Worker owns credentials and permissions.
+event log when the list changes. The resolver owns credentials. Pass a private Worker to `authorize` for
+tool decisions. See [the split runner guide](SPLIT.md#permission-decisions)
+for that contract, per-turn Claude model selection and durable event reads.
 Use `@alchemy.run/nanocode/Client` for the native SDK transport and WebSocket commands.
 It also re-exports the SDK's browser utilities unchanged: `Config` for chat state,
 `TabLeader` for tab coordination, `Capabilities` for browser hand tools, `Subagents`

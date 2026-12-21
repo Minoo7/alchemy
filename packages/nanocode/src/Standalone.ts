@@ -36,6 +36,8 @@ import type { ManagedSession, Attachment } from "./Harness.ts";
 import { SubagentsTypeId, type ManagesSubagents, type Subagents } from "./Subagents.ts";
 
 export interface MessageOptions {
+  /** Registered model for this and following turns. Native changes require compatible Claude configurations. */
+  readonly model?: AnyModel;
   readonly requestId?: string;
   readonly attachments?: readonly (Transport.Attachment | Attachment)[];
 }
@@ -46,7 +48,11 @@ function message(text: string, options?: MessageOptions) {
   const media = attachments.filter((item) => "data" in item);
   return [
     Transport.prompt(text, { attachments: files }),
-    { requestId: options?.requestId, attachments: media.length ? media : undefined },
+    {
+      requestId: options?.requestId,
+      model: options?.model,
+      attachments: media.length ? media : undefined,
+    },
   ] as const;
 }
 
@@ -285,13 +291,15 @@ export const Harness = <
           agents: Effect.flatMap(opened, (s) => s.subagents.agents),
           agentsPage: (o) => Effect.flatMap(opened, (s) => s.subagents.agentsPage(o)),
           events: (id, o) => Effect.flatMap(opened, (s) => s.subagents.events(id, o)),
-          sendUserMessage: (id, text, priority) =>
-            Effect.flatMap(opened, (s) => s.subagents.sendUserMessage(id, text, priority)),
-          sideQuestion: (id, question) =>
-            Effect.flatMap(opened, (s) => s.subagents.sideQuestion(id, question)),
-          setBudget: (id, usd) => Effect.flatMap(opened, (s) => s.subagents.setBudget(id, usd)),
-          interrupt: (id) => Effect.flatMap(opened, (s) => s.subagents.interrupt(id)),
-          close: (id) => Effect.flatMap(opened, (s) => s.subagents.close(id)),
+          sendUserMessage: (id, text, priority, target) =>
+            Effect.flatMap(opened, (s) => s.subagents.sendUserMessage(id, text, priority, target)),
+          sideQuestion: (id, question, target) =>
+            Effect.flatMap(opened, (s) => s.subagents.sideQuestion(id, question, target)),
+          setBudget: (id, usd, target) =>
+            Effect.flatMap(opened, (s) => s.subagents.setBudget(id, usd, target)),
+          interrupt: (id, target) =>
+            Effect.flatMap(opened, (s) => s.subagents.interrupt(id, target)),
+          close: (id, target) => Effect.flatMap(opened, (s) => s.subagents.close(id, target)),
         };
         return {
           [SubagentsTypeId]: children,

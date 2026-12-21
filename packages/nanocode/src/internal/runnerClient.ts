@@ -4,6 +4,8 @@ import * as Remote from "@distilled.cloud/nanocode";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
+import type { Subagents as ChildApi } from "nanocode-ts/client";
+import { childClient } from "../Client.ts";
 import { AuthorizationError, harnessError } from "../Errors.ts";
 import { bindingFetch, connect } from "./sessionsClient.ts";
 import type { Operation, SessionStart } from "./sessionState.ts";
@@ -80,6 +82,22 @@ export const runnerClient = Effect.fn(function* (
   return {
     remote,
     stream,
+    children: (session: string) =>
+      Effect.map(
+        credential,
+        (token): Required<Omit<ChildApi.Control, "agents">> =>
+          childClient(async (suffix, init) => {
+            const headers = new Headers(init.headers);
+            if (token) headers.set("authorization", "Bearer " + Redacted.value(token));
+            if (init.body) headers.set("content-type", "application/json");
+            const response = await fetchRunner(
+              new URL("/sessions/" + encodeURIComponent(session) + "/" + suffix, baseUrl),
+              { ...init, headers },
+            );
+            if (!response.ok) throw refused(response.status, await response.text());
+            return response.json();
+          }).subagents,
+      ),
     read: (session: string, query?: string) => request(session, "GET", { query }),
     write: (session: string, body: Operation) => request(session, "POST", { body }),
     // Only the private SessionStart entrypoint may set or compare an actor.

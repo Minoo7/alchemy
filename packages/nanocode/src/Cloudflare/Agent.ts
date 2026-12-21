@@ -141,6 +141,11 @@ export type AgentProps = Selection &
     workerLoader?: boolean;
     subagents?: boolean | { durable?: boolean; concurrency?: number; budgets?: boolean };
     /**
+     * Models a subagent may be started on. The spawner picks among them, apart from the
+     * model a parent turn runs on. Each must be `model` or one of `models`.
+     */
+    subagentModels?: readonly string[];
+    /**
      * Private MCP Workers keyed by server name. Each serves /mcp. The runner
      * keeps each server's tool listing per account in its Durable Objects, so
      * a server must list the same tools for every session of an account.
@@ -160,6 +165,14 @@ export type AgentProps = Selection &
     mcpResolver?: Worker | Effect.Effect<Worker>;
     /** Private Worker receiving completion metadata at POST /turn. */
     turnEvents?: Worker;
+    /**
+     * Private Worker asked before every workspace read or write, shell command,
+     * host tool and MCP `tools/call`, subagents' and code cells' included. The
+     * runner POSTs an `App.ToolAuthorizationCall` to /authorize and expects 200
+     * with `{ allow: true }` or `{ allow: false, reason }`. Any other answer
+     * denies the call. Requests carry no MCP headers or model credentials.
+     */
+    authorize?: Worker | Effect.Effect<Worker>;
     /** Forward host tool calls to a private Worker that returns JSON. */
     tools?: { worker: Worker; definitions: Contracts.HostTool[]; recover?: boolean } | ToolWorker;
     /** Accept authenticated DELETE requests for individual sessions. */
@@ -173,6 +186,7 @@ export type AgentSettings = Pick<
   | "instructions"
   | "maxTokens"
   | "subagents"
+  | "subagentModels"
   | "deleteSessions"
   | "autoCompactWindowTokens"
   | "runtime"
@@ -265,6 +279,7 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       mcp,
       mcpResolver,
       turnEvents,
+      authorize,
       provider: _provider,
       model: _model,
       models: _models,
@@ -276,6 +291,7 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       workspace,
       workerLoader,
       subagents,
+      subagentModels,
       deleteSessions,
       tools: declaredTools,
       egress: supplied,
@@ -324,6 +340,10 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       (!Number.isSafeInteger(subagents.concurrency) || subagents.concurrency < 1)
     )
       return yield* Effect.die(new ConfigurationError({ message: "Invalid subagent concurrency" }));
+    if (subagentModels?.some((name) => !models.includes(name)))
+      return yield* Effect.die(
+        new ConfigurationError({ message: "Subagent models must be allowed models" }),
+      );
     const tools = Effect.isEffect(declaredTools)
       ? {
           worker: yield* declaredTools,
@@ -393,6 +413,7 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       workspace: workspace && (!declaration || declaration.nativeWorkspace) ? shell : undefined,
       autoCompactWindowTokens,
       subagents,
+      subagentModels,
       deleteSessions,
       runtime,
       region,
@@ -510,6 +531,9 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       env: {
         ...(auth ? { AUTH: authority! } : { TOKEN: token }),
         ...(turnEvents ? { TURN_EVENTS: turnEvents } : {}),
+        ...(authorize
+          ? { AUTHORIZE: Effect.isEffect(authorize) ? yield* authorize : authorize }
+          : {}),
         ...Object.fromEntries(servers.map(([, server], i) => ["MCP_" + i, server])),
         ...(mcpResolver
           ? { MCP_RESOLVER: Effect.isEffect(mcpResolver) ? yield* mcpResolver : mcpResolver }

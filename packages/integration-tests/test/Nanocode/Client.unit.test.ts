@@ -171,3 +171,21 @@ for (const [code, expected] of [
     { timeout: 30_000, tags: ["unit", "provider:nanocode"] },
   );
 }
+
+test.live(
+  "the private child client reads every page and rejects a stuck cursor",
+  () =>
+    Effect.promise(async () => {
+      const signal = new AbortController().signal;
+      const client = Client.childClient(async (path, init) => {
+        expect(init.signal).toBe(signal);
+        if (path === "subagents") return { agents: [{ agent_id: 1 }], next_after_agent_id: 1 };
+        expect(path).toBe("subagents?after=1");
+        return { agents: [{ agent_id: 2 }], next_after_agent_id: null };
+      });
+      expect(await client.subagents.agents({ signal })).toEqual([{ agent_id: 1 }, { agent_id: 2 }]);
+      const stuck = Client.childClient(async () => ({ agents: [], next_after_agent_id: 1 }));
+      await expect(stuck.subagents.agents()).rejects.toThrow("Child cursor did not advance");
+    }),
+  { timeout: 30_000, tags: ["unit", "provider:nanocode"] },
+);

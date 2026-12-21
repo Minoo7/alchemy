@@ -29,6 +29,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { Contracts } from "nanocode-ts";
+import type { Subagents as ChildApi } from "nanocode-ts/client";
 import { ConfigurationError } from "../ConfigurationError.ts";
 import { AuthorizationError, ModelUnavailable, harnessError, storageError } from "../Errors.ts";
 import { Actor, type DeclaredProcess, wireModel } from "../internal/declaredProcess.ts";
@@ -412,8 +413,15 @@ export const SplitSessions = <Service, Name extends string, R, As = never>(
 
       const children = (key: string): Subagents => {
         const agent = (agent_id: number) => ({ session: nameOf(key), agent_id });
-        const call = <A, E>(operation: Effect.Effect<A, E, Remote.NanocodeOpContext>) =>
-          Effect.andThen(started(key), remote(operation).pipe(Effect.mapError(remoteFailure)));
+        const control = <A>(
+          run: (api: Required<Omit<ChildApi.Control, "agents">>, signal: AbortSignal) => Promise<A>,
+        ) =>
+          Effect.andThen(
+            started(key),
+            Effect.flatMap(runner.children(nameOf(key)), (api) =>
+              Effect.tryPromise({ try: (signal) => run(api, signal), catch: remoteFailure }),
+            ),
+          );
         // Like the SDK's own client, resend only reads.
         const read = <A, E>(operation: Effect.Effect<A, E, Remote.NanocodeOpContext>) =>
           Effect.andThen(
@@ -449,31 +457,19 @@ export const SplitSessions = <Service, Name extends string, R, As = never>(
                 ...(options.subtree ? { subtree: "1" } : {}),
               }),
             ),
-          sendUserMessage: (id, message, priority) =>
-            Effect.map(
-              call(Remote.sendSubagentMessage({ ...agent(id), message, priority })),
-              (receipt) => receipt as Contracts.MessageReceipt,
+          sendUserMessage: (id, message, priority, target) =>
+            control((api) =>
+              api.sendUserMessage(id, { message, priority, session_id: target?.sessionId }),
             ),
-          sideQuestion: (id, question) =>
-            Effect.map(
-              call(Remote.askSubagentSideQuestion({ ...agent(id), question })),
-              (answer) => answer as Contracts.SideAnswer,
+          sideQuestion: (id, question, target) =>
+            control((api, signal) =>
+              api.sideQuestion(id, { question, signal, session_id: target?.sessionId }),
             ),
-          setBudget: (id, budget_usd) =>
-            Effect.map(
-              call(Remote.setSubagentBudget({ ...agent(id), budget_usd })),
-              (r) => r.agent as Contracts.AgentSummary,
-            ),
-          interrupt: (id) =>
-            Effect.map(
-              call(Remote.interruptSubagent(agent(id))),
-              (r) => r.agents as ReadonlyArray<Contracts.AgentSummary>,
-            ),
-          close: (id) =>
-            Effect.map(
-              call(Remote.closeSubagent(agent(id))),
-              (r) => r.agents as ReadonlyArray<Contracts.AgentSummary>,
-            ),
+          setBudget: (id, usd, target) =>
+            control((api) => api.setBudget(id, usd, { session_id: target?.sessionId })),
+          interrupt: (id, target) =>
+            control((api) => api.interrupt(id, { session_id: target?.sessionId })),
+          close: (id, target) => control((api) => api.close(id, { session_id: target?.sessionId })),
         };
       };
 

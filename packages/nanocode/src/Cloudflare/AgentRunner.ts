@@ -9,13 +9,19 @@ import { blobs, type BlobEnv } from "../internal/blobs.ts";
 import { denyNetwork } from "../internal/denyNetwork.ts";
 import { declaredBackend, httpsOnly, outbound } from "../internal/endpoints.ts";
 import { guardEvents } from "../internal/guardEvents.ts";
-import { authenticate, hostTool, mcpServers, onTurnComplete } from "../internal/runnerServices.ts";
+import {
+  authenticate,
+  authorizeTool,
+  hostTool,
+  onTurnComplete,
+} from "../internal/runnerServices.ts";
 import {
   sessionObject,
   type SessionStart as StartRequest,
   validOperation,
 } from "../internal/sessionState.ts";
 import type { AgentSettings } from "./Agent.ts";
+import { mcpServers } from "./Mcp.ts";
 import { deleteWorkspace, sessionWorkspacePrefix, workspacePrefix } from "./Workspace.ts";
 
 type Env = App.Env &
@@ -26,6 +32,7 @@ type Env = App.Env &
     AUTH?: App.PrivateBinding;
     stream?: { principal?: App.Principal };
     TURN_EVENTS?: App.PrivateBinding;
+    AUTHORIZE?: App.PrivateBinding;
     SETTINGS: string;
     API_KEY?: string;
     AZURE_OPENAI_SUBDOMAIN?: string;
@@ -162,6 +169,7 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
         : undefined,
     ...settings.runtime,
     onTurnComplete: (env as Env).TURN_EVENTS ? onTurnComplete : undefined,
+    authorize: (env as Env).AUTHORIZE ? authorizeTool : undefined,
     workspace: settings.workspace
       ? {
           cwd: settings.workspace.cwd,
@@ -202,6 +210,10 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
           settings.autoCompactWindowTokens ?? limits?.[model]?.contextWindow,
         max_tokens:
           settings.maxTokens ?? limits?.[model]?.maxTokens ?? (settings.region ? 8192 : undefined),
+        subagent_models: settings.subagentModels?.map((name) => ({
+          harness: settings.provider,
+          model: name,
+        })),
       };
     },
   });
@@ -315,7 +327,7 @@ export default {
         let { head } = await stub.alchemyIndex();
         url.pathname = path.slice(0, -"alchemy".length) + "events";
         for (;;) {
-          url.search = "?after=" + head.cursor;
+          url.search = "?durable=1&after=" + head.cursor;
           const stream: NonNullable<Env["stream"]> = {};
           const response = await runner.fetch(
             new Request(url, {

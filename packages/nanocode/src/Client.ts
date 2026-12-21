@@ -1,5 +1,5 @@
 import { type Contracts, Remote } from "nanocode-ts";
-import { Relay } from "nanocode-ts/client";
+import { Relay, type Subagents as ChildApi } from "nanocode-ts/client";
 import * as Cloudflare from "nanocode-ts/cloudflare/transport";
 
 // The SDK's browser utilities, unchanged. `Plans` is left out because an
@@ -9,6 +9,7 @@ export {
   CodeEdit,
   Config,
   Diff,
+  EventLog,
   LiveEvent,
   Markdown,
   Pickers,
@@ -154,6 +155,35 @@ export function socket(options: SocketOptions) {
       closed = true;
       if (timer !== undefined) clearTimeout(timer);
       connection.close();
+    },
+  };
+}
+
+/**
+ * Bind child operations to the authenticated session endpoint of a private
+ * Worker. The callback receives the path relative to the session. Callers
+ * own credentials and translate HTTP failures before returning decoded JSON.
+ */
+export function childClient(request: (suffix: string, init: RequestInit) => Promise<unknown>): {
+  subagents: Required<ChildApi.Control>;
+} {
+  return {
+    subagents: {
+      ...Cloudflare.childControls(request),
+      async agents({ signal }: ChildApi.agents.Options = {}) {
+        const agents: Contracts.AgentDirectoryEntry[] = [];
+        let after = 0;
+        for (;;) {
+          const suffix = after ? "subagents?after=" + after : "subagents";
+          const page = (await request(suffix, { signal })) as Contracts.AgentDirectoryPage;
+          agents.push(...page.agents);
+          const next = page.next_after_agent_id;
+          if (next == null) return agents;
+          if (!Number.isSafeInteger(next) || next <= after)
+            throw Error("Child cursor did not advance");
+          after = next;
+        }
+      },
     },
   };
 }

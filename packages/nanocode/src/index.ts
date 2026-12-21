@@ -40,6 +40,7 @@ export {
   subagents,
   SubagentsTypeId,
   type AgentsPageOptions,
+  type ChildTarget,
   type ManagesSubagents,
   type SubagentEventsOptions,
   type Subagents,

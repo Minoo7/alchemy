@@ -16,6 +16,15 @@ export interface AgentsPageOptions {
   readonly limit?: number;
 }
 
+/**
+ * The child's session, beside its agent ID. A restarted runner can give the same
+ * agent ID to another child: the call then fails instead of reaching that child.
+ */
+export interface ChildTarget {
+  /** `session_id` from the child's directory entry or start report. */
+  readonly sessionId?: string;
+}
+
 /** Paging through one child's logged events. */
 export interface SubagentEventsOptions {
   /** Start after this cursor: `next_cursor` of the previous page. */
@@ -46,15 +55,33 @@ export interface Subagents {
     id: number,
     message: string,
     priority?: Contracts.MessagePriority,
+    target?: ChildTarget,
   ) => Control<Contracts.MessageReceipt>;
-  /** Ask the child about its conversation without adding a turn. */
-  readonly sideQuestion: (id: number, question: string) => Control<Contracts.SideAnswer>;
+  /**
+   * Ask the child about its conversation without adding a turn. A durable runner
+   * reloads a child it evicted, so this answers after a restart too.
+   */
+  readonly sideQuestion: (
+    id: number,
+    question: string,
+    target?: ChildTarget,
+  ) => Control<Contracts.SideAnswer>;
   /** Cap what the child may spend, in US dollars. `null` removes the cap. */
-  readonly setBudget: (id: number, usd: number | null) => Control<Contracts.AgentSummary>;
+  readonly setBudget: (
+    id: number,
+    usd: number | null,
+    target?: ChildTarget,
+  ) => Control<Contracts.AgentSummary>;
   /** Stop the child's current turn. Answers every agent it stopped. */
-  readonly interrupt: (id: number) => Control<ReadonlyArray<Contracts.AgentSummary>>;
+  readonly interrupt: (
+    id: number,
+    target?: ChildTarget,
+  ) => Control<ReadonlyArray<Contracts.AgentSummary>>;
   /** Close the child and its own children. Answers every agent it closed. */
-  readonly close: (id: number) => Control<ReadonlyArray<Contracts.AgentSummary>>;
+  readonly close: (
+    id: number,
+    target?: ChildTarget,
+  ) => Control<ReadonlyArray<Contracts.AgentSummary>>;
 }
 
 /** The key under which a managed session carries its {@link Subagents}. */
@@ -72,9 +99,9 @@ function attempt<A>(call: (signal: AbortSignal) => Promise<A>) {
   return Effect.tryPromise({ try: call, catch: failure });
 }
 
-function transport(session: Client | AgentRuntime.AgentRuntime): Subagents {
+function transport(session: Pick<Client, "subagents"> | AgentRuntime.AgentRuntime): Subagents {
   const control = session.subagents;
-  const runtime = control && "setBudget" in control ? control : undefined;
+  const runtime = control && "agentsPage" in control ? control : undefined;
   const use = <A>(
     run: (api: NonNullable<typeof control>, signal: AbortSignal) => Promise<A>,
   ): Control<A> =>
@@ -86,14 +113,18 @@ function transport(session: Client | AgentRuntime.AgentRuntime): Subagents {
         ? attempt(() => runtime.agentsPage({ after: options.after, limit: options.limit ?? 100 }))
         : unsupported("page subagents"),
     events: () => unsupported("read subagent events"),
-    sendUserMessage: (id, message, priority) =>
-      use((api) => api.sendUserMessage(id, { message, priority })),
-    sideQuestion: (id, question) =>
-      use((api, signal) => api.sideQuestion(id, { question, signal })),
-    setBudget: (id, usd) =>
-      runtime ? attempt(() => runtime.setBudget(id, usd)) : unsupported("set subagent budgets"),
-    interrupt: (id) => use((api) => api.interrupt(id)),
-    close: (id) => use((api) => api.close(id)),
+    sendUserMessage: (id, message, priority, target) =>
+      use((api) => api.sendUserMessage(id, { message, priority, session_id: target?.sessionId })),
+    sideQuestion: (id, question, target) =>
+      use((api, signal) =>
+        api.sideQuestion(id, { question, signal, session_id: target?.sessionId }),
+      ),
+    setBudget: (id, usd, target) =>
+      control?.setBudget
+        ? attempt(() => control.setBudget!(id, usd, { session_id: target?.sessionId }))
+        : unsupported("set subagent budgets"),
+    interrupt: (id, target) => use((api) => api.interrupt(id, { session_id: target?.sessionId })),
+    close: (id, target) => use((api) => api.close(id, { session_id: target?.sessionId })),
   };
 }
 
@@ -112,7 +143,7 @@ function transport(session: Client | AgentRuntime.AgentRuntime): Subagents {
  * ```
  */
 export function subagents(
-  session: ManagesSubagents | Session | Client | AgentRuntime.AgentRuntime,
+  session: ManagesSubagents | Session | Pick<Client, "subagents"> | AgentRuntime.AgentRuntime,
 ): Subagents {
   if (SubagentsTypeId in session) return (session as ManagesSubagents)[SubagentsTypeId];
   if ("subagents" in session) return transport(session as Client | AgentRuntime.AgentRuntime);

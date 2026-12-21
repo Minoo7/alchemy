@@ -18,6 +18,8 @@
   "dependencies": {
     "@alchemy.run/ai": "workspace:*",
     "@alchemy.run/cloudflare": "workspace:*",
+    "@alchemy.run/daytona": "workspace:*",
+    "@alchemy.run/docker": "workspace:*",
     "@alchemy.run/nanocode": "workspace:*",
     "@cloudflare/workers-types": "catalog:",
     "alchemy": "workspace:*",

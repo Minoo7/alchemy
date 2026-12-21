@@ -26,6 +26,7 @@ import * as Context from "effect/Context";
 import { SecureRandom } from "effect/crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -35,7 +36,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { type AgentRuntime, Contracts, Workspace as SDKWorkspace } from "nanocode-ts";
-import { Transport } from "nanocode-ts/client";
+import { EventLog, Transport } from "nanocode-ts/client";
 import { ModelUnavailable, RecoveryError, UnsupportedAttachment } from "./Errors.ts";
 import { itemOf, Progress, publishedProgress } from "./internal/history.ts";
 import { messagesStream } from "./internal/model.ts";
@@ -70,7 +71,7 @@ export interface ManagedSession extends EngineSession {
   ) => Effect.Effect<Contracts.SideAnswer, HarnessError, RuntimeContext>;
   /** Set thinking and service tier before the first turn. GateLog replays the original settings. */
   readonly settings: (
-    settings: Contracts.RuntimeSettings,
+    settings: Pick<Contracts.RuntimeSettings, "thinking" | "service_tier">,
   ) => Effect.Effect<void, HarnessError, RuntimeContext>;
   readonly send: (text: string, options?: Input) => ReturnType<EngineSession["send"]>;
   readonly prompt: (text: string, options?: Input) => ReturnType<EngineSession["prompt"]>;
@@ -97,6 +98,8 @@ const accepted = Effect.succeed({ text: "" });
 const idle: SessionState = { status: "idle", queued: [] };
 
 export interface HarnessOptions {
+  /** Check workspace, shell, host tool and MCP operations before execution. */
+  readonly authorize?: Contracts.RuntimeOptions["authorize"];
   /** Native cell fetch policy. By default cells cannot make HTTP requests through the host. */
   readonly fetch?: Contracts.RuntimeOptions["fetch"];
   /** Prices per million tokens, by Alchemy model tag. Omit to report counts without cost. */
@@ -117,6 +120,7 @@ export interface HarnessOptions {
 
 interface Session {
   runtime: AgentRuntime.AgentRuntime;
+  select: (model: ModelService, native: Native) => void;
   dispose: Effect.Effect<void>;
   entry: Identity;
   inbox: ReturnType<ReturnType<typeof store>["tables"]>["inbox"];
@@ -154,19 +158,14 @@ const attach = Effect.fnUntraced(function* (
   const files: Contracts.PromptFile[] = [];
   const uploads: Transport.Attachment[] = [];
   const native = model.options instanceof Native ? model.options.identity : undefined;
+  const planAttachment = SDKWorkspace.attachments(native?.provider, native?.model);
   for (const [index, { mediaType, data, fileName }] of attachments.entries()) {
     const unsupported = (detail: string) =>
       new UnsupportedAttachment({ mediaType, model: name, detail });
     const pdf = mediaType === "application/pdf";
     if (!(pdf ? model.options.pdfs : model.options.images))
       return yield* unsupported(`Model ${name} does not accept ${pdf ? "PDFs" : "images"}`);
-    const plan = SDKWorkspace.attachment(
-      { mediaType, data, fileName },
-      index,
-      inline.length + files.length,
-      native?.provider,
-      native?.model,
-    );
+    const plan = planAttachment({ mediaType, data, fileName }, index);
     if (!plan) return yield* unsupported("Unsupported attachment type " + mediaType);
     if (plan.kind === "image") {
       inline.push(plan.url);
@@ -201,19 +200,15 @@ const transcript = Effect.fnUntraced(function* (
 ) {
   const items: SessionEntry[] = [];
   const steers = new Set<string>();
-  let cursor = 0;
-  while (true) {
-    const from = cursor;
-    const page = yield* attempt(() => agent.page(scope, from, 128, requestId));
-    for (const event of page.events) {
+  return yield* attempt(async () => {
+    const page = (after: number) => agent.page(scope, after, 128, requestId);
+    for await (const event of EventLog.rows(page)) {
       observe?.(event);
       const item = itemOf(event, steers);
       if (item) items.push({ seq: ++ordinal, item });
     }
-    if (!page.has_more) return items;
-    if (page.next_cursor <= cursor) return yield* refuse("Nanocode log cursor did not advance");
-    cursor = page.next_cursor;
-  }
+    return items;
+  });
 });
 
 /** Configure session metrics and recovery of uncertain writes for an AI.Process harness. */
@@ -239,7 +234,7 @@ async function denyCellFetch(): Promise<Response> {
 
 function makeEngine(
   { models, grants, resume: restore }: EngineOptions,
-  { recover, onMetric, pricing, telemetry, fetch = denyCellFetch }: HarnessOptions,
+  { authorize, recover, onMetric, pricing, telemetry, fetch = denyCellFetch }: HarnessOptions,
   pool: Pool,
 ) {
   return Effect.gen(function* () {
@@ -412,16 +407,30 @@ function makeEngine(
       const resolveModel = Effect.fnUntraced(function* (name: string, entry?: Identity) {
         const model = yield* findModel(name);
         const native = model.options instanceof Native ? model.options : undefined;
-        if (
-          entry &&
-          ((entry.native && entry.model !== name) ||
-            entry.native?.provider !== native?.identity.provider ||
-            entry.native?.model !== native?.identity.model)
-        )
-          return yield* new ModelUnavailable({
+        if (entry && (entry.native || native)) {
+          const unavailable = new ModelUnavailable({
             model: name,
-            detail: "Choose a new session key to change the Nanocode backend or native model",
+            detail:
+              "Choose a new session key to change the Nanocode backend or session configuration",
           });
+          if (!native || native.identity.provider !== entry.native?.provider)
+            return yield* unavailable;
+          if (entry.model === name) {
+            if (entry.native.model !== native.identity.model) return yield* unavailable;
+          } else {
+            const previous = (yield* findModel(entry.model)).options;
+            if (
+              !(previous instanceof Native) ||
+              native.identity.provider !== "claude" ||
+              native.services ||
+              previous.services ||
+              Contracts.wireProvider("claude", entry.native.model) !==
+                Contracts.wireProvider("claude", native.identity.model) ||
+              !Equal.equals({ ...previous.config, model: native.config.model }, native.config)
+            )
+              return yield* unavailable;
+          }
+        }
         return { model, native };
       });
       const ensureIdentity = Effect.fnUntraced(function* (model?: AnyModel) {
@@ -488,7 +497,7 @@ function makeEngine(
         scope: Scope.Closeable,
         dispose: Session["dispose"],
       ) {
-        const { model, native } = yield* resolveModel(entry.model, entry);
+        let { model, native } = yield* resolveModel(entry.model, entry);
         const { host, inbox, calls } = tables(entry.id);
         const acting = yield* storedAs(values, name);
         const { specs, tools, codeMode, workspace } = yield* toolset(
@@ -512,8 +521,9 @@ function makeEngine(
             signal,
           });
         const dispatch: Contracts.RuntimeOptions["dispatch"] = async (request, signal, timing) => {
-          if (native) {
-            const send = () => native.dispatch(request, signal, timing);
+          const selected = native;
+          if (selected) {
+            const send = () => selected.dispatch(request, signal, timing);
             return request.provider === null ? send() : authorized(send, signal);
           }
           return run(
@@ -594,6 +604,7 @@ function makeEngine(
           config,
           {
             instructions: options.instructions,
+            authorize,
             fetch,
             workspace: workspace?.host,
             mcp: services?.mcp,
@@ -618,6 +629,11 @@ function makeEngine(
         ).pipe(Effect.provideService(Storage, { ...storage, sql: host }), Scope.provide(scope));
         const session: Session = {
           runtime,
+          select(next, backend) {
+            model = next;
+            native = backend;
+            entry.native = backend.identity;
+          },
           dispose,
           inbox,
           entry,
@@ -802,6 +818,15 @@ function makeEngine(
               const { model } = next.metadata as { model?: string };
               if (model && model !== entry.model) {
                 const rejected = yield* resolveModel(model, entry).pipe(
+                  Effect.tap(({ model: selected, native }) => {
+                    if (!native) return Effect.void;
+                    return attempt(() => runtime.settings({ model: native.identity.model })).pipe(
+                      Effect.mapError(
+                        (error) => new ModelUnavailable({ model, detail: error.message }),
+                      ),
+                      Effect.tap(() => Effect.sync(() => session.select(selected, native))),
+                    );
+                  }),
                   Effect.as(undefined),
                   Effect.catchTag("ModelUnavailable", (error) => Effect.succeed(error)),
                 );
@@ -1071,23 +1096,39 @@ function makeEngine(
           ),
         events: () =>
           Effect.fail(failure("A local Nanocode runtime keeps no subagent events. Use a Split.")),
-        sendUserMessage: (id, message, priority) =>
+        sendUserMessage: (id, message, priority, target) =>
           child(
             Effect.fnUntraced(function* (runtime) {
               const receipt = yield* attempt(() =>
-                runtime.subagents.sendUserMessage(id, { message, priority }),
+                runtime.subagents.sendUserMessage(id, {
+                  message,
+                  priority,
+                  session_id: target?.sessionId,
+                }),
               );
               // Closing an idle runtime would stop the turn this message started.
               if (!driving) yield* attempt(() => runtime.settle());
               return receipt;
             }),
           ),
-        sideQuestion: (id, question) =>
-          child((runtime) => attempt(() => runtime.subagents.sideQuestion(id, { question }))),
-        setBudget: (id, usd) =>
-          child((runtime) => attempt(() => runtime.subagents.setBudget(id, usd))),
-        interrupt: (id) => child((runtime) => attempt(() => runtime.subagents.interrupt(id))),
-        close: (id) => child((runtime) => attempt(() => runtime.subagents.close(id))),
+        sideQuestion: (id, question, target) =>
+          child((runtime) =>
+            attempt(() =>
+              runtime.subagents.sideQuestion(id, { question, session_id: target?.sessionId }),
+            ),
+          ),
+        setBudget: (id, usd, target) =>
+          child((runtime) =>
+            attempt(() => runtime.subagents.setBudget(id, usd, { session_id: target?.sessionId })),
+          ),
+        interrupt: (id, target) =>
+          child((runtime) =>
+            attempt(() => runtime.subagents.interrupt(id, { session_id: target?.sessionId })),
+          ),
+        close: (id, target) =>
+          child((runtime) =>
+            attempt(() => runtime.subagents.close(id, { session_id: target?.sessionId })),
+          ),
       };
       return {
         subagents,

@@ -98,12 +98,13 @@
     "@alchemy.run/ai": "workspace:*",
     "@distilled.cloud/nanocode": "workspace:*",
     "@hyzyla/pdfium": "^3.0.1",
-    "nanocode-ts": "https://github.com/Plana-Solutions/alchemy/releases/download/nanocode-sdk-d2b417f4ae64/nanocode-ts-d2b417f4ae64.tgz"
+    "nanocode-ts": "https://github.com/Plana-Solutions/alchemy/releases/download/nanocode-sdk-c7f676eb4bc2/nanocode-ts-c7f676eb4bc2.tgz"
   },
   "devDependencies": {
     "@alchemy.run/aws": "workspace:*",
     "@alchemy.run/azure": "workspace:*",
     "@alchemy.run/cloudflare": "workspace:*",
+    "@alchemy.run/daytona": "workspace:*",
     "@alchemy.run/effect-cluster": "workspace:*",
     "@cloudflare/workers-types": "catalog:",
     "@types/bun": "catalog:",
@@ -116,6 +117,7 @@
     "@alchemy.run/aws": "workspace:*",
     "@alchemy.run/azure": "workspace:*",
     "@alchemy.run/cloudflare": "workspace:*",
+    "@alchemy.run/daytona": "workspace:*",
     "@alchemy.run/effect-cluster": "workspace:*",
     "alchemy": "workspace:*",
     "effect": "catalog:",
@@ -129,6 +131,9 @@
       "optional": true
     },
     "@alchemy.run/cloudflare": {
+      "optional": true
+    },
+    "@alchemy.run/daytona": {
       "optional": true
     },
     "@alchemy.run/effect-cluster": {

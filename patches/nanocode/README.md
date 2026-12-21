@@ -74,3 +74,19 @@ At each repin, drop the hunks covered by upstream. Run the
 [synthetic replay](replay/README.md), the SDK crash-loop simulator and
 the provider consumer checks. Verify the hosted client with an attached
 subscriber, reconnect, eviction, Stop and a new turn before deployment to users.
+
+## Check child results after a restart
+
+With Node 24 and `OPENAI_API_KEY` set, run the following from the repository root.
+This opt-in test makes up to 16 paid Responses API calls with the Claude harness
+and GPT-5.4 mini. Pass the unpacked SDK directory containing `dist/`.
+
+```sh
+node patches/nanocode/tests/nested-children.mjs /path/to/unpacked-sdk
+```
+
+The test dispatches only two predefined tasks and their result submissions.
+It recreates the WASM runtime over the same SQLite database, compares both
+child IDs and completed results, rejects controls with the wrong session ID,
+and asks each child for its own answer. A model that deviates from the
+requested calls can fail the test before it reaches the restart.
