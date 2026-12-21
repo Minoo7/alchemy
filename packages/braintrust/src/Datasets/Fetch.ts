@@ -35,8 +35,9 @@ export const Fetch = Binding.Service<Fetch>("Braintrust.Datasets.Fetch");
 export const FetchHttp = Layer.effect(
   Fetch,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (dataset: Dataset) {
+      const auth = yield* bind;
       const datasetId = yield* dataset.id.asEffect();
       return (request: FetchDatasetRequest = {}) =>
         Effect.gen(function* () {

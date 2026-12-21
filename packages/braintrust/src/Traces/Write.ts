@@ -28,6 +28,9 @@ export interface TraceWriter {
   /**
    * Export OTLP spans, with their own trace and span IDs and timestamps, to
    * the project's logs. `data` is what Effect's OTLP exporter batches.
+   *
+   * A span's row ID is its span ID. Exporting the span again replaces that
+   * row: it is never duplicated, but feedback already on it is lost.
    */
   readonly export: (
     data: TraceData,
@@ -44,7 +47,10 @@ export interface TraceWriter {
     Logs.CreateProjectLogInsertError | Cause.TimeoutError,
     RuntimeContext
   >;
-  /** Attach feedback to logged events. Sent once: never retried, never redirected. */
+  /**
+   * Attach feedback to logged events, or to an exported span by its span ID.
+   * Sent once: never retried, never redirected.
+   */
   readonly feedback: (
     request: FeedbackProjectLogsRequest,
   ) => Effect.Effect<
@@ -108,10 +114,11 @@ const acknowledge = ({ partialSuccess }: Logs.ExportOtelTracesResponse): ExportA
 export const WriteHttp = Layer.effect(
   Write,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
-    const writes = writeTransport(auth.transport);
-    const feedback = feedbackTransport(auth.transport);
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (project: ProjectReference) {
+      const auth = yield* bind;
+      const writes = writeTransport(auth.transport);
+      const feedback = feedbackTransport(auth.transport);
       const projectId = yield* project.id.asEffect();
       return {
         export: Effect.fnUntraced(function* (data: TraceData) {

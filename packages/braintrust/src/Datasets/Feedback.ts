@@ -36,8 +36,9 @@ export const Feedback = Binding.Service<Feedback>("Braintrust.Datasets.Feedback"
 export const FeedbackHttp = Layer.effect(
   Feedback,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (dataset: Dataset) {
+      const auth = yield* bind;
       const datasetId = yield* dataset.id.asEffect();
       return (request: FeedbackDatasetRequest) =>
         Effect.gen(function* () {

@@ -31,8 +31,9 @@ export const Insert = Binding.Service<Insert>("Braintrust.CrossObject.Insert");
 export const InsertHttp = Layer.effect(
   Insert,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* () {
+      const auth = yield* bind;
       return (request: CrossObject.PostCrossObjectInsertRequest) =>
         auth.authorize(CrossObject.postCrossObjectInsert(request));
     });

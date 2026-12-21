@@ -58,8 +58,9 @@ export const Read = Binding.Service<Read>("Braintrust.Parameters.Read");
 export const ReadHttp = Layer.effect(
   Read,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (project: ProjectReference) {
+      const auth = yield* bind;
       const projectId = yield* project.id.asEffect();
       return {
         get: Effect.fnUntraced(function* (slug: string) {

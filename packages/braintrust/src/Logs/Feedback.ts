@@ -36,8 +36,9 @@ export const Feedback = Binding.Service<Feedback>("Braintrust.Logs.Feedback");
 export const FeedbackHttp = Layer.effect(
   Feedback,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (project: ProjectReference) {
+      const auth = yield* bind;
       const projectId = yield* project.id.asEffect();
       return (request: FeedbackProjectLogsRequest) =>
         Effect.gen(function* () {

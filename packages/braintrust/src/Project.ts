@@ -82,13 +82,16 @@ export const Project = Object.assign(Resource<Project>("Braintrust.Project"), {
    * Refer to an existing project by its ID, without looking it up. The
    * project is neither created, read, nor deleted by this stack.
    */
-  external: (id: string | Output.Output<string, never>): ProjectReference => ({
-    id: Output.asOutput(id) as ProjectReference["id"],
-  }),
+  external: (id: string | Output.Output<string, never>): ProjectReference => {
+    const output = Output.asOutput(id) as ProjectReference["id"];
+    // A sandbox gateway keeps one client per LogicalId.
+    // oxlint-disable-next-line typescript/no-base-to-string -- an Output prints its expression, as its binding key does
+    return { id: output, LogicalId: output.toString() };
+  },
 });
 
 /** What a binding needs of a project: its ID. A {@link Project} or `Project.external(id)`. */
-export type ProjectReference = Pick<Project, "id">;
+export type ProjectReference = Pick<Project, "id" | "LogicalId">;
 
 export const ProjectProvider = () =>
   Provider.effect(

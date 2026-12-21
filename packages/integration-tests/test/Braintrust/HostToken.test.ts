@@ -13,8 +13,8 @@ test.provider(
       yield* stack.destroy();
       const host = (id: string) =>
         Effect.gen(function* () {
-          yield* Braintrust.BraintrustBindings.bindBraintrust;
-          yield* Braintrust.BraintrustBindings.bindBraintrust;
+          yield* Effect.flatten(Braintrust.BraintrustBindings.bindBraintrust);
+          yield* Effect.flatten(Braintrust.BraintrustBindings.bindBraintrust);
         }).pipe(
           Effect.provide(
             Braintrust.runtimeCredentials({
@@ -48,10 +48,10 @@ test.provider(
       const grouped = yield* stack.plan(
         Effect.gen(function* () {
           const serviceAccountId = "00000000-0000-4000-8000-000000000001";
-          yield* Braintrust.BraintrustBindings.bindBraintrust.pipe(
+          yield* Effect.flatten(Braintrust.BraintrustBindings.bindBraintrust).pipe(
             Effect.provide(Braintrust.runtimeCredentials({ serviceAccountId })),
           );
-          yield* Braintrust.BraintrustBindings.bindBraintrust.pipe(
+          yield* Effect.flatten(Braintrust.BraintrustBindings.bindBraintrust).pipe(
             Effect.provide(
               Braintrust.runtimeCredentials({ serviceAccountId, apiKeyBinding: "PROMPT_READER" }),
             ),

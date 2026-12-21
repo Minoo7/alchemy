@@ -44,8 +44,9 @@ export const Insert = Binding.Service<Insert>("Braintrust.Logs.Insert");
 export const InsertHttp = Layer.effect(
   Insert,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (project: ProjectReference) {
+      const auth = yield* bind;
       const projectId = yield* project.id.asEffect();
       return (request: InsertProjectLogsRequest) =>
         Effect.gen(function* () {

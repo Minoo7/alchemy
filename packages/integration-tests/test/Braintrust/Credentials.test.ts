@@ -32,7 +32,8 @@ test.effect(
           }),
         ),
       );
-      yield* Effect.all([Braintrust.Logs.Insert, Braintrust.Prompts.Read]).pipe(
+      const project = Braintrust.Project.external("project");
+      yield* Effect.all([Braintrust.Logs.Insert(project), Braintrust.Prompts.Read(project)]).pipe(
         Effect.provide(Layer.merge(writer, reader)),
         Effect.provide(Braintrust.fromApiKey({ apiKey: Redacted.make("deploy") })),
         Effect.provideService(RuntimeContext, {
@@ -41,9 +42,9 @@ test.effect(
           env,
           set: (key, value) =>
             Effect.sync(() => {
-              if (!Output.isNamedExpr(value) || !Output.isLiteralExpr(value.expr))
-                throw new Error("Expected named literal");
-              env[key] = value.expr.value;
+              const literal = Output.isNamedExpr(value) ? value.expr : value;
+              if (!Output.isLiteralExpr(literal)) throw new Error("Expected a literal");
+              env[key] = literal.value;
               return key;
             }),
           get: <A>(key: string) => Effect.succeed(env[key] as A | undefined),
@@ -62,6 +63,7 @@ test.effect(
   () =>
     Effect.gen(function* () {
       const exit = yield* Braintrust.BraintrustBindings.bindBraintrust.pipe(
+        Effect.flatten,
         Effect.provide(
           Braintrust.runtimeCredentials({
             apiKey: Redacted.make("key"),
@@ -81,6 +83,7 @@ test.effect(
   () =>
     Effect.gen(function* () {
       const exit = yield* Braintrust.BraintrustBindings.bindBraintrust.pipe(
+        Effect.flatten,
         Effect.provide(Braintrust.fromApiKey({ apiKey: Redacted.make("deploy") })),
         Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({})),
         Effect.exit,

@@ -30,8 +30,9 @@ export const Embeddings = Binding.Service<Embeddings>("Braintrust.Proxy.Embeddin
 export const EmbeddingsHttp = Layer.effect(
   Embeddings,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* () {
+      const auth = yield* bind;
       return (request: Proxy.ProxyEmbeddingsRequest) =>
         auth.authorize(Proxy.proxyEmbeddings(request));
     });

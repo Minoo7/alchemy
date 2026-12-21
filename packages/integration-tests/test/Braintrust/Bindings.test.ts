@@ -157,7 +157,15 @@ test.provider(
 
         expect(yield* call("/experiment/insert")).toEqual({ row_ids: ["worker-experiment-row"] });
         expect(yield* call("/experiment/feedback")).toEqual({ status: "success" });
-        const expRows = yield* call<Experiments.FetchExperimentEventsResponse>("/experiment/fetch");
+        const expRows = yield* call<Experiments.FetchExperimentEventsResponse>(
+          "/experiment/fetch",
+        ).pipe(
+          Effect.repeat({
+            until: ({ events }) => events.some((event) => event.id === "worker-experiment-row"),
+            schedule: Schedule.spaced("1 second"),
+            times: 10,
+          }),
+        );
         expect(expRows.events).toContainEqual(
           expect.objectContaining({ id: "worker-experiment-row", output: "4" }),
         );
@@ -176,7 +184,13 @@ test.provider(
 
         expect(yield* call("/logs/insert")).toEqual({ row_ids: ["worker-log-row"] });
         expect(yield* call("/logs/feedback")).toEqual({ status: "success" });
-        const logs = yield* call<Logs.FetchProjectLogsEventsResponse>("/logs/fetch");
+        const logs = yield* call<Logs.FetchProjectLogsEventsResponse>("/logs/fetch").pipe(
+          Effect.repeat({
+            until: ({ events }) => events.some((event) => event.id === "worker-log-row"),
+            schedule: Schedule.spaced("1 second"),
+            times: 10,
+          }),
+        );
         expect(logs.events).toContainEqual(
           expect.objectContaining({ id: "worker-log-row", output: "pong" }),
         );

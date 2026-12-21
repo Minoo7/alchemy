@@ -35,8 +35,9 @@ export const Restore = Binding.Service<Restore>("Braintrust.Datasets.Restore");
 export const RestoreHttp = Layer.effect(
   Restore,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (dataset: Dataset) {
+      const auth = yield* bind;
       const datasetId = yield* dataset.id.asEffect();
       return (request: RestoreDatasetRequest) =>
         Effect.gen(function* () {

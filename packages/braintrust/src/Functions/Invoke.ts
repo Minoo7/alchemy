@@ -41,8 +41,9 @@ export const Invoke = Binding.Service<Invoke>("Braintrust.Functions.Invoke");
 export const InvokeHttp = Layer.effect(
   Invoke,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (fn: BraintrustFunction) {
+      const auth = yield* bind;
       const functionId = yield* fn.id.asEffect();
       return (request: InvokeFunctionRequest = {}) =>
         Effect.gen(function* () {

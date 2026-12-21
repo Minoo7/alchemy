@@ -30,8 +30,9 @@ export const Auto = Binding.Service<Auto>("Braintrust.Proxy.Auto");
 export const AutoHttp = Layer.effect(
   Auto,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* () {
+      const auth = yield* bind;
       return (request: Proxy.ProxyAutoRequest) => auth.authorize(Proxy.proxyAuto(request));
     });
   }),

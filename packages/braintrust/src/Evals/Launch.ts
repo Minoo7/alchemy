@@ -35,8 +35,9 @@ export const Launch = Binding.Service<Launch>("Braintrust.Evals.Launch");
 export const LaunchHttp = Layer.effect(
   Launch,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (project: Project) {
+      const auth = yield* bind;
       const projectId = yield* project.id.asEffect();
       return (request: LaunchEvalRequest) =>
         Effect.gen(function* () {

@@ -30,8 +30,9 @@ export const Completions = Binding.Service<Completions>("Braintrust.Proxy.Comple
 export const CompletionsHttp = Layer.effect(
   Completions,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* () {
+      const auth = yield* bind;
       return (request: Proxy.ProxyCompletionsRequest) =>
         auth.authorize(Proxy.proxyCompletions(request));
     });

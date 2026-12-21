@@ -38,8 +38,9 @@ export const PreviewRestore = Binding.Service<PreviewRestore>("Braintrust.Datase
 export const PreviewRestoreHttp = Layer.effect(
   PreviewRestore,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (dataset: Dataset) {
+      const auth = yield* bind;
       const datasetId = yield* dataset.id.asEffect();
       return (request: PreviewRestoreDatasetRequest) =>
         Effect.gen(function* () {

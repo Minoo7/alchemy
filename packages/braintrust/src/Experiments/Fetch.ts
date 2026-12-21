@@ -38,8 +38,9 @@ export const Fetch = Binding.Service<Fetch>("Braintrust.Experiments.Fetch");
 export const FetchHttp = Layer.effect(
   Fetch,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (experiment: Experiment) {
+      const auth = yield* bind;
       const experimentId = yield* experiment.id.asEffect();
       return (request: FetchExperimentRequest = {}) =>
         Effect.gen(function* () {

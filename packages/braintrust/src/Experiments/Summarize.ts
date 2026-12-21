@@ -38,8 +38,9 @@ export const Summarize = Binding.Service<Summarize>("Braintrust.Experiments.Summ
 export const SummarizeHttp = Layer.effect(
   Summarize,
   Effect.gen(function* () {
-    const auth = yield* bindBraintrust;
+    const bind = yield* bindBraintrust;
     return Effect.fn(function* (experiment: Experiment) {
+      const auth = yield* bind;
       const experimentId = yield* experiment.id.asEffect();
       return (request: SummarizeExperimentRequest = {}) =>
         Effect.gen(function* () {
