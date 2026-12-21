@@ -1,0 +1,43 @@
+name: Nanocode SDK
+
+on:
+  push:
+    branches: ["build/nanocode-sdk-*"]
+    paths:
+      - patches/nanocode/**
+      - .github/workflows/nanocode-sdk.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'Plana-Solutions/alchemy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: patches/nanocode
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install WASM toolchain
+        run: |
+          sudo rm -rf /opt/ghc /usr/local/.ghcup /usr/local/lib/android /usr/share/dotnet
+          rustup toolchain install 1.97.1 --profile minimal --target wasm32-unknown-unknown
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash /tmp/llvm.sh 22
+          /usr/lib/llvm-22/bin/clang --version
+      - name: Build and verify the packed SDK
+        env:
+          NANOCODE_CC: /usr/lib/llvm-22/bin/clang
+        run: patches/nanocode/build.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: nanocode-sdk
+          path: nanocode-ts.tgz
+          if-no-files-found: error
+          compression-level: 0

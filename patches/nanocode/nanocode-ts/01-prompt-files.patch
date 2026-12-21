@@ -1,0 +1,391 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 9fef2a1fc97b02f00551727af167ab283b6693be..7a625e126b6e7174d9510310075b088b24fb1115 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -3389,6 +3389,7 @@ async function create(
+     async speculate(
+       cold: Cold,
+       input: {
++        files?: Contracts.PromptFile[]
+         images?: string[]
+         instruction_revision?: number
+         prompt: string
+@@ -3399,7 +3400,8 @@ async function create(
+       const dispatch = state.options.dispatch
+       const engine = state.resumeEngine ?? state.engine
+       const resend = hostOptions.log_retained_turns
+-      if (!dispatch || !engine.resume || resend === undefined || input.images?.length) return
++      if (!dispatch || !engine.resume || resend === undefined) return
++      if (input.images?.length || input.files?.length) return
+       if (input.instruction_revision !== undefined) return
+       const started = performance.now()
+       const rendered = (() => {
+@@ -4185,6 +4187,7 @@ async function create(
+         request_id: string
+         prompt: string
+         images?: string[]
++        files?: Contracts.PromptFile[]
+         hand?: string
+         instruction_revision?: number
+         metadata: unknown
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index 41923f6c18889dd5f4bdbfbc0e04b329bb185cd3..4927dad60de184bbc4cfcc99749620cb5e4d2506 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -352,6 +352,8 @@ export type TurnView = {
+   metadata: unknown
+ }
+ 
++export type PromptFile = { file_data: string; filename?: string }
++
+ export type Submitted =
+   | { submitted: 'accepted' | 'existing' | 'conflict'; turn: TurnView }
+   | { submitted: 'too_large'; bytes: number; limit: number }
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index 53687e684a33d6a17f6a8c592f01b70348935ea8..a31c175bdfd8e88109c965415bbc55b7df898b41 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -282,7 +282,7 @@ export function create(options: create.Options): create.ReturnType {
+       const body = JSON.stringify({
+         request_id: requestId,
+         prompt: ClientTransport.prompt(prompt, { attachments }),
+-        ...(images(attachments).length ? { images: images(attachments) } : {}),
++        ...inline(attachments),
+         provider: model.provider,
+         model: model.model,
+         ...(model.thinking ? { thinking: model.thinking } : {}),
+@@ -310,8 +310,15 @@ export function create(options: create.Options): create.ReturnType {
+     }
+   }
+ 
+-  const images = (attachments: readonly ClientTransport.Attachment[]) =>
+-    attachments.filter((item) => item.type.startsWith('image/')).map((item) => item.path)
++  const inline = (attachments: readonly ClientTransport.Attachment[]) => {
++    const images = attachments
++      .filter((item) => item.type.startsWith('image/'))
++      .map((item) => item.path)
++    const files = attachments
++      .filter((item) => item.type === 'application/pdf')
++      .map((item) => item.path)
++    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
++  }
+ 
+   const failure = async (response: Response) => {
+     const body = await response.text()
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 40a887ba8330f8792843f5d130c6d9210df74191..86e341a8f160b5b787709dc0ccc4dbcae70a855a 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -830,13 +830,23 @@ export function invalidTurn(
+     return json({ error: 'subagents are disabled for this app' }, 400)
+   if (input.payer !== undefined && !options.offered.includes(input.payer as Contracts.Payer))
+     return json({ error: `payer must be one of ${options.offered.join(', ')}` }, 400)
+-  if (
+-    input.images !== undefined &&
+-    (!Array.isArray(input.images) ||
+-      input.images.length > 8 ||
+-      input.images.some((path) => typeof path !== 'string'))
+-  )
+-    return json({ error: 'images must be at most 8 workspace paths' }, 400)
++  for (const key of ['images', 'files'] as const) {
++    const paths = input[key]
++    if (
++      paths !== undefined &&
++      (!Array.isArray(paths) || paths.length > 8 || paths.some((path) => typeof path !== 'string'))
++    )
++      return json({ error: key + ' must be at most 8 workspace paths' }, 400)
++  }
++  const files = (input.files as readonly string[] | undefined)?.length ?? 0
++  const images = (input.images as readonly string[] | undefined)?.length ?? 0
++  if (files > 0 && images + files > Files.maxPromptAttachments)
++    return json(
++      {
++        error: `images and files take at most ${Files.maxPromptAttachments} workspace paths together`,
++      },
++      400,
++    )
+   return undefined
+ }
+ 
+@@ -1690,6 +1700,24 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     })
+   }
+ 
++  async function promptMedia(
++    input: Record<string, unknown>,
++    descriptor: App.SessionDescriptor,
++    fs: () => SqlFileSystem.SqlFileSystem,
++  ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
++    const paths = [input.images, input.files].flatMap((list) => (Array.isArray(list) ? list : []))
++    if (
++      app.workspace === false ||
++      paths.length === 0 ||
++      (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
++    )
++      return {}
++    const { images, files } = await Files.promptMedia(fs(), paths, {
++      root: app.workspace?.cwd ?? '/workspace',
++    })
++    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
++  }
++
+   async function buildShell(
+     sql: Contracts.SqlHost,
+     scope: string,
+@@ -2979,23 +3007,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         await runtime.setThinking(parsed.thinking as Contracts.Thinking)
+         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
+       }
+-      const images =
+-        app.workspace === false ||
+-        !Array.isArray(parsed.images) ||
+-        parsed.images.length === 0 ||
+-        !parsed.images.every((path): path is string => typeof path === 'string') ||
+-        (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
+-          ? []
+-          : await Files.promptImages(
+-              workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
+-              parsed.images,
+-              {
+-                root: app.workspace?.cwd ?? '/workspace',
+-              },
+-            )
++      const media = await promptMedia(parsed, ref.descriptor, () =>
++        workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
++      )
+       await runtime.submit(scope, {
+         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
+-        ...(images.length ? { images } : {}),
++        ...media,
+         ...(Number.isSafeInteger(parsed.instruction_revision)
+           ? { instruction_revision: parsed.instruction_revision as number }
+           : {}),
+@@ -4222,20 +4239,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             }
+           }
+         }
+-        const images =
+-          app.workspace === false ||
+-          !Array.isArray(input.images) ||
+-          input.images.length === 0 ||
+-          (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+-            ? []
+-            : await Files.promptImages(
+-                workspaceFs(session.remoteSql, scope, descriptor, env),
+-                input.images,
+-                { root: app.workspace?.cwd ?? '/workspace' },
+-              )
++        const media = await promptMedia(input, descriptor, () =>
++          workspaceFs(session.remoteSql, scope, descriptor, env),
++        )
+         const submitted = await session.runtime.submit(scope, {
+           ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+-          ...(images.length ? { images } : {}),
++          ...media,
+           ...(Number.isSafeInteger(input.instruction_revision)
+             ? { instruction_revision: input.instruction_revision as number }
+             : {}),
+@@ -4433,21 +4442,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                 },
+               }
+ 
+-            const images =
+-              app.workspace === false ||
+-              !Array.isArray(input.images) ||
+-              input.images.length === 0 ||
+-              (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+-                ? []
+-                : await Files.promptImages(
+-                    workspaceFs(session.remoteSql, scope, descriptor, env),
+-                    input.images,
+-                    { root: app.workspace?.cwd ?? '/workspace' },
+-                  )
++            const media = await promptMedia(input, descriptor, () =>
++              workspaceFs(session.remoteSql, scope, descriptor, env),
++            )
+ 
+             const submitted = await session.runtime.submit(scope, {
+               ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+-              ...(images.length ? { images } : {}),
++              ...media,
+               ...(Number.isSafeInteger(input.instruction_revision)
+                 ? { instruction_revision: input.instruction_revision as number }
+                 : {}),
+@@ -4670,21 +4671,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+                   ),
+                 }
+ 
+-              const images =
+-                app.workspace === false ||
+-                !Array.isArray(input.images) ||
+-                input.images.length === 0 ||
+-                (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+-                  ? []
+-                  : await Files.promptImages(
+-                      workspaceFs(session.remoteSql, scope, descriptor, env),
+-                      input.images,
+-                      { root: app.workspace?.cwd ?? '/workspace' },
+-                    )
++              const media = await promptMedia(input, descriptor, () =>
++                workspaceFs(session.remoteSql, scope, descriptor, env),
++              )
+ 
+               const submitted = await session.runtime.submit(scope, {
+                 ...(input.hand === undefined ? {} : { hand: input.hand as string }),
+-                ...(images.length ? { images } : {}),
++                ...media,
+                 ...(Number.isSafeInteger(input.instruction_revision)
+                   ? { instruction_revision: input.instruction_revision as number }
+                   : {}),
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index e5b9ca8e4b55862309c5a695ea821ad68056f287..c9c4024b312fb11e67c864c1f75c3337eeb90b31 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -1,4 +1,5 @@
+ import type { FileKind, FileSystem } from '../bash/FileSystem.ts'
++import type { PromptFile } from '../Contracts.ts'
+ 
+ export const workspace = '/workspace'
+ 
+@@ -10,7 +11,7 @@ export const maxResponseBytes = 8 * 1024 * 1024
+ 
+ export const maxUploads = 64
+ 
+-export const maxPromptImages = 4
++export const maxPromptAttachments = 4
+ 
+ export const promptImageTypes: ReadonlySet<string> = new Set([
+   'image/png',
+@@ -19,6 +20,8 @@ export const promptImageTypes: ReadonlySet<string> = new Set([
+   'image/webp',
+ ])
+ 
++export const promptFileTypes: ReadonlySet<string> = new Set(['application/pdf'])
++
+ export type Attachment = { name: string; path: string; type: string; size: number }
+ 
+ export type Options = { root?: string; maxBytes?: number }
+@@ -205,22 +208,27 @@ export function dataUrl(bytes: Uint8Array, type = sniff(bytes)): string {
+   return 'data:' + type + ';base64,' + base64(bytes)
+ }
+ 
+-export async function promptImages(
++export type PromptMedia = { images: string[]; files: PromptFile[] }
++
++export async function promptMedia(
+   fs: FileSystem,
+   paths: unknown,
+   options: Options & { max?: number } = {},
+-): Promise<string[]> {
+-  if (!Array.isArray(paths)) return []
+-  const images: string[] = []
++): Promise<PromptMedia> {
++  const media: PromptMedia = { images: [], files: [] }
++  if (!Array.isArray(paths)) return media
+   for (const raw of paths) {
+-    if (images.length >= (options.max ?? maxPromptImages)) break
+     if (typeof raw !== 'string') continue
+     const path = resolve(raw, options.root)
+     const stat = path ? await fs.stat(path).catch(() => null) : null
+     if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes)) continue
+     const bytes = await fs.read(path)
+     const type = sniff(bytes)
+-    if (promptImageTypes.has(type)) images.push(dataUrl(bytes, type))
++    if (promptImageTypes.has(type)) {
++      if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
++        media.images.push(dataUrl(bytes, type))
++    } else if (promptFileTypes.has(type))
++      media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+   }
+-  return images
++  return media
+ }
+diff --git a/src/vercel/Harness.ts b/src/vercel/Harness.ts
+index d76edbd5addc3ab11cb6cae2aa25368c6c683cda..9fbbe90a159a57f803ec64ea87211b59dccb63c3 100644
+--- a/src/vercel/Harness.ts
++++ b/src/vercel/Harness.ts
+@@ -1754,7 +1754,11 @@ async function place(
+   for (const file of attached.files) {
+     if (workspace) await Files.write(workspace, file.path, file.bytes)
+     const type = Files.sniff(file.bytes)
+-    if (seesImages && Files.promptImageTypes.has(type) && images.length < Files.maxPromptImages)
++    if (
++      seesImages &&
++      Files.promptImageTypes.has(type) &&
++      images.length < Files.maxPromptAttachments
++    )
+       images.push(Files.dataUrl(file.bytes, type))
+   }
+   const submitted = await runtime.submit(scope, {
+diff --git a/src/wasm.rs b/src/wasm.rs
+index ce7e48ebd5a2cb35e2d831601d84382b74f3ccf6..53ad6218a0bb02f76ae338c354cfbf63ffa03c14 100644
+--- a/src/wasm.rs
++++ b/src/wasm.rs
+@@ -2642,17 +2642,23 @@ impl Session {
+ fn submitted_prompt(
+     prompt: String,
+     images: Vec<String>,
++    files: Vec<PromptFile>,
+     instruction_revision: Option<u64>,
+ ) -> Prompt {
+-    let prompt = if images.is_empty() {
++    let prompt = if images.is_empty() && files.is_empty() {
+         Prompt::from(prompt)
+     } else {
+-        Prompt::content(std::iter::once(UserInput::Text { text: prompt }).chain(
+-            images.into_iter().map(|image_url| UserInput::Image {
+-                image_url,
+-                detail: None,
+-            }),
+-        ))
++        Prompt::content(
++            std::iter::once(UserInput::Text { text: prompt })
++                .chain(images.into_iter().map(|image_url| UserInput::Image {
++                    image_url,
++                    detail: None,
++                }))
++                .chain(files.into_iter().map(|file| UserInput::File {
++                    file_data: file.file_data,
++                    filename: file.filename,
++                })),
++        )
+     };
+     match instruction_revision {
+         Some(revision) => prompt.with_instruction_revision(revision),
+@@ -3035,12 +3041,22 @@ struct SubmitArgs {
+     #[serde(default)]
+     images: Vec<String>,
+     #[serde(default)]
++    files: Vec<PromptFile>,
++    #[serde(default)]
+     hand: Option<String>,
+     #[serde(default)]
+     instruction_revision: Option<u64>,
+     metadata: Box<RawValue>,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct PromptFile {
++    file_data: String,
++    #[serde(default)]
++    filename: Option<String>,
++}
++
+ #[derive(Deserialize)]
+ struct DriveArgs {
+     #[serde(default)]
+@@ -3175,7 +3191,12 @@ fn dispatch_bytes(bytes: &[u8]) -> Dispatch {
+             Ok(args) => pending_raw(async move {
+                 let submission = Submission {
+                     request_id: args.request_id,
+-                    prompt: submitted_prompt(args.prompt, args.images, args.instruction_revision),
++                    prompt: submitted_prompt(
++                        args.prompt,
++                        args.images,
++                        args.files,
++                        args.instruction_revision,
++                    ),
+                     hand: args.hand,
+                     metadata: args.metadata,
+                 };

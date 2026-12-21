@@ -1,0 +1,1513 @@
+diff --git a/bin/nanocode-sim/cfo.sh b/bin/nanocode-sim/cfo.sh
+index 69e57e53eb2c98bdea31592635c0d019389edd92..396ab84b412e41f066318da125c0745ad53c193b 100755
+--- a/bin/nanocode-sim/cfo.sh
++++ b/bin/nanocode-sim/cfo.sh
+@@ -936,12 +936,14 @@ default_table='
+ 1 canary_audit_parity_assistant_text_keeps_stale canary:8 --scenario audit_parity --mutation assistant_text_keeps_stale
+ 1 canary_audit_parity_assistant_text_ignores_run_start canary:8 --scenario audit_parity --mutation assistant_text_ignores_run_start
+ 4 prompt_cache pass --scenario prompt_cache
++2 prompt_cache_codex_input_files pass --scenario prompt_cache --codex-input-files
+ 1 prompt_cache_twice pass --scenario prompt_cache --twice
+ 1 canary_prompt_cache_gates_compaction_context_notice_dropped canary:8 --scenario prompt_cache --mutation gates_compaction_context_notice_dropped
+ 1 canary_prompt_cache_gatelog_reply_cancel_loses_thinking canary:8 --scenario prompt_cache --mutation gatelog_reply_cancel_loses_thinking
+ 1 canary_prompt_cache_tool_host_nested_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_nested_tools_unsorted
+ 1 canary_prompt_cache_tool_host_direct_tools_unsorted canary:8 --scenario prompt_cache --mutation tool_host_direct_tools_unsorted
+ 1 canary_prompt_cache_tool_host_code_mode_pins_skipped canary:8 --scenario prompt_cache --mutation tool_host_code_mode_pins_skipped
++1 canary_prompt_cache_tool_host_prompt_file_omitted canary:8 --scenario prompt_cache --codex-input-files --mutation tool_host_prompt_file_omitted
+ 1 canary_prompt_cache_code_mode_exec_desc_platform_drift canary:8 --scenario prompt_cache --mutation code_mode_exec_desc_platform_drift
+ 1 canary_prompt_cache_code_mode_replay_wall_time_resets canary:8 --scenario prompt_cache --mutation code_mode_replay_wall_time_resets
+ 1 canary_prompt_cache_subagents_id_before_preamble canary:8 --scenario prompt_cache --mutation subagents_id_before_preamble
+@@ -974,6 +976,11 @@ default_table='
+ 1 canary_prompt_cache_codex_anthropic_single_message_breakpoint canary:8 --scenario prompt_cache --mutation codex_anthropic_single_message_breakpoint
+ 1 canary_prompt_cache_codex_child_inherits_parent_session_cache_key canary:8 --scenario prompt_cache --mutation codex_child_inherits_parent_session_cache_key
+ 1 canary_prompt_cache_codex_stored_ws_renewal_drops_continuation canary:8 --scenario prompt_cache --mutation codex_stored_ws_renewal_drops_continuation
++1 canary_prompt_cache_codex_tool_file_omitted canary:8 --scenario prompt_cache --codex-input-files --mutation codex_tool_file_omitted
++1 canary_prompt_cache_codex_input_file_ungated canary:8 --scenario prompt_cache --mutation codex_input_file_ungated
++1 canary_prompt_cache_codex_anthropic_file_dropped canary:8 --scenario prompt_cache --mutation codex_anthropic_file_dropped
++1 canary_prompt_cache_codex_file_estimated_by_length canary:8 --scenario prompt_cache --mutation codex_file_estimated_by_length
++1 canary_prompt_cache_codex_retained_file_uncharged canary:8 --scenario prompt_cache --mutation codex_retained_file_uncharged
+ 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
+ 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
+ 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
+diff --git a/bin/nanocode-sim/formats.txt b/bin/nanocode-sim/formats.txt
+index 9e703baea917b9d4a076a69bc6160a3026ed890f..9c84ce37d59fdbcdc00d41acfa0582d7d501e2e9 100644
+--- a/bin/nanocode-sim/formats.txt
++++ b/bin/nanocode-sim/formats.txt
+@@ -44,6 +44,7 @@ gatelog_cells 2 read build-37c503f
+ gatelog_cells 3 unreleased
+ context_notice 1 unreleased
+ run_config 1 unreleased
++codex_input_file 1 unreleased
+ gate_wakes 1 unreleased
+ gate_holds 1 unreleased
+ session_checkpoint nanocode-session-checkpoint/1 read build-de300ce deployed 2026-11-28
+@@ -67,5 +68,6 @@ default session_checkpoint nanocode-session-checkpoint/1
+ default antigravity_state antigravity.v2
+ default context_notice unwritten
+ default run_config unwritten
++default codex_input_file unwritten
+ default gate_wakes unwritten
+ default gate_holds unwritten
+diff --git a/bin/nanocode-sim/src/main.rs b/bin/nanocode-sim/src/main.rs
+index 05797a8e41c1ec087e29b8ebb568bfe124d34150..3224aae981985e98c75980e009d1d02b448d97a5 100644
+--- a/bin/nanocode-sim/src/main.rs
++++ b/bin/nanocode-sim/src/main.rs
+@@ -582,6 +582,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
+             "--small-loose-blocks" => nanocode::claude::sim::small_loose_blocks(true),
+             "--delta-gates" => nanocode_gatelog::sim::release_gate_deltas(true),
+             "--codex-turns" => nanocode_gatelog::sim::release_codex_turns(true),
++            "--codex-input-files" => nanocode_backend_codex::sim::release_input_files(true),
+             "--seed-lines" => seed_lines = true,
+             "--jobs" => jobs = rest.next()?.parse().ok().filter(|&jobs| jobs > 0)?,
+             "--trace-dir" => live::trace_to(rest.next()?),
+diff --git a/bin/nanocode-sim/src/prompt_cache/antigravity.rs b/bin/nanocode-sim/src/prompt_cache/antigravity.rs
+index a14dbac2e9e5f8fd9f86d583abae939442369e33..fc5bfc0429eceb54f26b98659d12ec37c8b4db74 100644
+--- a/bin/nanocode-sim/src/prompt_cache/antigravity.rs
++++ b/bin/nanocode-sim/src/prompt_cache/antigravity.rs
+@@ -125,7 +125,10 @@ impl Tool for PdfTool {
+                 ToolOutputContent::InputText {
+                     text: format!("pdf-{n}"),
+                 },
+-                ToolOutputContent::InputFile { file_data },
++                ToolOutputContent::InputFile {
++                    file_data,
++                    filename: None,
++                },
+             ]);
+             Ok(output)
+         })
+diff --git a/bin/nanocode-sim/src/prompt_cache/codex.rs b/bin/nanocode-sim/src/prompt_cache/codex.rs
+index 8a08058a37fa3cc90d98eace7b2c7badd89f45bd..7d9474746b87dcb9e371b0729c274edbcfc21bab 100644
+--- a/bin/nanocode-sim/src/prompt_cache/codex.rs
++++ b/bin/nanocode-sim/src/prompt_cache/codex.rs
+@@ -1,6 +1,8 @@
+ use std::{
+     collections::VecDeque,
++    future::Future,
+     path::PathBuf,
++    pin::Pin,
+     sync::{
+         Arc,
+         atomic::{AtomicBool, AtomicUsize, Ordering},
+@@ -38,6 +40,11 @@ use nanocode_durability::{
+ use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
+ use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
+ use nanocode_sync::Slot;
++use nanocode_tool_runtime::{
++    Tool, ToolContext, ToolInput, ToolOutput, ToolResult,
++    contract::{ToolOutputBody, ToolOutputContent},
++};
++use nanocode_types_core::{Prompt, UserInput};
+ use serde_json::{Map, Value, json, value::RawValue};
+ 
+ use crate::{
+@@ -70,6 +77,9 @@ pub fn run(
+     check_anthropic_single_message_breakpoint(seed, digest, stats)?;
+     check_child_inherits_parent_session_cache_key(seed, digest, stats)?;
+     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
++    check_pdf_input_file(seed, digest, stats)?;
++    check_anthropic_pdf_document(seed, digest, stats)?;
++    check_pdf_compaction_budget(seed, digest, stats)?;
+     Ok(())
+ }
+ 
+@@ -207,6 +217,11 @@ enum HttpPlan {
+         tool_name: String,
+         input: String,
+     },
++    ResponsesFunctionCall {
++        response_id: String,
++        call_id: String,
++        tool_name: String,
++    },
+     ChatText {
+         id: String,
+         text: String,
+@@ -514,6 +529,20 @@ impl HostTransport for ArcSimWire {
+                     });
+                     responses_sse(&response_id, item)
+                 }
++                Some(HttpPlan::ResponsesFunctionCall {
++                    response_id,
++                    call_id,
++                    tool_name,
++                }) => {
++                    let item = json!({
++                        "type": "function_call",
++                        "id": format!("fc_{call_id}"),
++                        "call_id": call_id,
++                        "name": tool_name,
++                        "arguments": "{}"
++                    });
++                    responses_sse(&response_id, item)
++                }
+                 Some(HttpPlan::ChatText { id, text }) => chat_sse(&id, &text),
+                 Some(HttpPlan::ChatCompaction { id, summary }) => json!({
+                     "id": id,
+@@ -2400,3 +2429,384 @@ fn check_prompt_cache_ttl_dropped(
+     stats.cache_hits += 1;
+     Ok(())
+ }
++
++struct PdfTool {
++    file_data: String,
++}
++
++impl Tool for PdfTool {
++    fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
++        nanocode_tool_runtime::ToolDefinition::function(
++            "fetch_pdf",
++            "Return a PDF document",
++            json!({ "type": "object", "properties": {} }),
++        )
++    }
++
++    fn execute<'life0, 'life1, 'async_trait>(
++        &'life0 self,
++        _input: ToolInput,
++        _context: ToolContext<'life1>,
++    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
++    where
++        'life0: 'async_trait,
++        'life1: 'async_trait,
++        Self: 'async_trait,
++    {
++        let file_data = self.file_data.clone();
++        Box::pin(async move {
++            let mut output = ToolOutput::text("");
++            output.output = ToolOutputBody::Content(vec![
++                ToolOutputContent::InputText {
++                    text: "fetched".to_owned(),
++                },
++                ToolOutputContent::InputFile {
++                    file_data,
++                    filename: Some("tool.pdf".to_owned()),
++                },
++            ]);
++            Ok(output)
++        })
++    }
++}
++
++fn has_input_file(parts: Option<&Value>, file_data: &str, filename: &str) -> bool {
++    parts.and_then(Value::as_array).is_some_and(|parts| {
++        parts.iter().any(|part| {
++            part.get("type").and_then(Value::as_str) == Some("input_file")
++                && part.get("file_data").and_then(Value::as_str) == Some(file_data)
++                && part.get("filename").and_then(Value::as_str) == Some(filename)
++        })
++    })
++}
++
++fn has_text(parts: Option<&Value>, text: &str) -> bool {
++    parts.and_then(Value::as_array).is_some_and(|parts| {
++        parts
++            .iter()
++            .any(|part| part.get("text").and_then(Value::as_str) == Some(text))
++    })
++}
++
++fn input_items(request: &RecordedHttpRequest) -> &[Value] {
++    request
++        .json
++        .get("input")
++        .and_then(Value::as_array)
++        .map_or(&[], Vec::as_slice)
++}
++
++fn check_pdf_input_file(
++    seed: u64,
++    digest: &mut u64,
++    stats: &mut PromptCacheStats,
++) -> Result<(), String> {
++    let mut rng = Rng::derive(seed, "codex-check-pdf");
++    let clock = Clock::new();
++    let state_id = format!("codex-pdf-{seed}-{:x}", rng.draw());
++    let prompt_pdf = format!("data:application/pdf;base64,JVBERi0x{:x}", rng.draw());
++    let tool_pdf = format!("data:application/pdf;base64,JVBERi0y{:x}", rng.draw());
++    let call_id = format!("call_pdf_{seed}");
++
++    let wire = SimWire::new(Arc::clone(&clock));
++    wire.push_http(HttpPlan::ResponsesFunctionCall {
++        response_id: format!("resp_pdf1_{seed}"),
++        call_id: call_id.clone(),
++        tool_name: "fetch_pdf".to_owned(),
++    });
++    wire.push_http(HttpPlan::ResponsesText {
++        response_id: format!("resp_pdf2_{seed}"),
++        text: "pdf-done".to_owned(),
++    });
++
++    let wire_run = Arc::clone(&wire);
++    let prompt = Prompt::content([
++        UserInput::Text {
++            text: "read both documents".to_owned(),
++        },
++        UserInput::File {
++            file_data: prompt_pdf.clone(),
++            filename: Some("prompt.pdf".to_owned()),
++        },
++    ]);
++    let tool_data = tool_pdf.clone();
++    run_to_completion(seed ^ 0xbdf1, &clock, async move {
++        let env = SimGateEnv::new(&state_id)?;
++        let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
++        let durable = env.open_durable(&state_id).await?;
++        let tools = Tools::builder()
++            .without_defaults()
++            .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
++            .tool(PdfTool {
++                file_data: tool_data,
++            })
++            .build()
++            .map_err(|err| format!("pdf tools build: {err}"))?;
++        let (agent, _events) = openai
++            .into_builder()
++            .workspace(sim_workspace())
++            .tools(tools)
++            .durability(durable)
++            .await
++            .map_err(|err| format!("pdf durability: {err}"))?
++            .build()
++            .map_err(|err| format!("pdf agent build: {err}"))?;
++        let turn = agent
++            .prompt(PromptRequest::new(prompt).request_id("pdf-t1"))
++            .await
++            .map_err(|err| format!("prompt pdf-t1: {err}"))?;
++        turn.result()
++            .await
++            .map_err(|err| format!("turn pdf-t1 result: {err}"))?;
++        Ok(())
++    })?;
++
++    let reqs = wire.http_requests();
++    let [first, second] = reqs.as_slice() else {
++        return Err(format!(
++            "check pdf: expected 2 HTTP requests, got {}",
++            reqs.len()
++        ));
++    };
++    if !nanocode_backend_codex::sim::input_files_released() {
++        let ungated = [first, second]
++            .iter()
++            .any(|request| request.body.contains("\"input_file\""));
++        let prompt_notice = input_items(first).iter().any(|item| {
++            item.get("role").and_then(Value::as_str) == Some("user")
++                && has_text(
++                    item.get("content"),
++                    "Codex does not support inline document input yet; document prompt.pdf was not sent to the model.",
++                )
++        });
++        let output_notice = input_items(second).iter().any(|item| {
++            item.get("type").and_then(Value::as_str) == Some("function_call_output")
++                && has_text(
++                    item.get("output"),
++                    "[document omitted: Codex function call outputs carry text and images]",
++                )
++        });
++        if ungated || !prompt_notice || !output_notice {
++            return Err(format!(
++                "check pdf (codex_input_file_ungated): codex_input_file is unreleased, so history must keep the file notices: {} {}",
++                first.body, second.body
++            ));
++        }
++        feed_bytes(digest, first.body.as_bytes());
++        feed_bytes(digest, second.body.as_bytes());
++        stats.codex_checks += 1;
++        return Ok(());
++    }
++    let prompt_sent = input_items(first).iter().any(|item| {
++        item.get("role").and_then(Value::as_str) == Some("user")
++            && has_input_file(item.get("content"), &prompt_pdf, "prompt.pdf")
++    });
++    if !prompt_sent {
++        return Err(format!(
++            "check pdf (tool_host_prompt_file_omitted): prompt PDF missing as input_file: {}",
++            first.body
++        ));
++    }
++    let output_sent = input_items(second).iter().any(|item| {
++        item.get("type").and_then(Value::as_str) == Some("function_call_output")
++            && item.get("call_id").and_then(Value::as_str) == Some(call_id.as_str())
++            && has_input_file(item.get("output"), &tool_pdf, "tool.pdf")
++    });
++    if !output_sent {
++        return Err(format!(
++            "check pdf (codex_tool_file_omitted): tool PDF missing from function_call_output: {}",
++            second.body
++        ));
++    }
++    feed_bytes(digest, first.body.as_bytes());
++    feed_bytes(digest, second.body.as_bytes());
++    stats.codex_checks += 1;
++    Ok(())
++}
++
++fn sim_pdf(pages: usize, padding: usize, rng: &mut Rng) -> String {
++    let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec();
++    pdf.extend_from_slice(format!("2 0 obj << /Type /Pages /Count {pages} >> endobj\n").as_bytes());
++    for page in 0..pages {
++        pdf.extend_from_slice(
++            format!(
++                "{} 0 obj << /Type /Page /Parent 2 0 R >> endobj\n",
++                page + 3
++            )
++            .as_bytes(),
++        );
++    }
++    pdf.extend_from_slice(b"stream\n");
++    while pdf.len() < padding {
++        pdf.extend_from_slice(&rng.draw().to_le_bytes());
++    }
++    pdf.extend_from_slice(b"\nendstream\n%%EOF\n");
++    format!(
++        "data:application/pdf;base64,{}",
++        nanocode_sys::base64::STANDARD.encode(&pdf)
++    )
++}
++
++fn check_anthropic_pdf_document(
++    seed: u64,
++    digest: &mut u64,
++    stats: &mut PromptCacheStats,
++) -> Result<(), String> {
++    let mut rng = Rng::derive(seed, "codex-check-anthropic-pdf");
++    let prompt_data = format!("JVBERi0x{:x}", rng.draw());
++    let tool_data = format!("JVBERi0y{:x}", rng.draw());
++    let body = json!({
++        "model": "claude-opus-5-5",
++        "instructions": "Anthropic PDF translation",
++        "max_output_tokens": 1024,
++        "input": [
++            {
++                "type": "message",
++                "role": "user",
++                "content": [
++                    { "type": "input_text", "text": "read both documents" },
++                    {
++                        "type": "input_file",
++                        "file_data": format!("data:application/pdf;base64,{prompt_data}"),
++                        "filename": "prompt.pdf"
++                    }
++                ]
++            },
++            {
++                "type": "function_call",
++                "call_id": "call_pdf",
++                "name": "fetch_pdf",
++                "arguments": "{}"
++            },
++            {
++                "type": "function_call_output",
++                "call_id": "call_pdf",
++                "output": [
++                    {
++                        "type": "input_file",
++                        "file_data": format!("data:application/pdf;base64,{tool_data}"),
++                        "filename": "tool.pdf"
++                    }
++                ]
++            }
++        ]
++    });
++    let (translated, _custom, _names) =
++        codex_anthropic::translate_request(&body.to_string(), false)
++            .map_err(|err| format!("anthropic pdf translate_request: {err}"))?;
++    let document = |data: &str, title: &str| {
++        json!({
++            "type": "document",
++            "source": { "type": "base64", "media_type": "application/pdf", "data": data },
++            "title": title,
++        })
++    };
++    let parsed: Value = serde_json::from_str(&translated)
++        .map_err(|err| format!("parse translated Anthropic pdf request: {err}"))?;
++    let blocks = parsed["messages"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .flat_map(|message| message["content"].as_array().into_iter().flatten())
++        .flat_map(|block| {
++            std::iter::once(block).chain(block["content"].as_array().into_iter().flatten())
++        })
++        .map(|block| {
++            let mut block = block.clone();
++            if let Some(block) = block.as_object_mut() {
++                block.remove("cache_control");
++            }
++            block
++        })
++        .collect::<Vec<_>>();
++    if !blocks.contains(&document(&prompt_data, "prompt.pdf"))
++        || !blocks.contains(&document(&tool_data, "tool.pdf"))
++    {
++        return Err(format!(
++            "check anthropic pdf (codex_anthropic_file_dropped): expected both PDFs as document blocks: {translated}"
++        ));
++    }
++    feed_bytes(digest, translated.as_bytes());
++    stats.codex_checks += 1;
++    Ok(())
++}
++
++fn check_pdf_compaction_budget(
++    seed: u64,
++    digest: &mut u64,
++    stats: &mut PromptCacheStats,
++) -> Result<(), String> {
++    use nanocode_backend_codex::client::session::estimate_item_tokens;
++
++    let mut rng = Rng::derive(seed, "codex-check-pdf-compaction");
++    let scanned = sim_pdf(1, 2 << 20, &mut rng);
++    let item = ResponseItem::message(
++        MessageRole::User,
++        [ContentItem::InputFile {
++            file_data: scanned.as_str().into(),
++            filename: Some("scan.pdf".into()),
++        }],
++    );
++    let tokens = estimate_item_tokens(&item);
++    let by_length = u64::try_from(scanned.len() / 4).unwrap_or(u64::MAX);
++    if tokens.saturating_mul(10) > by_length {
++        return Err(format!(
++            "check pdf estimate (codex_file_estimated_by_length): a one-page {} byte PDF estimated {tokens} tokens",
++            scanned.len()
++        ));
++    }
++    let long = sim_pdf(40, 64 << 10, &mut rng);
++    let text = format!("summarize the attached report {:x}", rng.draw());
++    let compaction = ResponseItem::Compaction {
++        id: None,
++        encrypted_content: format!("enc_pdf_{seed}").into(),
++        created_by: None,
++        internal_chat_message_metadata_passthrough: None,
++    };
++    for image in [false, true] {
++        let mut content = vec![ContentItem::input_text(text.as_str())];
++        if image {
++            content.push(ContentItem::input_image(
++                "data:image/png;base64,iVBORw0KGgo=",
++            ));
++        }
++        content.push(ContentItem::InputFile {
++            file_data: long.as_str().into(),
++            filename: Some("report.pdf".into()),
++        });
++        let history = [
++            ResponseItem::message(MessageRole::User, content),
++            ResponseItem::message(MessageRole::User, [ContentItem::input_text("and this one")]),
++            item.clone(),
++        ];
++        let installed = nanocode_backend_codex::client::__private::compaction::install_history(
++            &history,
++            &[],
++            compaction.clone(),
++        );
++        let files = installed
++            .iter()
++            .filter_map(|item| match item {
++                ResponseItem::Message { content, .. } => Some(content),
++                _ => None,
++            })
++            .flatten()
++            .filter_map(|part| match part {
++                ContentItem::InputFile { filename, .. } => filename.as_deref(),
++                _ => None,
++            })
++            .collect::<Vec<_>>();
++        let kept_text = installed.iter().any(|item| {
++            matches!(item, ResponseItem::Message { content, .. }
++                if content.iter().any(|part| matches!(part, ContentItem::InputText { text: kept } if kept.as_ref() == text)))
++        });
++        if files != ["scan.pdf"] || !kept_text {
++            return Err(format!(
++                "check pdf compaction (codex_retained_file_uncharged): a 40-page PDF must not fit the retained budget while a one-page PDF does (image={image}): kept {files:?}, text kept {kept_text}"
++            ));
++        }
++    }
++    feed_bytes(digest, long.as_bytes());
++    stats.codex_checks += 1;
++    Ok(())
++}
+diff --git a/bin/nanocode-sim/src/prompt_cache/mod.rs b/bin/nanocode-sim/src/prompt_cache/mod.rs
+index be808eef06140a6a54c6838073ca314e4c1ec137..633b9793610d1aee8b38fc2c298362e9172ba889 100644
+--- a/bin/nanocode-sim/src/prompt_cache/mod.rs
++++ b/bin/nanocode-sim/src/prompt_cache/mod.rs
+@@ -17,6 +17,7 @@ pub enum PromptCacheMutation {
+     ToolHostNestedToolsUnsorted,
+     ToolHostDirectToolsUnsorted,
+     ToolHostCodeModePinsSkipped,
++    ToolHostPromptFileOmitted,
+     CodeModeExecDescPlatformDrift,
+     CodeModeReplayWallTimeResets,
+     SubagentsIdBeforePreamble,
+@@ -51,6 +52,11 @@ pub enum PromptCacheMutation {
+     CodexAnthropicSingleMessageBreakpoint,
+     CodexChildInheritsParentSessionCacheKey,
+     CodexStoredWsRenewalDropsContinuation,
++    CodexToolFileOmitted,
++    CodexInputFileUngated,
++    CodexAnthropicFileDropped,
++    CodexFileEstimatedByLength,
++    CodexRetainedFileUncharged,
+     AgyResumeRebuildsPrefix,
+     AgyForkPrefixDiverges,
+     AgySubscriptionSessionConstant,
+@@ -83,6 +89,7 @@ impl PromptCacheMutation {
+         Self::ToolHostNestedToolsUnsorted,
+         Self::ToolHostDirectToolsUnsorted,
+         Self::ToolHostCodeModePinsSkipped,
++        Self::ToolHostPromptFileOmitted,
+         Self::CodeModeExecDescPlatformDrift,
+         Self::CodeModeReplayWallTimeResets,
+         Self::SubagentsIdBeforePreamble,
+@@ -117,6 +124,11 @@ impl PromptCacheMutation {
+         Self::CodexAnthropicSingleMessageBreakpoint,
+         Self::CodexChildInheritsParentSessionCacheKey,
+         Self::CodexStoredWsRenewalDropsContinuation,
++        Self::CodexToolFileOmitted,
++        Self::CodexInputFileUngated,
++        Self::CodexAnthropicFileDropped,
++        Self::CodexFileEstimatedByLength,
++        Self::CodexRetainedFileUncharged,
+         Self::AgyResumeRebuildsPrefix,
+         Self::AgyForkPrefixDiverges,
+         Self::AgySubscriptionSessionConstant,
+@@ -157,6 +169,7 @@ impl PromptCacheMutation {
+             Self::ToolHostNestedToolsUnsorted => "tool_host_nested_tools_unsorted",
+             Self::ToolHostDirectToolsUnsorted => "tool_host_direct_tools_unsorted",
+             Self::ToolHostCodeModePinsSkipped => "tool_host_code_mode_pins_skipped",
++            Self::ToolHostPromptFileOmitted => "tool_host_prompt_file_omitted",
+             Self::CodeModeExecDescPlatformDrift => "code_mode_exec_desc_platform_drift",
+             Self::CodeModeReplayWallTimeResets => "code_mode_replay_wall_time_resets",
+             Self::SubagentsIdBeforePreamble => "subagents_id_before_preamble",
+@@ -205,6 +218,11 @@ impl PromptCacheMutation {
+             Self::CodexStoredWsRenewalDropsContinuation => {
+                 "codex_stored_ws_renewal_drops_continuation"
+             }
++            Self::CodexToolFileOmitted => "codex_tool_file_omitted",
++            Self::CodexInputFileUngated => "codex_input_file_ungated",
++            Self::CodexAnthropicFileDropped => "codex_anthropic_file_dropped",
++            Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
++            Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
+             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
+             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
+             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
+@@ -262,6 +280,11 @@ impl PromptCacheMutation {
+                     nanocode_tool_host::sim::Mutation::CodeModePinsSkipped,
+                 );
+             }
++            Self::ToolHostPromptFileOmitted => {
++                nanocode_tool_host::sim::mutate(
++                    nanocode_tool_host::sim::Mutation::PromptFileOmitted,
++                );
++            }
+             Self::CodeModeExecDescPlatformDrift => {
+                 nanocode_code_mode::sim::mutate(
+                     nanocode_code_mode::sim::Mutation::ExecDescPlatformDrift,
+@@ -430,6 +453,31 @@ impl PromptCacheMutation {
+                     nanocode_backend_codex::client::sim::Mutation::StoredWsRenewalDropsContinuation,
+                 );
+             }
++            Self::CodexToolFileOmitted => {
++                nanocode_backend_codex::sim::mutate(
++                    nanocode_backend_codex::sim::Mutation::ToolFileOmitted,
++                );
++            }
++            Self::CodexInputFileUngated => {
++                nanocode_backend_codex::sim::mutate(
++                    nanocode_backend_codex::sim::Mutation::InputFileUngated,
++                );
++            }
++            Self::CodexAnthropicFileDropped => {
++                nanocode_backend_codex::client::sim::mutate(
++                    nanocode_backend_codex::client::sim::Mutation::AnthropicFileDropped,
++                );
++            }
++            Self::CodexFileEstimatedByLength => {
++                nanocode_backend_codex::client::sim::mutate(
++                    nanocode_backend_codex::client::sim::Mutation::FileEstimatedByLength,
++                );
++            }
++            Self::CodexRetainedFileUncharged => {
++                nanocode_backend_codex::client::sim::mutate(
++                    nanocode_backend_codex::client::sim::Mutation::RetainedFileUncharged,
++                );
++            }
+             Self::AgyResumeRebuildsPrefix => {
+                 nanocode_backend_antigravity::sim::mutate(
+                     nanocode_backend_antigravity::sim::Mutation::ResumeRebuildsPrefix,
+diff --git a/bin/nanocode-sim/src/tidy_formats.rs b/bin/nanocode-sim/src/tidy_formats.rs
+index 3ac96df31ec24a2c9d4419ec8326306c8e38ef13..188a5c24ada7df009e0196afcfa1941be90c618b 100644
+--- a/bin/nanocode-sim/src/tidy_formats.rs
++++ b/bin/nanocode-sim/src/tidy_formats.rs
+@@ -252,6 +252,13 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
+             state(marker.release)
+         ));
+     }
++    for (format, release) in nanocode_backend_codex::formats::input_file_releases() {
++        text.push_str(&format!(
++            "{} {format} {}\n",
++            nanocode_backend_codex::formats::INPUT_FILE_FAMILY,
++            state(release)
++        ));
++    }
+     for record in &nanocode_agent::RECORD_FORMATS {
+         text.push_str(&format!(
+             "{} {} {}\n",
+@@ -330,6 +337,12 @@ fn defaults(root: &Path, text: &mut String) -> std::io::Result<()> {
+         let written = if marker.written { WRITTEN } else { UNWRITTEN };
+         text.push_str(&format!("{DEFAULT} {} {written}\n", marker.family));
+     }
++    text.push_str(&format!(
++        "{DEFAULT} {} {}\n",
++        nanocode_backend_codex::formats::INPUT_FILE_FAMILY,
++        nanocode_backend_codex::formats::input_file_default()
++            .map_or_else(|| UNWRITTEN.to_owned(), |format| format.to_string())
++    ));
+     for record in &nanocode_agent::RECORD_FORMATS {
+         let written = if record.written { WRITTEN } else { UNWRITTEN };
+         text.push_str(&format!("{DEFAULT} {} {written}\n", record.family));
+diff --git a/crates/backends/antigravity/src/nanotools.rs b/crates/backends/antigravity/src/nanotools.rs
+index 517fe4d68539d56503d273414a17e2c1debb86c3..188d1afa04877c9446e3c85f2b6d969fcc76de98 100644
+--- a/crates/backends/antigravity/src/nanotools.rs
++++ b/crates/backends/antigravity/src/nanotools.rs
+@@ -728,7 +728,7 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
+                             );
+                         }
+                     }
+-                    ToolOutputContent::InputFile { file_data } => {
++                    ToolOutputContent::InputFile { file_data, .. } => {
+                         if let Some(blob) = nanocode_durability::BlobUrl::parse(file_data) {
+                             parts.push(Part::inline_data(blob.media_type(), file_data.clone()));
+                         } else if let Some(inline) = InlineData::from_data_url(file_data) {
+diff --git a/crates/backends/antigravity/src/record.rs b/crates/backends/antigravity/src/record.rs
+index cf975ff02f3fd0b2c5d7df2d1d73c390162523ec..e7ffb89ef069069b80c34aa9b933366b2550215d 100644
+--- a/crates/backends/antigravity/src/record.rs
++++ b/crates/backends/antigravity/src/record.rs
+@@ -241,7 +241,10 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
+                     detail: ImageDetail::Auto,
+                 });
+             } else {
+-                items.push(ToolOutputContent::InputFile { file_data: url });
++                items.push(ToolOutputContent::InputFile {
++                    file_data: url,
++                    filename: None,
++                });
+             }
+         }
+     }
+diff --git a/crates/backends/claude/src/claude_files.rs b/crates/backends/claude/src/claude_files.rs
+index a8e44c6fdc0b290f8d455b36edd1b7a303a01080..cbf2a3bfc3600d8247103ebde5b8bbf1bc161e53 100644
+--- a/crates/backends/claude/src/claude_files.rs
++++ b/crates/backends/claude/src/claude_files.rs
+@@ -122,7 +122,10 @@ fn item(block: ToolResultBlock) -> ToolOutputContent {
+             image_url: url,
+             detail: ImageDetail::Auto,
+         },
+-        ToolResultBlock::Document { file_data } => ToolOutputContent::InputFile { file_data },
++        ToolResultBlock::Document { file_data } => ToolOutputContent::InputFile {
++            file_data,
++            filename: None,
++        },
+         ToolResultBlock::UnsupportedMedia { media_type } => ToolOutputContent::InputText {
+             text: format!("[unsupported media omitted: {media_type}]"),
+         },
+diff --git a/crates/backends/claude/src/claude_tools.rs b/crates/backends/claude/src/claude_tools.rs
+index 012745df38b077e17ce9230392f9f0d44cad3129..53670d6d3800e09ced92baed6d964f4a74e34718 100644
+--- a/crates/backends/claude/src/claude_tools.rs
++++ b/crates/backends/claude/src/claude_tools.rs
+@@ -1188,7 +1188,7 @@ fn block(item: ToolOutputContent) -> Value {
+             json!({"type": "text", "text": IMAGE_FILE_UNSUPPORTED})
+         }
+         ToolOutputContent::InputAudio { .. } => json!({"type": "text", "text": AUDIO_UNSUPPORTED}),
+-        ToolOutputContent::InputFile { file_data } => {
++        ToolOutputContent::InputFile { file_data, .. } => {
+             match file_data
+                 .strip_prefix("data:")
+                 .and_then(|rest| rest.split_once(";base64,"))
+diff --git a/crates/backends/claude/src/durability/fold.rs b/crates/backends/claude/src/durability/fold.rs
+index 5c88a4733b2715ae305b7d2a34751446754c9138..237e886a288d2e671be2e1c06208d1dc8b5ae8ed 100644
+--- a/crates/backends/claude/src/durability/fold.rs
++++ b/crates/backends/claude/src/durability/fold.rs
+@@ -5269,6 +5269,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
+                 Some("base64") => match (source["media_type"].as_str(), source["data"].as_str()) {
+                     (Some(media_type), Some(data)) => ToolOutputContent::InputFile {
+                         file_data: format!("data:{media_type};base64,{data}"),
++                        filename: None,
+                     },
+                     _ => ToolOutputContent::InputText {
+                         text: Value::to_string(block),
+@@ -5277,6 +5278,7 @@ fn tool_output_block(block: &Value) -> ToolOutputContent {
+                 Some("url") => match source["url"].as_str() {
+                     Some(url) => ToolOutputContent::InputFile {
+                         file_data: url.to_owned(),
++                        filename: None,
+                     },
+                     None => ToolOutputContent::InputText {
+                         text: Value::to_string(block),
+@@ -5324,8 +5326,8 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
+         || !matches!(&items[0], ToolOutputContent::InputText { text } if text == "caption")
+         || !matches!(&items[1], ToolOutputContent::InputImage { image_url, .. } if image_url == "data:image/png;base64,iVBORw0KGgo=")
+         || !matches!(&items[2], ToolOutputContent::InputImage { image_url, .. } if image_url == "blob://sha256/abc123")
+-        || !matches!(&items[3], ToolOutputContent::InputFile { file_data } if file_data == "data:application/pdf;base64,JVBERi0=")
+-        || !matches!(&items[4], ToolOutputContent::InputFile { file_data } if file_data == "https://example.invalid/doc.pdf")
++        || !matches!(&items[3], ToolOutputContent::InputFile { file_data, .. } if file_data == "data:application/pdf;base64,JVBERi0=")
++        || !matches!(&items[4], ToolOutputContent::InputFile { file_data, .. } if file_data == "https://example.invalid/doc.pdf")
+     {
+         return Err(format!("multimodal tool_output corrupted items: {items:?}"));
+     }
+diff --git a/crates/backends/codex/client/src/session/compaction.rs b/crates/backends/codex/client/src/session/compaction.rs
+index 6be009dd2bd7ea41a8bfb392fa1caa9e2e274431..fbd85f6d73dbb46185d74556a81b93114b30eeec 100644
+--- a/crates/backends/codex/client/src/session/compaction.rs
++++ b/crates/backends/codex/client/src/session/compaction.rs
+@@ -26,7 +26,9 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
+ const RESIZED_IMAGE_BYTES_ESTIMATE: usize = 7_373;
+ const ORIGINAL_IMAGE_PATCH_SIZE: u32 = 32;
+ const ORIGINAL_IMAGE_MAX_PATCHES: usize = 10_000;
+-const ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE: usize = 32;
++const MEDIA_ESTIMATE_CACHE_SIZE: usize = 32;
++const PDF_PAGE_BYTES_ESTIMATE: usize =
++    RESIZED_IMAGE_BYTES_ESTIMATE + nanocode_image::PDF_PAGE_TEXT_TOKENS * APPROX_BYTES_PER_TOKEN;
+ pub const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
+     "Output exceeded the available model context and was truncated";
+ pub const SUMMARIZATION_PROMPT: &str = concat!(
+@@ -58,19 +60,19 @@ pub const SUMMARIZATION_PROMPT: &str = concat!(
+ pub const SUMMARY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+ 
+ #[derive(Clone, Default)]
+-struct OriginalImageEstimateCache {
++struct MediaEstimateCache {
+     entries: HashMap<[u8; 32], Option<usize>>,
+     order: VecDeque<[u8; 32]>,
+ }
+ 
+-impl OriginalImageEstimateCache {
++impl MediaEstimateCache {
+     fn remember(&mut self, key: [u8; 32], value: Option<usize>) {
+         if self.entries.contains_key(&key) {
+             self.order.retain(|candidate| candidate != &key);
+         }
+         self.entries.insert(key, value);
+         self.order.push_back(key);
+-        while self.entries.len() > ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE {
++        while self.entries.len() > MEDIA_ESTIMATE_CACHE_SIZE {
+             let Some(oldest) = self.order.pop_front() else {
+                 break;
+             };
+@@ -79,8 +81,7 @@ impl OriginalImageEstimateCache {
+     }
+ }
+ 
+-static ORIGINAL_IMAGE_ESTIMATE_CACHE: LazyLock<Swap<OriginalImageEstimateCache>> =
+-    LazyLock::new(Swap::default);
++static MEDIA_ESTIMATE_CACHE: LazyLock<Swap<MediaEstimateCache>> = LazyLock::new(Swap::default);
+ 
+ #[must_use]
+ pub fn auto_compact_token_limit(model: &str, context_window_tokens: u64) -> Option<u64> {
+@@ -547,7 +548,8 @@ fn content_text(content: &ContentItem) -> Option<&str> {
+         | ContentItem::Refusal { refusal: text } => Some(text),
+         ContentItem::InputImage { .. }
+         | ContentItem::InputImageFile { .. }
+-        | ContentItem::InputAudio { .. } => None,
++        | ContentItem::InputAudio { .. }
++        | ContentItem::InputFile { .. } => None,
+     }
+ }
+ 
+@@ -604,6 +606,17 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
+             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
+                 truncated.push(content_item);
+             }
++            ContentItem::InputFile { file_data, .. } => {
++                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
++                    truncated.push(content_item);
++                    continue;
++                }
++                let tokens = approx_tokens(file_bytes_estimate(file_data));
++                if tokens <= remaining {
++                    remaining = remaining.saturating_sub(tokens);
++                    truncated.push(content_item);
++                }
++            }
+             ContentItem::InputAudio { audio_url } => {
+                 let tokens = approx_tokens(estimate::audio_bytes(audio_url));
+                 if tokens <= remaining {
+@@ -676,8 +689,7 @@ fn base64_image_payload(image_url: &str) -> Option<&str> {
+ }
+ 
+ fn original_image_bytes_estimate(image_url: &str) -> Option<usize> {
+-    let key = Sha256::digest(image_url.as_bytes());
+-    let estimate = || {
++    cached_estimate(image_url, || {
+         let payload = base64_image_payload(image_url)?;
+         let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
+ 
+@@ -688,13 +700,36 @@ fn original_image_bytes_estimate(image_url: &str) -> Option<usize> {
+             .unwrap_or(usize::MAX)
+             .min(ORIGINAL_IMAGE_MAX_PATCHES);
+         Some(patches.saturating_mul(APPROX_BYTES_PER_TOKEN))
+-    };
+-    let value = match ORIGINAL_IMAGE_ESTIMATE_CACHE.load().entries.get(&key) {
++    })
++}
++
++fn file_bytes_estimate(file_data: &str) -> usize {
++    if crate::sim::mutated(crate::sim::Mutation::FileEstimatedByLength) {
++        return file_data.len();
++    }
++    cached_estimate(file_data, || {
++        let (metadata, payload) = file_data.strip_prefix("data:")?.split_once(',')?;
++        let mut metadata = metadata.split(';');
++        let pdf = metadata
++            .next()
++            .is_some_and(|mime| mime.eq_ignore_ascii_case("application/pdf"));
++        if !pdf || !metadata.any(|part| part.eq_ignore_ascii_case("base64")) {
++            return None;
++        }
++        let bytes = nanocode_sys::base64::STANDARD.decode(payload).ok()?;
++        Some(nanocode_image::pdf_pages(&bytes)?.saturating_mul(PDF_PAGE_BYTES_ESTIMATE))
++    })
++    .unwrap_or(file_data.len())
++}
++
++fn cached_estimate(source: &str, estimate: impl FnOnce() -> Option<usize>) -> Option<usize> {
++    let key = Sha256::digest(source.as_bytes());
++    let value = match MEDIA_ESTIMATE_CACHE.load().entries.get(&key) {
+         Some(value) => *value,
+         None => estimate(),
+     };
+-    ORIGINAL_IMAGE_ESTIMATE_CACHE.rcu(|cache| {
+-        let mut cache = OriginalImageEstimateCache::clone(cache);
++    MEDIA_ESTIMATE_CACHE.rcu(|cache| {
++        let mut cache = MediaEstimateCache::clone(cache);
+         cache.remember(key, value);
+         cache
+     });
+@@ -962,6 +997,7 @@ mod tests {
+                             ContentItem::InputImage { .. }
+                                 | ContentItem::InputImageFile { .. }
+                                 | ContentItem::InputAudio { .. }
++                                | ContentItem::InputFile { .. }
+                         ),
+                         "local compaction must strip media parts"
+                     );
+diff --git a/crates/backends/codex/client/src/session/compaction_estimate.rs b/crates/backends/codex/client/src/session/compaction_estimate.rs
+index f6349a97ae5a4391b75e5ccc4bfa5d47d77e63fb..0884991e3dbc50ae38c327b7bff3b3f121e507f4 100644
+--- a/crates/backends/codex/client/src/session/compaction_estimate.rs
++++ b/crates/backends/codex/client/src/session/compaction_estimate.rs
+@@ -10,6 +10,7 @@ pub(super) fn model_visible_len(item: &ResponseItem) -> usize {
+                 ContentItem::InputImage { image_url, detail } => image_bytes(image_url, *detail),
+                 ContentItem::InputImageFile { detail, .. } => image_file_bytes(*detail),
+                 ContentItem::InputAudio { audio_url } => audio_bytes(audio_url),
++                ContentItem::InputFile { file_data, .. } => file_bytes_estimate(file_data),
+             })
+             .fold(0, usize::saturating_add),
+         ResponseItem::AgentMessage {
+@@ -125,6 +126,9 @@ fn output_bytes(output: &FunctionOutputBody) -> usize {
+                 }
+                 FunctionOutputContent::InputImageFile { detail, .. } => image_file_bytes(*detail),
+                 FunctionOutputContent::InputAudio { audio_url } => audio_bytes(audio_url),
++                FunctionOutputContent::InputFile { file_data, .. } => {
++                    file_bytes_estimate(file_data)
++                }
+                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
+                     encrypted_content.len().saturating_mul(9).div_ceil(16)
+                 }
+diff --git a/crates/backends/codex/client/src/session/compaction_images.rs b/crates/backends/codex/client/src/session/compaction_images.rs
+index 4f5a730af1d8d6d05a8c5fbadf5eed98a5f2fa6e..281d2642ec6b859f24e168bdc95dc8d295349546 100644
+--- a/crates/backends/codex/client/src/session/compaction_images.rs
++++ b/crates/backends/codex/client/src/session/compaction_images.rs
+@@ -1,6 +1,7 @@
+ use super::{
+     ContentItem, ImageDetail, RESIZED_IMAGE_BYTES_ESTIMATE, ResponseItem, approx_tokens,
+-    estimate_item_tokens, original_image_bytes_estimate, truncate_middle_with_token_budget,
++    estimate_item_tokens, file_bytes_estimate, original_image_bytes_estimate,
++    truncate_middle_with_token_budget,
+ };
+ 
+ pub(super) fn content_tokens(item: &ContentItem) -> usize {
+@@ -17,6 +18,7 @@ pub(super) fn content_tokens(item: &ContentItem) -> usize {
+         }
+         ContentItem::InputImageFile { .. } => approx_tokens(RESIZED_IMAGE_BYTES_ESTIMATE),
+         ContentItem::InputAudio { .. } => 0,
++        ContentItem::InputFile { file_data, .. } => approx_tokens(file_bytes_estimate(file_data)),
+     }
+ }
+ 
+@@ -84,6 +86,17 @@ pub(super) fn truncate_message(mut item: ResponseItem, max_tokens: usize) -> Opt
+                 }
+             }
+             ContentItem::InputAudio { .. } => retained.push(part),
++            ContentItem::InputFile { file_data, .. } => {
++                if crate::sim::mutated(crate::sim::Mutation::RetainedFileUncharged) {
++                    retained.push(part);
++                    continue;
++                }
++                let tokens = approx_tokens(file_bytes_estimate(file_data));
++                if tokens <= remaining {
++                    remaining -= tokens;
++                    retained.push(part);
++                }
++            }
+             ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
+                 unreachable!("images handled atomically above")
+             }
+diff --git a/crates/backends/codex/client/src/session/context.rs b/crates/backends/codex/client/src/session/context.rs
+index 92afa2f5ce9428ff933f0beae1db66264a5a17b1..6cbf9fd8daaebb385e16787aa2ea00dcfcf2d3bd 100644
+--- a/crates/backends/codex/client/src/session/context.rs
++++ b/crates/backends/codex/client/src/session/context.rs
+@@ -958,6 +958,7 @@ fn item_needs_truncation(item: &ResponseItem, token_limit: usize) -> bool {
+                     FunctionOutputContent::InputAudio { .. } => return true,
+                     FunctionOutputContent::InputImage { .. }
+                     | FunctionOutputContent::InputImageFile { .. }
++                    | FunctionOutputContent::InputFile { .. }
+                     | FunctionOutputContent::EncryptedContent { .. } => {}
+                 }
+             }
+@@ -1058,6 +1059,7 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit:
+             }
+             FunctionOutputContent::InputImage { .. }
+             | FunctionOutputContent::InputImageFile { .. }
++            | FunctionOutputContent::InputFile { .. }
+             | FunctionOutputContent::EncryptedContent { .. } => output.push(item),
+             FunctionOutputContent::InputAudio { .. } => truncated = true,
+         }
+diff --git a/crates/backends/codex/client/src/session/response.rs b/crates/backends/codex/client/src/session/response.rs
+index c4e2723944904d52e20adb8a4f495cf7e16a7d4c..2d6f729033e53c8d7139f71c6bf8d1e0b4c378e8 100644
+--- a/crates/backends/codex/client/src/session/response.rs
++++ b/crates/backends/codex/client/src/session/response.rs
+@@ -908,7 +908,8 @@ pub(super) fn output_text(items: &[ResponseItem]) -> String {
+                 ContentItem::InputText { .. }
+                 | ContentItem::InputImage { .. }
+                 | ContentItem::InputImageFile { .. }
+-                | ContentItem::InputAudio { .. } => None,
++                | ContentItem::InputAudio { .. }
++                | ContentItem::InputFile { .. } => None,
+             }))
+         })
+         .flatten()
+diff --git a/crates/backends/codex/client/src/sim.rs b/crates/backends/codex/client/src/sim.rs
+index dc48e17374ac3058c2044cc665baf2109d8e17c4..581350d657f20effda7cbf213d30c700b39048bf 100644
+--- a/crates/backends/codex/client/src/sim.rs
++++ b/crates/backends/codex/client/src/sim.rs
+@@ -18,6 +18,9 @@ pub enum Mutation {
+     StoredWsRenewalDropsContinuation,
+     GenerationEofRetried,
+     GenerationEofBeforeSelection,
++    AnthropicFileDropped,
++    FileEstimatedByLength,
++    RetainedFileUncharged,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+diff --git a/crates/backends/codex/client/src/tower/stream.rs b/crates/backends/codex/client/src/tower/stream.rs
+index f1fd10ddc6f444984272a9b5948101513418baf4..c8ed05ea302785391b1ca0207967310e02e03e35 100644
+--- a/crates/backends/codex/client/src/tower/stream.rs
++++ b/crates/backends/codex/client/src/tower/stream.rs
+@@ -1545,7 +1545,8 @@ fn last_output_text(items: &[ResponseItem]) -> &str {
+                 ContentItem::InputText { .. }
+                 | ContentItem::InputImage { .. }
+                 | ContentItem::InputImageFile { .. }
+-                | ContentItem::InputAudio { .. } => None,
++                | ContentItem::InputAudio { .. }
++                | ContentItem::InputFile { .. } => None,
+             })
+         })
+         .unwrap_or_default()
+@@ -1591,7 +1592,8 @@ fn output_text(content: &[ContentItem]) -> Cow<'_, str> {
+         ContentItem::InputText { .. }
+         | ContentItem::InputImage { .. }
+         | ContentItem::InputImageFile { .. }
+-        | ContentItem::InputAudio { .. } => None,
++        | ContentItem::InputAudio { .. }
++        | ContentItem::InputFile { .. } => None,
+     });
+     let Some(first) = parts.next() else {
+         return Cow::Borrowed("");
+diff --git a/crates/backends/codex/client/src/transport/anthropic.rs b/crates/backends/codex/client/src/transport/anthropic.rs
+index 7e26b6d8320eb54126615d4cb5c4884d2375103e..3a2edb78663cc17f804f84471629336eedad0349 100644
+--- a/crates/backends/codex/client/src/transport/anthropic.rs
++++ b/crates/backends/codex/client/src/transport/anthropic.rs
+@@ -919,6 +919,7 @@ fn convert_user_content(content: &Value) -> Vec<Value> {
+                             blocks.push(block);
+                         }
+                     }
++                    "input_file" => blocks.push(convert_file_block(part)),
+                     _ => {}
+                 }
+             }
+@@ -988,6 +989,7 @@ fn convert_tool_result_content(output: &Value) -> Value {
+                             blocks.push(block);
+                         }
+                     }
++                    "input_file" => blocks.push(convert_file_block(part)),
+                     _ => {}
+                 }
+             }
+@@ -1001,6 +1003,43 @@ fn convert_tool_result_content(output: &Value) -> Value {
+     }
+ }
+ 
++fn convert_file_block(part: &Value) -> Value {
++    let file_data = part
++        .get("file_data")
++        .and_then(Value::as_str)
++        .unwrap_or_default();
++    let filename = part.get("filename").and_then(Value::as_str);
++    let source = match file_data
++        .strip_prefix("data:")
++        .and_then(|rest| rest.split_once(";base64,"))
++    {
++        Some(_) if crate::sim::mutated(crate::sim::Mutation::AnthropicFileDropped) => None,
++        Some(("application/pdf", data)) => Some(json!({
++            "type": "base64",
++            "media_type": "application/pdf",
++            "data": data,
++        })),
++        Some(_) => None,
++        None if file_data.starts_with("https://") || file_data.starts_with("http://") => {
++            Some(json!({ "type": "url", "url": file_data }))
++        }
++        None => None,
++    };
++    match (source, filename) {
++        (Some(source), Some(title)) => {
++            json!({ "type": "document", "source": source, "title": title })
++        }
++        (Some(source), None) => json!({ "type": "document", "source": source }),
++        (None, _) => json!({
++            "type": "text",
++            "text": format!(
++                "[File omitted: Anthropic documents carry PDFs; {} is not one.]",
++                filename.unwrap_or("attachment")
++            ),
++        }),
++    }
++}
++
+ fn convert_image_block(image_url: &str) -> Option<Value> {
+     if image_url
+         .get(..5)
+diff --git a/crates/backends/codex/client/src/transport/chat.rs b/crates/backends/codex/client/src/transport/chat.rs
+index 56d22c0ac858199c71336cb413216f71a5dde674..184ace2ed01421713c59c84599458a8665ba73c1 100644
+--- a/crates/backends/codex/client/src/transport/chat.rs
++++ b/crates/backends/codex/client/src/transport/chat.rs
+@@ -1428,7 +1428,7 @@ fn omitted_tool_content(kind: &str, part: &Value, model: Model, supports_vision:
+             format!("[Audio omitted: {name} does not support audio tool output.]")
+         }
+         "input_file" => {
+-            format!("[File omitted: {name} does not support file tool output.]")
++            format!("[File omitted: {name} does not support file input.]")
+         }
+         _ => {
+             format!("[Unsupported content omitted: {name} does not support {kind:?} tool output.]")
+@@ -1483,7 +1483,7 @@ fn text_content(
+                     ("input_text" | "output_text" | "text", Some(text)) => {
+                         texts.push(text.to_owned())
+                     }
+-                    _ if tool_output => {
++                    _ if tool_output || kind == "input_file" => {
+                         texts.push(omitted_tool_content(kind, part, model, false));
+                     }
+                     _ => return Err(unsupported_content(model)),
+@@ -1545,7 +1545,7 @@ fn vision_content(
+         let valid_detail =
+             detail.is_none_or(|detail| matches!(detail, "auto" | "low" | "high" | "original"));
+         let Some(url) = normalized.filter(|_| valid_detail) else {
+-            if tool_output {
++            if tool_output || kind == "input_file" {
+                 let notice = omitted_tool_content(kind, part, model, true);
+                 out.push(json!({ "type": "text", "text": notice }));
+                 continue;
+diff --git a/crates/backends/codex/src/builtin_tools/web_search/history.rs b/crates/backends/codex/src/builtin_tools/web_search/history.rs
+index d8cedb50f62eab53e2872fb2bbfbb126b3ed35fd..961c9c4c4f594a9041565735ffdd41dc2d6542bd 100644
+--- a/crates/backends/codex/src/builtin_tools/web_search/history.rs
++++ b/crates/backends/codex/src/builtin_tools/web_search/history.rs
+@@ -64,6 +64,7 @@ fn is_context_item(item: &ContentItem) -> bool {
+         ContentItem::InputImage { .. }
+         | ContentItem::InputImageFile { .. }
+         | ContentItem::InputAudio { .. }
++        | ContentItem::InputFile { .. }
+         | ContentItem::OutputText { .. }
+         | ContentItem::Refusal { .. } => false,
+     }
+diff --git a/crates/backends/codex/src/formats.rs b/crates/backends/codex/src/formats.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4004839d4ebb8e576d32bf34804f373f30d95b92
+--- /dev/null
++++ b/crates/backends/codex/src/formats.rs
+@@ -0,0 +1,30 @@
++pub const INPUT_FILE_FAMILY: &str = "codex_input_file";
++
++pub const INPUT_FILE_VERSION: u8 = 1;
++
++const INPUT_FILE_RELEASES: [(u8, Option<&str>); 1] = [(INPUT_FILE_VERSION, None)];
++
++pub const DEFAULT_INPUT_FILE: Option<u8> = None;
++
++#[must_use]
++pub fn input_file_releases() -> Vec<(u8, Option<&'static str>)> {
++    INPUT_FILE_RELEASES.to_vec()
++}
++
++#[must_use]
++pub fn input_file_default() -> Option<u8> {
++    assert!(
++        DEFAULT_INPUT_FILE.is_none_or(|default| INPUT_FILE_RELEASES
++            .iter()
++            .any(|(format, release)| *format == default && release.is_some())),
++        "a release reads the default Codex input file"
++    );
++    DEFAULT_INPUT_FILE
++}
++
++#[must_use]
++pub fn input_files_written() -> bool {
++    input_file_default().is_some()
++        || crate::sim::input_files_released()
++        || crate::sim::mutated(crate::sim::Mutation::InputFileUngated)
++}
+diff --git a/crates/backends/codex/src/lib.rs b/crates/backends/codex/src/lib.rs
+index 7c798fd32a339fbdffd7fa5bee993cade7655629..a160a458c05b3b510f2a890f62dc06acd358e249 100644
+--- a/crates/backends/codex/src/lib.rs
++++ b/crates/backends/codex/src/lib.rs
+@@ -161,6 +161,7 @@ pub mod client;
+ 
+ pub mod builtin_tools;
+ pub mod durability;
++pub mod formats;
+ pub use error::ErrorExt;
+ 
+ pub use agent::checkpoint::CodexCheckpointExt;
+diff --git a/crates/backends/codex/src/model/input.rs b/crates/backends/codex/src/model/input.rs
+index 74d71ae1c22219d3f7eb120c147eb2cc297c68f4..a6b3896a511c56f9a89b909858a70bf6f3f0a9fb 100644
+--- a/crates/backends/codex/src/model/input.rs
++++ b/crates/backends/codex/src/model/input.rs
+@@ -44,6 +44,20 @@ pub(crate) fn prompt_messages(
+         };
+         ResponseItem::message(role, [content])
+     }));
++    let user_content = if crate::formats::input_files_written() {
++        user_content
++    } else {
++        user_content
++            .into_iter()
++            .map(|item| match item {
++                ContentItem::InputFile { filename, .. } => ContentItem::input_text(format!(
++                    "Codex does not support inline document input yet; document {} was not sent to the model.",
++                    filename.as_deref().unwrap_or("attachment")
++                )),
++                item => item,
++            })
++            .collect()
++    };
+     input.push(ResponseItem::message(MessageRole::User, user_content));
+     input
+ }
+@@ -442,10 +456,27 @@ pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
+                         text: "[audio omitted: Codex function call outputs carry text and images]"
+                             .into(),
+                     },
+-                    ToolOutputContent::InputFile { .. } => FunctionOutputContent::InputText {
+-                        text:
+-                            "[document omitted: Codex function call outputs carry text and images]"
++                    ToolOutputContent::InputFile { .. }
++                        if !crate::formats::input_files_written() =>
++                    {
++                        FunctionOutputContent::InputText {
++                            text: "[document omitted: Codex function call outputs carry text and images]"
+                                 .into(),
++                        }
++                    }
++                    ToolOutputContent::InputFile { .. }
++                        if crate::sim::mutated(crate::sim::Mutation::ToolFileOmitted) =>
++                    {
++                        FunctionOutputContent::InputText {
++                            text: "[document omitted]".into(),
++                        }
++                    }
++                    ToolOutputContent::InputFile {
++                        file_data,
++                        filename,
++                    } => FunctionOutputContent::InputFile {
++                        file_data: file_data.into_boxed_str(),
++                        filename: filename.map(String::into_boxed_str),
+                     },
+                     ToolOutputContent::EncryptedContent { encrypted_content } => {
+                         FunctionOutputContent::EncryptedContent {
+diff --git a/crates/backends/codex/src/model/run/tool_calls.rs b/crates/backends/codex/src/model/run/tool_calls.rs
+index 89b595358946d1959654a1e04b76649277551192..60d9515abc5ceb48b999af2d2bc17e1065d5426c 100644
+--- a/crates/backends/codex/src/model/run/tool_calls.rs
++++ b/crates/backends/codex/src/model/run/tool_calls.rs
+@@ -194,6 +194,19 @@ fn restorable_output(output: &ToolOutputBody, primary: &FunctionOutputBody) -> b
+                             ToolOutputContent::InputAudio { audio_url },
+                             FunctionOutputContent::InputAudio { audio_url: primary },
+                         ) => audio_url == &**primary,
++                        (
++                            ToolOutputContent::InputFile {
++                                file_data,
++                                filename,
++                            },
++                            FunctionOutputContent::InputFile {
++                                file_data: primary,
++                                filename: primary_name,
++                            },
++                        ) => {
++                            file_data == &**primary
++                                && filename.as_deref() == primary_name.as_deref()
++                        }
+                         (
+                             ToolOutputContent::EncryptedContent { encrypted_content },
+                             FunctionOutputContent::EncryptedContent {
+@@ -221,6 +234,13 @@ fn restored_output(primary: &FunctionOutputBody) -> Option<ToolOutputBody> {
+                         audio_url: audio_url.to_string(),
+                     })
+                 }
++                FunctionOutputContent::InputFile {
++                    file_data,
++                    filename,
++                } => Some(ToolOutputContent::InputFile {
++                    file_data: file_data.to_string(),
++                    filename: filename.as_deref().map(str::to_owned),
++                }),
+                 FunctionOutputContent::EncryptedContent { encrypted_content } => {
+                     Some(ToolOutputContent::EncryptedContent {
+                         encrypted_content: encrypted_content.to_string(),
+diff --git a/crates/backends/codex/src/session/mod.rs b/crates/backends/codex/src/session/mod.rs
+index 3f4981a5fcb8fa85e3c64e0a0d1090d61edcbb53..4e5256e45b27043859053f47ab0298327d152685 100644
+--- a/crates/backends/codex/src/session/mod.rs
++++ b/crates/backends/codex/src/session/mod.rs
+@@ -236,6 +236,7 @@ fn content_text(content: &[crate::client::ContentItem]) -> String {
+             crate::client::ContentItem::InputImage { .. }
+             | crate::client::ContentItem::InputImageFile { .. } => "[image]".to_owned(),
+             crate::client::ContentItem::InputAudio { .. } => "[audio]".to_owned(),
++            crate::client::ContentItem::InputFile { .. } => "[document]".to_owned(),
+         })
+         .collect::<Vec<_>>()
+         .join("\n")
+@@ -253,6 +254,7 @@ fn output_text(output: &crate::client::FunctionOutputBody) -> String {
+                     "[image]".to_owned()
+                 }
+                 crate::client::FunctionOutputContent::InputAudio { .. } => "[audio]".to_owned(),
++                crate::client::FunctionOutputContent::InputFile { .. } => "[document]".to_owned(),
+                 crate::client::FunctionOutputContent::EncryptedContent { .. } => {
+                     "[encrypted content]".to_owned()
+                 }
+diff --git a/crates/backends/codex/src/sim.rs b/crates/backends/codex/src/sim.rs
+index 045f9c651be83bb9d714072db179a503943bdf68..058ee6494a06702f30c4e5e7801b50cb4ec3b5e7 100644
+--- a/crates/backends/codex/src/sim.rs
++++ b/crates/backends/codex/src/sim.rs
+@@ -48,6 +48,8 @@ pub enum Mutation {
+     LegacyRestoreSplicesLiveTools,
+     ChildInheritsParentSessionCacheKey,
+     ServedTierIgnored,
++    ToolFileOmitted,
++    InputFileUngated,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+@@ -103,3 +105,14 @@ pub fn mutate(mutation: Mutation) {
+ pub fn mutated(mutation: Mutation) -> bool {
+     MUTATION.load(Ordering::Relaxed) == mutation as u8
+ }
++
++static INPUT_FILES_RELEASED: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++pub fn release_input_files(released: bool) {
++    INPUT_FILES_RELEASED.store(released, Ordering::SeqCst);
++}
++
++pub fn input_files_released() -> bool {
++    INPUT_FILES_RELEASED.load(Ordering::Relaxed)
++}
+diff --git a/crates/core/image/src/lib.rs b/crates/core/image/src/lib.rs
+index 64ed9ce82d2d539f559962d66f26f714c06401fa..8e2feadc8e1e242988101fcc1edc5fcc0a441d9f 100644
+--- a/crates/core/image/src/lib.rs
++++ b/crates/core/image/src/lib.rs
+@@ -11,6 +11,7 @@ mod codec;
+ mod decode;
+ mod metadata;
+ mod pam;
++mod pdf;
+ mod pixels;
+ mod pnm;
+ mod resample;
+@@ -22,6 +23,7 @@ pub use decode::{
+     DEFAULT_ALLOC_BYTES_MAX, DecodeError, Decoded, Decoder, Format, Header, Limits, dimensions,
+     guess_format,
+ };
++pub use pdf::{PDF_PAGE_TEXT_TOKENS, pdf_pages};
+ pub use pixels::{Image, Pixels, RgbLayout};
+ pub use resample::lanczos3;
+ pub use thumbnail::thumbnail;
+@@ -491,12 +493,13 @@ fn prepare_user_content_for_host(input: Vec<UserInput>, embedded: bool) -> Vec<C
+                     content.push(input_text("Codex does not support local audio input yet."));
+                 }
+             }
+-            UserInput::File { filename, .. } => {
+-                content.push(input_text(format!(
+-                    "Codex does not support inline document input yet; document {} was not sent to the model.",
+-                    filename.as_deref().unwrap_or("attachment")
+-                )));
+-            }
++            UserInput::File {
++                file_data,
++                filename,
++            } => content.push(ContentItem::InputFile {
++                file_data: file_data.into_boxed_str(),
++                filename: filename.map(String::into_boxed_str),
++            }),
+         }
+     }
+     content
+diff --git a/crates/core/image/src/pdf.rs b/crates/core/image/src/pdf.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0830ace7be43cc80ce72f4c1522cac56c2c81dd2
+--- /dev/null
++++ b/crates/core/image/src/pdf.rs
+@@ -0,0 +1,25 @@
++use memchr::memmem;
++
++pub const PDF_PAGE_TEXT_TOKENS: usize = 3_000;
++
++#[must_use]
++pub fn pdf_pages(bytes: &[u8]) -> Option<usize> {
++    if !bytes.starts_with(b"%PDF-") {
++        return None;
++    }
++    let pages = memmem::find_iter(bytes, b"/Type")
++        .filter(|&at| {
++            let rest = &bytes[at + b"/Type".len()..];
++            let rest = &rest[rest
++                .iter()
++                .position(|byte| !byte.is_ascii_whitespace())
++                .unwrap_or(rest.len())..];
++            rest.strip_prefix(b"/Page").is_some_and(|after| {
++                after
++                    .first()
++                    .is_none_or(|byte| !byte.is_ascii_alphanumeric())
++            })
++        })
++        .count();
++    (pages > 0).then_some(pages)
++}
+diff --git a/crates/core/types-core/src/responses/content.rs b/crates/core/types-core/src/responses/content.rs
+index ba20958dacfad3b66dea3607ce0e046806a1f3bd..73b9a9ad84d8634ce47d0cb8375144cddda1c3ae 100644
+--- a/crates/core/types-core/src/responses/content.rs
++++ b/crates/core/types-core/src/responses/content.rs
+@@ -65,6 +65,12 @@ pub enum ContentItem {
+         audio_url: Box<str>,
+     },
+ 
++    InputFile {
++        file_data: Box<str>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<Box<str>>,
++    },
++
+     OutputText {
+         text: Box<str>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -289,6 +295,12 @@ pub enum FunctionOutputContent {
+         audio_url: Box<str>,
+     },
+ 
++    InputFile {
++        file_data: Box<str>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<Box<str>>,
++    },
++
+     EncryptedContent {
+         encrypted_content: Box<str>,
+     },
+@@ -311,6 +323,12 @@ enum ContentItemFields {
+         audio_url: Box<str>,
+     },
+ 
++    InputFile {
++        file_data: Box<str>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<Box<str>>,
++    },
++
+     OutputText {
+         text: Box<str>,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -380,6 +398,12 @@ enum FunctionOutputContentFields {
+         audio_url: Box<str>,
+     },
+ 
++    InputFile {
++        file_data: Box<str>,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<Box<str>>,
++    },
++
+     EncryptedContent {
+         encrypted_content: Box<str>,
+     },
+diff --git a/crates/core/types-core/src/tools/mod.rs b/crates/core/types-core/src/tools/mod.rs
+index 5861b2c04f2412234d5c2c76b635f179767f71cc..1a6db75eb58022cf6be184d592308e1a7306b888 100644
+--- a/crates/core/types-core/src/tools/mod.rs
++++ b/crates/core/types-core/src/tools/mod.rs
+@@ -122,6 +122,9 @@ pub enum ToolOutputContent {
+ 
+     InputFile {
+         file_data: String,
++
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<String>,
+     },
+ 
+     EncryptedContent {
+@@ -430,6 +433,7 @@ impl ToolOutputContent {
+             }),
+             "input_file" => Ok(Self::InputFile {
+                 file_data: fields.take("file_data")?,
++                filename: fields.optional("filename")?,
+             }),
+             "encrypted_content" => Ok(Self::EncryptedContent {
+                 encrypted_content: fields.take("encrypted_content")?,
+diff --git a/crates/runtime/tool-host/src/image.rs b/crates/runtime/tool-host/src/image.rs
+index 2cce52aa04ecd234c3f1ce15113f86e0995e0f7a..e6fdf13dd239345b8e15d47379d4145dac9492d8 100644
+--- a/crates/runtime/tool-host/src/image.rs
++++ b/crates/runtime/tool-host/src/image.rs
+@@ -126,6 +126,11 @@ impl ImageHistory {
+             {
+                 *image_url = blob.into_boxed_str();
+             }
++            if matches!(item, ContentItem::InputFile { .. })
++                && crate::sim::mutated(crate::sim::Mutation::PromptFileOmitted)
++            {
++                *item = ContentItem::input_text("[document omitted]");
++            }
+         }
+         Ok(content)
+     }
+diff --git a/crates/runtime/tool-host/src/sim.rs b/crates/runtime/tool-host/src/sim.rs
+index c018427a72058f8e22e222157fd7896eca3138da..2de98137ec9c7c18ae6185581cdfb5c7eee9b981 100644
+--- a/crates/runtime/tool-host/src/sim.rs
++++ b/crates/runtime/tool-host/src/sim.rs
+@@ -15,6 +15,7 @@ pub enum Mutation {
+     NestedToolsUnsorted,
+     DirectToolsUnsorted,
+     CodeModePinsSkipped,
++    PromptFileOmitted,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+diff --git a/docs/FORMATS.md b/docs/FORMATS.md
+index 72c00460580ddb7caaffa707724159d06441d3ba..329ab4eb415adebc6cca1f4a12045c2942106661 100644
+--- a/docs/FORMATS.md
++++ b/docs/FORMATS.md
+@@ -88,6 +88,7 @@ The frozen gate log families are `gatelog 1`, `gatelog_log 1`, and `gatelog_shar
+ - A Codex model output's turn envelope (`gatelog_codex_turn` 1, `crates/backends/codex/src/durability/extract.rs`): the retrieve block that opens a Codex output gate holds the response id, then a zero byte and a JSON array `[model, status, usage]` of the response's fields as the Codex fact wrote them (null where the fact has none). Usage is an array `[input_tokens, cached_tokens, cache_write_tokens, output_tokens, reasoning_tokens, total_tokens]` (details null when the fact wrote them null) when rendering it back gives the fact's usage bytes exactly, and the fact's usage object otherwise. A reader splits the block at its first zero byte and puts the fields back around the output items, so a session reopened from its gates reads each turn's model and usage; a block with no zero byte is a response id alone, as before. A block that opens with `{` is the JSON object of every response field but `output` that nanocode ad76faff0 wrote unconditionally (nanocode-ts build-2e92c0d and build-322501a); a reader puts `output` back after its fields. A reader without this version takes the whole block as the response id, so the writer waits for the registry: it writes the envelope only once `formats::DEFAULT_CODEX_TURN` names a version, or where a simulator or benchmark calls `nanocode_gatelog::sim::release_codex_turns` (nanocode-sim `--codex-turns`). nanocode-sim's steer_carry Codex check reads every written response back from a reopened gate log and compares its model, status and usage (`codex_gates_turn_envelope_lost`); the mutation `codex_turn_envelope_dropped` writes no envelope. Its registry line is `unreleased`; it carries no 1.0 promise.
+ - The Claude fold's cold section at version 2 (`claude_fold_cold` 2, `crates/backends/claude/src/durability/fold/cold_section.rs`, `fold/sections.rs`): kind 3 of a version 7 or 8 fold snapshot as nanocode e9288e9ef writes it, the block table, records, index frames and block bodies with no marked block. Version 1 is the layout nanocode edc025cd4 wrote. A reader reads versions 1 to 3; build-1d16897 is the first release that reads version 2, so build-531f44a and earlier refuse a version 7 or 8 snapshot holding it and fold the gate log. The version 8 snapshot as nanocode 338dcf688 and later write it (the gate log index as sorted runs at version 3, and the value digests section) is also read first by build-1d16897, which its registry line records. The golden corpus holds `golden/claude_fold_cold-2.fixture`.
+ - The Claude fold's cold section at version 3 (`claude_fold_cold` 3, `crates/backends/claude/src/durability/fold/cold_section.rs`, `fold/sections.rs`, `fold/wire_text.rs`): version 2 of kind 3 in a version 7 or 8 fold snapshot, where bit 1 of a block entry's flags marks a block whose messages are the retained request body's (kind 4), so the snapshot keeps each such message's JSON once. A marked block's body is version 2's cold columns with an 8-byte frame in place of the zstd frame of its JSON: an xxh64 (seed 0) of its slots' message checks (each the xxh64, seed 0, of the message's JSON) laid end to end as little-endian u64s. Slot s holds the JSON of the message whose record names the block and slot s, and that message's position is its position in the request body. A writer marks a block only when a record names every slot and the request body's message checks at those positions give the block's check; it writes version 2 when it marks no block. It cuts the block table and the block bodies before the first unmarked block of the trailing run (or the first block it sealed from loose messages), so the block that holds the newest messages, which the request body lacks until the next request, is rewritten at the next close without rewriting the blocks before it. A reader reads versions 1 to 3. It refuses a version 3 section with a marked block when the snapshot holds no request body, a marked block names a message the request body lacks, or the request body's messages for a marked block do not add up to the block's length, and folds the gate log; it checks a marked block's messages against its check when it first decodes the block. The mutation `snapshot_wire_unchecked` marks every block without its check, and nanocode-sim's `claude_gates_resume_refused` catches it, and with `--small-loose-blocks` a resumed session whose close marks no block fails `claude_gates_fold_wire_unused`. A reader before this version (build-531f44a and later releases) refuses version 3 as a section past the version it reads and folds the gate log. Every writer writes version 3 (`formats::fold_cold_writable`). The golden corpus holds `golden/claude_fold_cold-3.fixture`, a fold cold section and request body whose every block is marked. Its registry line is `unreleased`; it carries no 1.0 promise.
++- A file in Codex history (`codex_input_file` 1, `crates/core/types-core/src/responses/content.rs`, `crates/backends/codex/src/formats.rs`): a `ContentItem` or `FunctionOutputContent` of type `input_file` holding `file_data` (a `data:<type>;base64,...` URL) and an optional `filename`, as the Responses API takes a PDF in a user message and in a `function_call_output`. A reader before this version does not know the item, so a Codex history item holding one fails to decode and the whole message is lost; the writer waits for the registry. Until `formats::DEFAULT_INPUT_FILE` names a version, a prompt file becomes the text "Codex does not support inline document input yet; document <name> was not sent to the model." and a tool result file "[document omitted: Codex function call outputs carry text and images]", as before; a simulator writes `input_file` with `nanocode_backend_codex::sim::release_input_files` (nanocode-sim `--codex-input-files`). nanocode-sim's prompt_cache Codex check reads either shape off the wire, and the mutation `codex_input_file_ungated` writes `input_file` without the release. Its registry line is `unreleased`; it carries no 1.0 promise.
+ - The gate log's delta rows (`gatelog_delta` 1, `crates/core/gatelog/src/delta.rs`, `sqlite.rs`, `log.rs`): a sole-writer SQLite gate store (the local home store and Durable Objects) and the append-only Postgres log (`gatelog_log`) may keep a gate's body (`mws_gate`, `mws_log`) as a delta row instead of the gate's record: the byte 0x44, the record's version, flags and zstd level (0 for a record kept uncompressed), its epoch, sequence, turn, dictionary id, plain length and record length as varints, the length of a zstd frame and the frame, an xxh64 of the plain entries seeded with the session key rotated left by 17, then the record's own 8-byte check. The frame compresses the record's plain entries with a raw dictionary of the shipped dictionary the id names followed by the previous gate's plain entries. A reader decodes the frame against the gate before it and refuses the row unless the plain entries match their check; the store hands the plain entries to readers that decode them (`LiveSink::gate_plain`: the live context and the tail after a snapshot) and rebuilds the record for every other reader (recompressing at the stored level with the shipped dictionary, as the shard layout's rewrap does), refusing it unless it ends with the stored check and has the stored length, so those readers get the record bytes the writer appended. The mutation `delta_check_skipped` skips the plain check, and nanocode-sim has every delta row it writes check that it rebuilds its record and that a wrong predecessor never reads as other plain entries. A gate whose sequence is 1 modulo 32, a compaction gate, and a gate whose writer holds no copy of the gate before it stay whole records, so a gate decodes from at most 31 deltas after a whole record (`delta_keyframe_skipped` and `delta_compaction_chained` break each; their canaries are caught). A read that starts mid-chain reads from where it was asked and, only when its first row is a delta, again from the sequence below it that is 1 modulo 32, so a log with no delta rows reads what it read before. The row's last 8 bytes stay the record's check, so the head and tip queries' checks are unchanged. A reader that does not know delta rows fails to decode the row as a gate record, so writers write them only once `formats::DEFAULT_GATE_DELTA` names a version, after a nanocode-ts release reads them and every consumer has run it 24 h clean; a simulator or benchmark writes them with `--delta-gates` (`nanocode_gatelog::sim::release_gate_deltas`). Its registry line is `unreleased`; it carries no 1.0 promise.
+ - A compressed gate's framed chunk row (`gatelog_frame` 1, `crates/core/gatelog/src/wire.rs` `frame_chunks` and `GateChunks`): a gate written through zstd keeps its new chunks as one chunk row in place of a zstd frame per chunk. The row's hash is 32 zero bytes (no blake3 digest is), and its body is the dictionary id and the chunk count as varints, each chunk's hash and plain length as a varint, then one zstd frame, at the gate's level against the shipped dictionary, of the chunks end to end, so each chunk compresses against the ones before it in the gate (on the T workload's tool outputs, 0.330 of their plain bytes against 0.391 for a frame per chunk). The gate's flags set bit 4 (framed) and its decoded `compressed` is none: every store opens the frame where it reads a gate's chunk rows (`chunks_sqlite` for sole SQLite and Durable Objects, `chunks_log` and the live read of the append-only Postgres log, which also selects a framed gate's row 0 for the ordinals it is asked, the shard layout's `chunks_now`, `MemoryGates`) and hands each chunk out plain under its own ordinal and hash, which readers check as before; a host gate shard (nanocode-ts `gate_shard`) is given the plain rows the frame was made from. Gates written before keep one zstd frame per chunk row and readers decompress each as before (the golden `gatelog` fixtures hold them); no writer writes them. A reader without this version refuses the framed flag, so a build before it can't read a store a framed gate was written to. Its registry line is `unreleased`; it carries no 1.0 promise.
+ - The fold snapshot's turn index (`crates/runtime/gates/src/turns.rs`, `kept.rs`): an optional `turns` field in the head JSON of a gate log fold snapshot (versions 4 to 6), holding the turn records a session host keeps (each recent turn's request id, prompt, metadata, hand, first and last event sequence, outcome and note, as the agent runtime's gate log rebuilds them from the turn facts, past the resend window retired) and the event sequence they reach, with the window it was folded by, the live context's first gate sequence, how many live entries it covers and where the last of them sits, and where the walk of the gates' turn facts stopped (the open turn and prompt, and whether a summary is skipping entries). A reopened session that finds it still covering its live gates (same window, same first gate, same last covered entry) folds only the turn facts after it, so it decodes no prompt it already covered; it walks every turn fact otherwise. A session that seals a snapshot walks on from the index it restored or last sealed. A reader that does not know the field ignores it (the head is read with serde defaults and no unknown-field check since version 4), so writing it changes nothing for build-6207f41 or build-5716e5d. Every sealed snapshot writes it; build-0fff251 is the first nanocode-ts release that reads it. nanocode-sim checks each use against a fold of every turn fact in every scenario but `formats` (`gates_turn_index_stale`); the mutation `turn_index_stale` skips the gates after the index. It carries no 1.0 promise.

@@ -1,0 +1,186 @@
+diff --git a/DECISIONS.md b/DECISIONS.md
+index 3fd09aa89d7da380a2bb6c3d8335c339080971c6..6b8027496b4508b1bc816c965ccf9f8d636df80e 100644
+--- a/DECISIONS.md
++++ b/DECISIONS.md
+@@ -1,4 +1,5 @@
+ # Decisions
++- feat: Claude Read can request PDF pages through `WorkspaceHost.readPdf` on SDK 2276b7b3c (2026-12-21). A long PDF returns its first ten pages plus a continuation hint. Explicit ranges select up to twenty pages. The host returns a page count with either a small base64 PDF or ordered base64 JPEGs. This avoids rereading a PDF as text and bytes after inspecting it. A host without this capability returns null to retain whole-file reads. The built-in Cloudflare sandbox and deferred Hand forward the operation.
+ - feat: PDFs up to 20 MiB, other attachments up to 5 MiB (2026-12-21). Why: PDFs go whole to the model, and 5 MiB is small for a PDF. `Files.maxBytes(type)` gives 20 MiB to the types in `Files.promptFileTypes` and 5 MiB to the rest. Uploads, prompt media and the Cloudflare transport and composer take it per file; workspace reads serve PDFs up to 20 MiB and other files up to 8 MiB as before. An explicit numeric `maxBytes` still applies to every type, and the Vercel transport keeps its 3 MiB request limit. One 20 MiB PDF is about 27 MiB of base64, inside Claude's 32 MB request; two such PDFs in one turn exceed it, and nothing here refuses that turn yet. Checked: `npm run check:types`, and an `output/` harness at each limit and one byte over it for uploads, prompt media, reads, both transports and an explicit override; four of its six cases fail on the previous commit.
+ - chore(sdk): pin nanocode 7bd9f4040 (2026-12-16). Why: 7bd9f4040 reruns a recovered Code Mode cell whose session's journals loaded without a row for its call, where recovery reported an unknown outcome. A Vercel session killed after a cell's intent gate and before its journal row told the model the cell may have run and never reran it. durable-vercel's `waiting` drill on this build: strict passes for Claude (2/2) and Codex (3/3) with one charge, where both had 0 charges and the host-crash text; `charge` passes 4/4. Also in it: nanocode b8047d145 (macOS drag steps and ScreenCaptureKit lifecycle) and #1535. Checked: `SHIPPY_REMOTE_BUILD=0 node scripts/build.mjs` against the change on gak-9, and the release build.
+ - chore(sdk): pin nanocode 217e037f7 (2026-12-16). Why: nanocode.xyz, durable-cloudflare and durable-vercel move to the latest nanocode, master after 1.0.0 (86187501): the routed spawn's requested session id (1ea3663d), the Pi harness's per-turn task (f5cc2b0a), the cancelled psh command's stdin read (98c5223b), Claude's native request formatting (0143066a), MPP email-pass refusals (6fc2257c) and the crates.io packaging. No source here changed. A `SqlHost` must still declare `dialect: 'sqlite'` or `sole_writer: true` to get SQLite statements: one that declares neither is taken for PostgreSQL (`store::configure_pg(!gate_shard && !sole_writer)`) and fails its first open on SQLite with `no such function: set_config`, which is what broke nanocode.xyz's sqlite-wasm host, and the append-only gate log refuses a SQLite host that is not the sole writer. Checked: `SHIPPY_REMOTE_BUILD=0 node scripts/build.mjs` at 217e037f7 on gak-9 (17 m 31 s cold), and an `output/` harness that opens a session over sqlite-wasm in Node opens with `dialect: 'sqlite'` and writes `mws_root`, `mws_gate` and `mws_template`.
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 7a625e126b6e7174d9510310075b088b24fb1115..062411c8b8f1481e5c6c1c569b9728f539eff378 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -2790,6 +2790,18 @@ async function create(
+         }
+         case 'cell_read':
+           return await readBytes(internal.workspace(), cellPath(request.cwd, request.path))
++        case 'pdf_read': {
++          const workspace = internal.workspace()
++          if (!workspace.readPdf) return null
++          const pdf = await workspace.readPdf(
++            request.path,
++            request.first === undefined ? undefined : { first: request.first, last: request.last },
++          )
++          if (!pdf) return null
++          return 'document' in pdf
++            ? { page_count: pdf.pageCount, document: pdf.document }
++            : { page_count: pdf.pageCount, images: pdf.images }
++        }
+         case 'cell_write': {
+           const workspace = internal.workspace()
+           const target = cellPath(request.cwd, request.path)
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index 4927dad60de184bbc4cfcc99749620cb5e4d2506..c9b6dbc6a5085187c4b54ffe0e0d074fa066f79c 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -510,11 +510,16 @@ export type ShellRun = { command: string; cwd: string; timeout_ms: number | null
+ 
+ export type ShellOutput = { stdout: string; stderr: string; exit_code: number; truncated: boolean }
+ 
++export type PdfRange = { first: number; last: number }
++
++export type PdfPages = { pageCount: number } & ({ document: string } | { images: string[] })
++
+ export type WorkspaceHost = {
+   instructions?: string
+   read(path: string): Promise<string | null>
+   write(path: string, contents: string): Promise<void>
+   readBytes?(path: string): Promise<Uint8Array>
++  readPdf?(path: string, range?: PdfRange): Promise<PdfPages | null>
+   writeBytes?(path: string, data: Uint8Array, append: boolean): Promise<void>
+   remove(path: string): Promise<void>
+   run(request: ShellRun, signal: AbortSignal): Promise<ShellOutput>
+diff --git a/src/Hand.ts b/src/Hand.ts
+index a702c64f49f3625be428df1f81d99d271fcb4aba..5a3d1d96cb815a7a372b5df058a1f10ce667176b 100644
+--- a/src/Hand.ts
++++ b/src/Hand.ts
+@@ -789,6 +789,10 @@ function deferred(slot: Spare['slot']): Contracts.WorkspaceHost {
+     read: (path) => target().read(path),
+     write: (path, contents) => target().write(path, contents),
+     readBytes: (path) => AgentRuntime.readBytes(target(), path),
++    readPdf: (path, range) => {
++      const workspace = target()
++      return workspace.readPdf ? workspace.readPdf(path, range) : Promise.resolve(null)
++    },
+     writeBytes: (path, data, append) => AgentRuntime.writeBytes(target(), path, data, append),
+     remove: (path) => target().remove(path),
+     run: (request, signal) => target().run(request, signal),
+diff --git a/src/cloudflare/Sandbox.ts b/src/cloudflare/Sandbox.ts
+index 57236072606d901bcff600c1e0ddf7518dc74cc9..4149387c2e0f5a8b84dbe7d25c08ac84c42c5a81 100644
+--- a/src/cloudflare/Sandbox.ts
++++ b/src/cloudflare/Sandbox.ts
+@@ -222,6 +222,16 @@ export function create<E extends Env = Env>(options: create.Options<E>): create.
+       })
+     }
+ 
++    readPdf(
++      call: Call,
++      path: string,
++      range?: Contracts.PdfRange,
++    ): Promise<Contracts.PdfPages | null> {
++      return withHost(this.env, call, (host) =>
++        host.readPdf ? host.readPdf(path, range) : Promise.resolve(null),
++      )
++    }
++
+     remove(call: Call, path: string): Promise<void> {
+       return withHost(this.env, call, (host) => host.remove(path))
+     }
+diff --git a/src/cloudflare/internal/SandboxClient.ts b/src/cloudflare/internal/SandboxClient.ts
+index e739f247713664b4d989073fb693ca27c67a1787..5600e1d972f8a1b3e52df02d7e4356d02033ef2f 100644
+--- a/src/cloudflare/internal/SandboxClient.ts
++++ b/src/cloudflare/internal/SandboxClient.ts
+@@ -26,6 +26,7 @@ export type Service = {
+   invalidate(call: Pick<Call, 'object' | 'scope'>): Promise<void>
+   read(call: Call, path: string): Promise<string | null>
+   readBytes(call: Call, path: string): Promise<Uint8Array>
++  readPdf?(call: Call, path: string, range?: Contracts.PdfRange): Promise<Contracts.PdfPages | null>
+   remove(call: Call, path: string): Promise<void>
+   run(call: Call, request: ShellRun): Promise<ShellRunResult>
+   wasm(call: Call, request: WasmRun): Promise<WasmRunResult>
+@@ -80,6 +81,10 @@ export function workspace(
+       return current().read(nextCall(false), path)
+     },
+     readBytes: (path) => current().readBytes(nextCall(false), path),
++    readPdf: (path, range) => {
++      const service = current()
++      return service.readPdf ? service.readPdf(nextCall(false), path, range) : Promise.resolve(null)
++    },
+     remove: (path) => {
+       knownReads?.clear()
+       stateCall.workspaceEmpty = false
+diff --git a/src/wasm/workspace.rs b/src/wasm/workspace.rs
+index fe41021e1be63a234b6e4fcb4a23523ca65012ad..ab6994a9d11841a4e5e11ff047f30f92084fe793 100644
+--- a/src/wasm/workspace.rs
++++ b/src/wasm/workspace.rs
+@@ -2,7 +2,7 @@ use std::path::Path;
+ 
+ use nanocode::process::{
+     ExecCommand, ExecCommandResult, FileHost, ForegroundCommand, ForegroundExecutor,
+-    ForegroundOutput, ProcessFuture, ShellExecutor, WriteStdin, effective_token_limit,
++    ForegroundOutput, PdfPages, ProcessFuture, ShellExecutor, WriteStdin, effective_token_limit,
+     redact_and_limit,
+ };
+ use serde::Deserialize;
+@@ -14,6 +14,19 @@ pub struct HostFiles;
+ 
+ pub struct HostShell;
+ 
++#[derive(Deserialize)]
++#[serde(untagged, deny_unknown_fields)]
++enum RenderedPdf {
++    Document {
++        page_count: u32,
++        document: String,
++    },
++    Images {
++        page_count: u32,
++        images: Vec<String>,
++    },
++}
++
+ #[derive(Deserialize)]
+ struct Ran {
+     stdout: String,
+@@ -117,6 +130,39 @@ impl FileHost for HostFiles {
+         })
+     }
+ 
++    fn read_pdf<'a>(
++        &'a self,
++        path: &'a Path,
++        range: Option<(u32, u32)>,
++    ) -> ProcessFuture<'a, Result<Option<PdfPages>, String>> {
++        Box::pin(async move {
++            let mut request = json!({"op": "pdf_read", "path": text(path)?});
++            if let Some((first, last)) = range {
++                request["first"] = first.into();
++                request["last"] = last.into();
++            }
++            match call(request).await.map_err(failure)? {
++                Value::Null => Ok(None),
++                reply => {
++                    let pdf: RenderedPdf = serde_json::from_value(reply)
++                        .map_err(|error| format!("pdf_read reply: {error}"))?;
++                    Ok(Some(match pdf {
++                        RenderedPdf::Document {
++                            page_count,
++                            document,
++                        } => PdfPages::Document {
++                            page_count,
++                            data: document,
++                        },
++                        RenderedPdf::Images { page_count, images } => {
++                            PdfPages::Images { page_count, images }
++                        }
++                    }))
++                }
++            }
++        })
++    }
++
+     fn remove<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
+         Box::pin(async move {
+             call(json!({"op": "file_remove", "path": text(path)?}))

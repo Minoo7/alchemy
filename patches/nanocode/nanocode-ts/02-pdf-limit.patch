@@ -1,0 +1,167 @@
+diff --git a/DECISIONS.md b/DECISIONS.md
+index 1773588547cf296bf3e119e248fe2f995951a71e..3fd09aa89d7da380a2bb6c3d8335c339080971c6 100644
+--- a/DECISIONS.md
++++ b/DECISIONS.md
+@@ -1,4 +1,5 @@
+ # Decisions
++- feat: PDFs up to 20 MiB, other attachments up to 5 MiB (2026-12-21). Why: PDFs go whole to the model, and 5 MiB is small for a PDF. `Files.maxBytes(type)` gives 20 MiB to the types in `Files.promptFileTypes` and 5 MiB to the rest. Uploads, prompt media and the Cloudflare transport and composer take it per file; workspace reads serve PDFs up to 20 MiB and other files up to 8 MiB as before. An explicit numeric `maxBytes` still applies to every type, and the Vercel transport keeps its 3 MiB request limit. One 20 MiB PDF is about 27 MiB of base64, inside Claude's 32 MB request; two such PDFs in one turn exceed it, and nothing here refuses that turn yet. Checked: `npm run check:types`, and an `output/` harness at each limit and one byte over it for uploads, prompt media, reads, both transports and an explicit override; four of its six cases fail on the previous commit.
+ - chore(sdk): pin nanocode 7bd9f4040 (2026-12-16). Why: 7bd9f4040 reruns a recovered Code Mode cell whose session's journals loaded without a row for its call, where recovery reported an unknown outcome. A Vercel session killed after a cell's intent gate and before its journal row told the model the cell may have run and never reran it. durable-vercel's `waiting` drill on this build: strict passes for Claude (2/2) and Codex (3/3) with one charge, where both had 0 charges and the host-crash text; `charge` passes 4/4. Also in it: nanocode b8047d145 (macOS drag steps and ScreenCaptureKit lifecycle) and #1535. Checked: `SHIPPY_REMOTE_BUILD=0 node scripts/build.mjs` against the change on gak-9, and the release build.
+ - chore(sdk): pin nanocode 217e037f7 (2026-12-16). Why: nanocode.xyz, durable-cloudflare and durable-vercel move to the latest nanocode, master after 1.0.0 (86187501): the routed spawn's requested session id (1ea3663d), the Pi harness's per-turn task (f5cc2b0a), the cancelled psh command's stdin read (98c5223b), Claude's native request formatting (0143066a), MPP email-pass refusals (6fc2257c) and the crates.io packaging. No source here changed. A `SqlHost` must still declare `dialect: 'sqlite'` or `sole_writer: true` to get SQLite statements: one that declares neither is taken for PostgreSQL (`store::configure_pg(!gate_shard && !sole_writer)`) and fails its first open on SQLite with `no such function: set_config`, which is what broke nanocode.xyz's sqlite-wasm host, and the append-only gate log refuses a SQLite host that is not the sole writer. Checked: `SHIPPY_REMOTE_BUILD=0 node scripts/build.mjs` at 217e037f7 on gak-9 (17 m 31 s cold), and an `output/` harness that opens a session over sqlite-wasm in Node opens with `dialect: 'sqlite'` and writes `mws_root`, `mws_gate` and `mws_template`.
+ - feat: `AgentRuntime.deliverToolResult`, `AgentRuntime.cancelToolCalls` and `tools.recover` complete host async tools, and nanocode is pinned at ffd8cde3f (2026-12-10, issue #273). Why: with `async_tool_yield_ms` a slow host tool returned `status: running`, but a host could not finish it from outside `call`, could not stop it, and lost it when the runtime was disposed (the resumed request carried the host-crash error). What: `call` returns `Contracts.running` to leave the call open, `deliverToolResult({ call_id, content, is_error })` finishes it (a delivery before the call opens is buffered), and `cancelToolCalls()` finishes every open call as `failed` with the stopped text. `Contracts.stoppedToolCall` holds that text. `tools.recover(name, signal, context)` answers for a call that was still running when the runtime stopped: nanocode ffd8cde3f revives the call through `Tools::with_tool_recovery`, which `src/wasm/tools.rs` wires to the `tool_recover` op (`error`, `output` or `unknown`). The Cloudflare `App` tools take an optional `recover`. Not built: an HTTP route that delivers a result to a Cloudflare session from outside. Checked: `SHIPPY_REMOTE_BUILD=0 npm run build` passes at ffd8cde3f on 0768559, and `npm run check:types` passes on b7dce3d. The build on b7dce3d stops in `scripts/psh.mjs` and `scripts/python.mjs`, which read `pin.revision` while `psh-revision.json` and `python-revision.json` hold `commit`, and with both sources set `psh-utils` does not compile against `psh_engine` (no `Held`). The `output/async` harness passes on a mock (`late.ts` deliver, cancel, recover, recover --hold, and `host.ts` off, --async, --async --hold, --async --fail) and on the Messages API with claude-sonnet-5-5 (deliver: 3 requests, late `completed`; cancel: 3 requests, late `failed`; recover after disposal and reopen on the same sqlite file: 4 requests, late `completed`).
+diff --git a/src/client/Transport.ts b/src/client/Transport.ts
+index 3baf289de5fbb563a2c31a9d0e900e68516c6acb..8e164e9648c3bc51c52ca2b4b10434451b7ffe66 100644
+--- a/src/client/Transport.ts
++++ b/src/client/Transport.ts
+@@ -9,6 +9,7 @@ export type Attachment = InternalFiles.Attachment
+ export type Files = {
+   blob?(url: string, signal?: AbortSignal): Promise<Blob>
+   maxBytes?: number
++  maxBytesFor?(type: string): number
+   maxFiles?: number
+   read(path: string, signal?: AbortSignal): Promise<Blob>
+   scope?(): string | undefined
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index a31c175bdfd8e88109c965415bbc55b7df898b41..1584601fa6f934835da1485fd0a5b11951d893e2 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -5,6 +5,7 @@ import * as ServerEvents from '../client/ServerEvents.ts'
+ import type * as Transcript from '../client/Transcript.ts'
+ import * as ClientTransport from '../client/Transport.ts'
+ import type * as Contracts from '../Contracts.ts'
++import * as Files from '../internal/Files.ts'
+ 
+ export type Session = {
+   cursor?: number
+@@ -315,7 +316,7 @@ export function create(options: create.Options): create.ReturnType {
+       .filter((item) => item.type.startsWith('image/'))
+       .map((item) => item.path)
+     const files = attachments
+-      .filter((item) => item.type === 'application/pdf')
++      .filter((item) => Files.promptFileTypes.has(item.type))
+       .map((item) => item.path)
+     return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+   }
+@@ -369,7 +370,8 @@ export function create(options: create.Options): create.ReturnType {
+         if (!response.ok) throw new Error(await failure(response))
+         return new Blob([await response.arrayBuffer()], { type: match[1] })
+       },
+-      maxBytes: 5 * 1024 * 1024,
++      maxBytes: Files.maxPdfBytes,
++      maxBytesFor: Files.maxBytes,
+       scope: () => state.id,
+       async upload(file, name, signal, progress) {
+         if (!state.id) {
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 86e341a8f160b5b787709dc0ccc4dbcae70a855a..8d89667e53d9ec241b681f2fa152c0ac9964a03d 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -5899,9 +5899,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+     if (request.method !== 'POST' || rest) return json({ error: 'method not allowed' }, 405)
+     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
+-    if (Number(request.headers.get('content-length') ?? 0) > Files.maxUploadBytes) {
++    if (Number(request.headers.get('content-length') ?? 0) > Files.maxPdfBytes) {
+       await request.body?.cancel().catch(() => undefined)
+-      return json({ error: 'attachments are at most ' + Files.maxUploadBytes + ' bytes' }, 413)
++      return json({ error: 'attachments are at most ' + Files.maxPdfBytes + ' bytes' }, 413)
+     }
+     const key = warmKey(params.account, params.name, scope)
+     const held = warm.get(key)
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index c9c4024b312fb11e67c864c1f75c3337eeb90b31..55a164227e428096f117e434140521bc293a4ca8 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -7,6 +7,8 @@ export const uploads = '/workspace/uploads'
+ 
+ export const maxUploadBytes = 5 * 1024 * 1024
+ 
++export const maxPdfBytes = 20 * 1024 * 1024
++
+ export const maxResponseBytes = 8 * 1024 * 1024
+ 
+ export const maxUploads = 64
+@@ -22,6 +24,10 @@ export const promptImageTypes: ReadonlySet<string> = new Set([
+ 
+ export const promptFileTypes: ReadonlySet<string> = new Set(['application/pdf'])
+ 
++export function maxBytes(type: string): number {
++  return promptFileTypes.has(type) ? maxPdfBytes : maxUploadBytes
++}
++
+ export type Attachment = { name: string; path: string; type: string; size: number }
+ 
+ export type Options = { root?: string; maxBytes?: number }
+@@ -116,14 +122,14 @@ export async function response(
+   const stat = await fs.stat(path).catch(() => null)
+   if (!stat) return problem('no such file', 404)
+   if (stat.kind !== 'file') return problem('not a file', 400)
+-  const limit = options.maxBytes ?? maxResponseBytes
+-  if (stat.size > limit)
+-    return problem(
+-      'the file has ' + stat.size + ' bytes; files up to ' + limit + ' bytes are served',
+-      413,
+-    )
++  const tooLarge = (limit: number) =>
++    problem('the file has ' + stat.size + ' bytes; files up to ' + limit + ' bytes are served', 413)
++  const ceiling = options.maxBytes ?? maxPdfBytes
++  if (stat.size > ceiling) return tooLarge(ceiling)
+   const bytes = await fs.read(path)
+   const type = sniff(bytes)
++  const limit = options.maxBytes ?? (promptFileTypes.has(type) ? maxPdfBytes : maxResponseBytes)
++  if (stat.size > limit) return tooLarge(limit)
+   const inline = type.startsWith('image/') || type.startsWith('text/') || type === 'application/pdf'
+   const name = path.slice(path.lastIndexOf('/') + 1)
+   return new Response(bytes.slice().buffer as ArrayBuffer, {
+@@ -176,7 +182,8 @@ export async function upload(
+   bytes: Uint8Array,
+   options: UploadOptions = {},
+ ): Promise<Attachment | Response> {
+-  const limit = options.maxBytes ?? maxUploadBytes
++  const type = sniff(bytes).split(';')[0]!
++  const limit = options.maxBytes ?? maxBytes(type)
+   if (bytes.length > limit) return problem('attachments are at most ' + limit + ' bytes', 413)
+   const dir = options.dir ?? uploads
+   const existing = (await fs.stat(dir).catch(() => null))
+@@ -194,7 +201,7 @@ export async function upload(
+   if (!replacing) for (let n = 2; taken.has(chosen); n++) chosen = stem + '-' + n + extension
+   const path = dir + '/' + chosen
+   await write(fs, path, bytes)
+-  return { name: chosen, path, type: sniff(bytes).split(';')[0]!, size: bytes.length }
++  return { name: chosen, path, type, size: bytes.length }
+ }
+ 
+ function base64(bytes: Uint8Array): string {
+@@ -221,9 +228,10 @@ export async function promptMedia(
+     if (typeof raw !== 'string') continue
+     const path = resolve(raw, options.root)
+     const stat = path ? await fs.stat(path).catch(() => null) : null
+-    if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxUploadBytes)) continue
++    if (!path || stat?.kind !== 'file' || stat.size > (options.maxBytes ?? maxPdfBytes)) continue
+     const bytes = await fs.read(path)
+     const type = sniff(bytes)
++    if (stat.size > (options.maxBytes ?? maxBytes(type))) continue
+     if (promptImageTypes.has(type)) {
+       if (media.images.length + media.files.length < (options.max ?? maxPromptAttachments))
+         media.images.push(dataUrl(bytes, type))
+diff --git a/src/react/Attachments.tsx b/src/react/Attachments.tsx
+index 146fe9f37b67b34a08e4e1dc105b309c77972ae1..55900fdadc15a65413ab4c10d02bdd246c15e946 100644
+--- a/src/react/Attachments.tsx
++++ b/src/react/Attachments.tsx
+@@ -136,14 +136,15 @@ export function useAttachments(
+           ])
+           continue
+         }
+-        if (files.maxBytes !== undefined && file.size > files.maxBytes) {
++        const limit = files.maxBytesFor?.(file.type) ?? files.maxBytes
++        if (limit !== undefined && file.size > limit) {
+           setItems((current) => [
+             ...current,
+             {
+               ...base,
+               status: 'failed',
+               reason: 'too-large',
+-              error: `larger than ${Format.bytes(files.maxBytes!)}`,
++              error: `larger than ${Format.bytes(limit)}`,
+             },
+           ])
+           continue

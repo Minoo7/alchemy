@@ -1,0 +1,655 @@
+diff --git a/crates/backends/claude/client/src/openai_responses.rs b/crates/backends/claude/client/src/openai_responses.rs
+index 8b2f6d1b647180c9b900509015806a38a923b052..01b3b29c05f6a35d86569feae7f8e15d3fbcec0a 100644
+--- a/crates/backends/claude/client/src/openai_responses.rs
++++ b/crates/backends/claude/client/src/openai_responses.rs
+@@ -466,18 +466,8 @@ fn push_user_block(
+             }
+         }
+         "document" => {
+-            if block
+-                .get("source")
+-                .and_then(|source| source.get("type"))
+-                .and_then(Value::as_str)
+-                == Some("text")
+-                && let Some(data) = block
+-                    .get("source")
+-                    .and_then(|source| source.get("data"))
+-                    .and_then(Value::as_str)
+-                && !data.is_empty()
+-            {
+-                pending.push(json!({ "type": "input_text", "text": data }));
++            if let Some(document) = translate_document_block(block) {
++                pending.push(document);
+             }
+         }
+         "tool_result" => {
+@@ -790,6 +780,20 @@ fn reconcile_input_items(input: Vec<Value>) -> Vec<Value> {
+     out
+ }
+ 
++fn translate_document_block(block: &Value) -> Option<Value> {
++    let source = block.get("source")?;
++    let data = source.get("data")?.as_str().filter(|s| !s.is_empty())?;
++    match source.get("type")?.as_str()? {
++        "text" => Some(json!({"type": "input_text", "text": data})),
++        "base64" if source.get("media_type")?.as_str()? == "application/pdf" => Some(json!({
++            "type": "input_file",
++            "filename": "document.pdf",
++            "file_data": format!("data:application/pdf;base64,{data}"),
++        })),
++        _ => None,
++    }
++}
++
+ fn translate_image_block(block: &Value, detail: &str) -> Option<Value> {
+     let source = block.get("source")?.as_object()?;
+     let kind = source.get("type").and_then(Value::as_str)?;
+@@ -830,10 +834,13 @@ fn translate_tool_result_content(content: Option<&Value>, image_detail: &str) ->
+ }
+ 
+ fn translate_tool_result_blocks(blocks: &[Value], image_detail: &str) -> Value {
+-    let has_image = blocks
+-        .iter()
+-        .any(|block| block.get("type").and_then(Value::as_str) == Some("image"));
+-    if has_image {
++    let has_media = blocks.iter().any(|block| {
++        matches!(
++            block.get("type").and_then(Value::as_str),
++            Some("image" | "document")
++        )
++    });
++    if has_media {
+         let mut items = Vec::with_capacity(blocks.len());
+         for block in blocks {
+             match block.get("type").and_then(Value::as_str) {
+@@ -849,6 +856,11 @@ fn translate_tool_result_blocks(blocks: &[Value], image_detail: &str) -> Value {
+                         items.push(image);
+                     }
+                 }
++                Some("document") => {
++                    if let Some(document) = translate_document_block(block) {
++                        items.push(document);
++                    }
++                }
+                 _ => {
+                     if let Ok(text) = serde_json::to_string(block) {
+                         items.push(json!({ "type": "input_text", "text": text }));
+diff --git a/crates/backends/claude/src/agent.rs b/crates/backends/claude/src/agent.rs
+index be22b0ac96ce07c8af694aed05645ea983bdc6b5..cbcb9f9c624bb8d56b72b345b14401b83337f91f 100644
+--- a/crates/backends/claude/src/agent.rs
++++ b/crates/backends/claude/src/agent.rs
+@@ -250,6 +250,8 @@ fn tail_start(bytes: &[u8], side: usize) -> usize {
+     0
+ }
+ 
++pub(crate) use event::estimate_message_tokens;
++
+ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+     (utf16_units(text.as_bytes()) as u64).div_ceil(4)
+ }
+diff --git a/crates/backends/claude/src/agent/event.rs b/crates/backends/claude/src/agent/event.rs
+index 7448dcf7701a08cde34ca03ca803cb97dc8b9cb2..00f15f6296e0f7cee543a3cda602af2e9c8552a9 100644
+--- a/crates/backends/claude/src/agent/event.rs
++++ b/crates/backends/claude/src/agent/event.rs
+@@ -253,8 +253,10 @@ fn needs_event_sanitization(value: &Value) -> bool {
+     match value {
+         Value::Array(items) => items.iter().any(needs_event_sanitization),
+         Value::Object(object) => {
+-            if object.get("type").and_then(Value::as_str) == Some("image")
+-                && let Some(source) = object.get("source").and_then(Value::as_object)
++            if matches!(
++                object.get("type").and_then(Value::as_str),
++                Some("image" | "document")
++            ) && let Some(source) = object.get("source").and_then(Value::as_object)
+                 && source.get("type").and_then(Value::as_str) == Some("base64")
+                 && source
+                     .get("data")
+@@ -288,8 +290,10 @@ fn sanitize_event_value_in_place(value: &mut Value) -> bool {
+         }
+         Value::Object(object) => {
+             let mut changed = false;
+-            if object.get("type").and_then(Value::as_str) == Some("image")
+-                && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
++            if matches!(
++                object.get("type").and_then(Value::as_str),
++                Some("image" | "document")
++            ) && let Some(source) = object.get_mut("source").and_then(Value::as_object_mut)
+                 && source.get("type").and_then(Value::as_str) == Some("base64")
+                 && let Some(data_len) = source
+                     .get("data")
+@@ -324,6 +328,16 @@ fn sanitize_event_value_in_place(value: &mut Value) -> bool {
+     }
+ }
+ 
++pub(crate) fn estimate_message_tokens(json: &str) -> u64 {
++    if json.contains(r#""base64""#)
++        && let Ok(mut message) = serde_json::from_str::<Value>(json)
++        && sanitize_event_value_in_place(&mut message)
++    {
++        return super::estimate_text_tokens(&message.to_string());
++    }
++    super::estimate_text_tokens(json)
++}
++
+ fn sanitize_event_value<'a>(value: &'a Value) -> Cow<'a, Value> {
+     if !needs_event_sanitization(value) {
+         return Cow::Borrowed(value);
+diff --git a/crates/backends/claude/src/agent/rounds.rs b/crates/backends/claude/src/agent/rounds.rs
+index 23e7a6e1a38a0a5eac217a892f6d809ce94c6a67..ae5a52e6f0d111df77d313f9fd204d006510b891 100644
+--- a/crates/backends/claude/src/agent/rounds.rs
++++ b/crates/backends/claude/src/agent/rounds.rs
+@@ -983,7 +983,7 @@ pub(super) fn run_rounds<'a>(
+                 conversation.advance_boundary();
+                 let appended_tokens: u64 = pending[appended_start..]
+                     .iter()
+-                    .map(|msg| msg.with_json(estimate_text_tokens).unwrap_or(0))
++                    .map(|msg| msg.with_json(estimate_message_tokens).unwrap_or(0))
+                     .fold(0u64, u64::saturating_add);
+                 conversation.active_context_tokens = response
+                     .usage
+diff --git a/crates/backends/claude/src/durability/fold.rs b/crates/backends/claude/src/durability/fold.rs
+index 237e886a288d2e671be2e1c06208d1dc8b5ae8ed..e5fac4533b777fd526e7850ffaf755be5b84fcce 100644
+--- a/crates/backends/claude/src/durability/fold.rs
++++ b/crates/backends/claude/src/durability/fold.rs
+@@ -4288,12 +4288,12 @@ impl ClaudeFold {
+         match &self.answered {
+             Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
+                 let tokens = match self.messages.last() {
+-                    Some(Kept::Raw(raw)) => crate::agent::estimate_text_tokens(&raw.json),
++                    Some(Kept::Raw(raw)) => crate::agent::estimate_message_tokens(&raw.json),
+                     Some(Kept::Cold(block, slot)) => {
+-                        crate::agent::estimate_text_tokens(&cold_raw(&block, slot).json())
++                        crate::agent::estimate_message_tokens(&cold_raw(&block, slot).json())
+                     }
+                     Some(Kept::Message(boxed)) => serde_json::to_string(&boxed.0)
+-                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json)),
++                        .map_or(0, |json| crate::agent::estimate_message_tokens(&json)),
+                     Some(Kept::Indexed(_)) | None => 0,
+                 };
+                 answered.tokens.saturating_add(tokens)
+diff --git a/crates/backends/claude/src/host_tools.rs b/crates/backends/claude/src/host_tools.rs
+index e71b238cb7935a3c5191f75cb4f8103a9c2b48e3..30447b4059495a66aaea1af4cd4e52c5b027ae45 100644
+--- a/crates/backends/claude/src/host_tools.rs
++++ b/crates/backends/claude/src/host_tools.rs
+@@ -14,7 +14,7 @@ use crate::tools::{
+     text_files,
+ };
+ use nanocode_agent_core::input::ImageDetail;
+-use nanocode_process_contracts::{FileHost, ForegroundCommand, ForegroundExecutor};
++use nanocode_process_contracts::{FileHost, ForegroundCommand, ForegroundExecutor, PdfPages};
+ use nanocode_sync::future::{AbortHandle, abortable};
+ use nanocode_sync::{Atom, Signal};
+ use nanocode_sys::base64::STANDARD;
+@@ -176,30 +176,87 @@ impl HostFileTool {
+ 
+     async fn read_pdf(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
+         text_files::check(&self.name, input)?;
+-        if input.get("pages").is_some() {
+-            return Err(
+-                "pages needs PDF page rendering, which this host does not provide; omit pages to read the whole PDF"
+-                    .into(),
+-            );
+-        }
++        let requested = crate::tools::pdf::requested(input)?;
+         if input.get("offset").is_some() || input.get("limit").is_some() {
+             return Err(
+                 "offset and limit apply to text lines or notebook cells; use pages for PDF files"
+                     .into(),
+             );
+         }
+-        let bytes = self
+-            .files
+-            .read_bytes(path)
+-            .await?
+-            .ok_or_else(|| self.missing())?;
+-        let text = text_files::pdf_read(path, &bytes)?;
++        let Some(pdf) = self.files.read_pdf(path, requested).await? else {
++            if requested.is_some() {
++                return Err(
++                    "pages needs PDF page rendering, which this host does not provide; omit pages to read the whole PDF"
++                        .into(),
++                );
++            }
++            let bytes = self
++                .files
++                .read_bytes(path)
++                .await?
++                .ok_or_else(|| self.missing())?;
++            return Self::document(path, &bytes);
++        };
++        let (page_count, images) = match pdf {
++            PdfPages::Document { page_count, data } => {
++                let limit = crate::tools::pdf::MAX_DOCUMENT_BYTES;
++                if requested.is_some()
++                    || page_count == 0
++                    || page_count > crate::tools::pdf::PAGES_AT_ONCE
++                {
++                    return Err(
++                        "PDF renderer returned a document instead of requested pages".into(),
++                    );
++                }
++                if data.len() as u64 > limit.div_ceil(3) * 4 {
++                    return Err("PDF exceeds the whole-document limit. Use pages.".into());
++                }
++                let bytes = STANDARD.decode(&data).map_err(|_| "invalid PDF encoding")?;
++                if bytes.len() as u64 > limit {
++                    return Err("PDF exceeds the whole-document limit. Use pages.".into());
++                }
++                return Self::document(path, &bytes);
++            }
++            PdfPages::Images { page_count, images } => (page_count, images),
++        };
++        let (first, last) = crate::tools::pdf::range(requested, page_count)?;
++        if images.len() != (last - first + 1) as usize {
++            return Err(format!(
++                "PDF renderer returned {} pages for pages {first}-{last}",
++                images.len()
++            ));
++        }
++        let mut content = Vec::new();
++        if requested.is_none()
++            && let Some(text) = crate::tools::pdf::more(page_count, last)
++        {
++            content.push(ToolOutputContent::InputText { text });
++        }
++        for (page, image) in (first..=last).zip(&images) {
++            content.push(ToolOutputContent::InputText {
++                text: crate::tools::pdf::page_label(page, page_count),
++            });
++            content.push(ToolOutputContent::InputImage {
++                image_url: format!("data:image/jpeg;base64,{image}"),
++                detail: ImageDetail::Auto,
++            });
++        }
++        Ok(crate::claude_output::media(content).with_metadata(json!({
++            "kind": "pdf",
++            "total_pages": page_count,
++            "first_page": first,
++            "last_page": last,
++        })))
++    }
++
++    fn document(path: &Path, bytes: &[u8]) -> Result<ToolOutput, String> {
++        let text = text_files::pdf_read(path, bytes)?;
+         let content = match crate::sim::mutated(crate::sim::Mutation::HostReadPdfDropped) {
+             true => vec![ToolOutputContent::InputText { text }],
+             false => vec![
+                 ToolOutputContent::InputText { text },
+                 ToolOutputContent::InputFile {
+-                    file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
++                    file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(bytes)),
+                     filename: None,
+                 },
+             ],
+diff --git a/crates/backends/claude/src/prompt.rs b/crates/backends/claude/src/prompt.rs
+index 5225577f344e4e29effa3d0d8f2ebc18c601375b..d62b9bd7451fcbe4bc75b7207ddcb1a6995dd901 100644
+--- a/crates/backends/claude/src/prompt.rs
++++ b/crates/backends/claude/src/prompt.rs
+@@ -1,9 +1,9 @@
++use crate::durability_rt::BlobUrl;
+ use crate::{ContentBlock, Message, Role};
+ use nanocode_agent_core::{
+     NanocodeError, Result,
+     input::{Prompt, PromptInput, PromptMessageRole, UserInput},
+ };
+-use crate::durability_rt::BlobUrl;
+ #[cfg(not(nanocode_gates_only))]
+ use nanocode_image::prepare_base64_images;
+ use nanocode_sys::base64::STANDARD;
+@@ -18,7 +18,7 @@ const IMAGE_PATCH: u32 = 28;
+ const MAX_IMAGES: usize = 20;
+ const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+ 
+-const MAX_DOCUMENT_BYTES: usize = 10 * 1024 * 1024;
++const MAX_DOCUMENT_BYTES: usize = crate::tools::pdf::MAX_DOCUMENT_BYTES as usize;
+ const MAX_FILENAME_BYTES: usize = 255;
+ 
+ fn invalid(message: impl Into<String>) -> NanocodeError {
+diff --git a/crates/backends/claude/tools/src/tools/media.rs b/crates/backends/claude/tools/src/tools/media.rs
+index 364eeb5fe5ebfed9faaf9c7a2de5588560a7b4b2..fedea5047aacd371874f1d238c9514cfb6993df4 100644
+--- a/crates/backends/claude/tools/src/tools/media.rs
++++ b/crates/backends/claude/tools/src/tools/media.rs
+@@ -16,9 +16,7 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
+ const MAX_IMAGE_EDGE: u32 = 2576;
+ const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
+ const MAX_MEDIA: usize = 20 * 1024 * 1024;
+-const PDF_PAGES_AT_ONCE: u32 = 10;
+-const PDF_PAGES_PER_READ: u32 = 20;
+-const PDFINFO_TIMEOUT: Duration = Duration::from_secs(10);
++const MAX_PDF_SOURCE: u64 = super::text_files::MAX_PDF_BYTES;
+ const MAX_TEXT: usize = 64 * 1024;
+ const MAX_BLOCKS: usize = 256;
+ 
+@@ -70,13 +68,10 @@ pub(crate) fn read(
+                 .into(),
+         );
+     }
+-    if pdf && input.get("pages").is_none() {
+-        return read_whole_pdf(path, options, session).map(Some);
+-    }
+-    let bytes = read_bytes(path, MAX_SOURCE)?;
+     if pdf {
+-        return read_pdf(&bytes, input, options, session).map(Some);
++        return read_pdf(path, &prefix[..count], input, options, session).map(Some);
+     }
++    let bytes = read_bytes(path, MAX_SOURCE)?;
+     if is_image {
+         let block = image_block(&bytes)?;
+         return Ok(Some(
+@@ -184,98 +179,44 @@ fn fit_within(width: u32, height: u32) -> (u32, u32) {
+     (width.max(1.0) as u32, height.max(1.0) as u32)
+ }
+ 
+-fn page_range(input: &Value, total: u32) -> Result<(u32, u32), String> {
+-    let Some(value) = input.get("pages") else {
+-        if total > 10 {
+-            return Err(format!(
+-                "PDF has {total} pages; specify pages (maximum 20 per request)"
+-            ));
+-        }
+-        return Ok((1, total));
+-    };
+-    let value = value
+-        .as_str()
+-        .ok_or("invalid pages; use a page or inclusive range such as 1-5")?;
+-    if value.len() > 32 {
+-        return Err("invalid pages".into());
+-    }
+-    let mut parts = value.split('-');
+-    let start = parts
+-        .next()
+-        .and_then(|s| s.parse::<u32>().ok())
+-        .ok_or("invalid pages")?;
+-    let end = match parts.next() {
+-        Some(s) => s.parse::<u32>().map_err(|_| "invalid pages")?,
+-        None => start,
+-    };
+-    if parts.next().is_some() || start == 0 || end < start || end > total {
+-        return Err(format!("pages must be within 1-{total}"));
+-    }
+-    if end - start >= 20 {
+-        return Err("PDF reads are limited to 20 pages per request".into());
+-    }
+-    Ok((start, end))
+-}
+-
+-fn read_whole_pdf(
+-    path: &Path,
+-    options: &MediaReadOptions,
+-    session: Option<&SessionEnvironment>,
+-) -> Result<ToolOutput, String> {
+-    let mut info = Command::new(&options.pdfinfo);
+-    info.arg(path).env("LC_ALL", "C");
+-    SessionEnvironment::apply_or_clear(session, &mut info);
+-    let pages = helper(&mut info, 16 * 1024, Instant::now() + PDFINFO_TIMEOUT)
+-        .ok()
+-        .and_then(|info| {
+-            String::from_utf8(info).ok()?.lines().find_map(|l| {
+-                l.strip_prefix("Pages:")
+-                    .and_then(|n| n.trim().parse::<u32>().ok())
+-            })
+-        });
+-    if let Some(pages) = pages.filter(|&n| n > PDF_PAGES_AT_ONCE) {
+-        return Err(format!(
+-            "This PDF has {pages} pages, which is too many to read at once. Use the pages parameter to read specific page ranges (e.g., pages: \"1-5\"). Maximum {PDF_PAGES_PER_READ} pages per request."
+-        ));
+-    }
+-    let mut bytes = Vec::new();
+-    File::open(path)
+-        .map_err(|e| format!("read: {e}"))?
+-        .take(super::text_files::MAX_PDF_BYTES + 1)
+-        .read_to_end(&mut bytes)
+-        .map_err(|e| format!("read: {e}"))?;
+-    let text = super::text_files::pdf_read(path, &bytes)?;
+-    Ok(ToolOutput::content(vec![
+-        ToolResultBlock::Text { text },
+-        ToolResultBlock::Document {
+-            file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
+-        },
+-    ])
+-    .with_metadata(json!({"kind":"pdf","bytes":bytes.len()})))
+-}
+-
+ fn read_pdf(
+-    bytes: &[u8],
++    path: &Path,
++    prefix: &[u8],
+     input: &Value,
+     options: &MediaReadOptions,
+     session: Option<&SessionEnvironment>,
+ ) -> Result<ToolOutput, String> {
+-    if !bytes.starts_with(b"%PDF-") {
+-        return Err("invalid PDF header".into());
++    let requested = super::pdf::requested(input)?;
++    if !prefix.starts_with(b"%PDF-") {
++        super::text_files::pdf_read(path, prefix)?;
+     }
+-
+     let mut snapshot =
+         nanocode_platform::TemporaryFile::new().map_err(|e| format!("PDF snapshot: {e}"))?;
+-    snapshot
+-        .write_all(bytes)
+-        .map_err(|e| format!("PDF snapshot: {e}"))?;
++    let size = std::io::copy(
++        &mut File::open(path)
++            .map_err(|e| format!("read: {e}"))?
++            .take(MAX_PDF_SOURCE + 1),
++        &mut snapshot,
++    )
++    .map_err(|e| format!("PDF snapshot: {e}"))?;
++    if size > MAX_PDF_SOURCE {
++        return Err(format!(
++            "PDF exceeds {} MiB limit",
++            MAX_PDF_SOURCE / (1024 * 1024)
++        ));
++    }
+     snapshot.flush().map_err(|e| format!("PDF snapshot: {e}"))?;
+     let deadline = Instant::now() + Duration::from_secs(30);
+     let mut info = Command::new(&options.pdfinfo);
+     info.arg(snapshot.path()).env("LC_ALL", "C");
+     SessionEnvironment::apply_or_clear(session, &mut info);
+-    let info = helper(&mut info, 16 * 1024, deadline)?;
+-    let info = String::from_utf8(info).map_err(|_| "pdfinfo returned invalid text")?;
++    let info = match helper(&mut info, 16 * 1024, deadline) {
++        Ok(info) => String::from_utf8(info).map_err(|_| "pdfinfo returned invalid text")?,
++        Err(_) if requested.is_none() && size <= super::pdf::MAX_DOCUMENT_BYTES => {
++            return read_document(path, snapshot.path());
++        }
++        Err(error) => return Err(error),
++    };
+     if info
+         .lines()
+         .any(|l| l.starts_with("Encrypted:") && l.split_whitespace().nth(1) != Some("no"))
+@@ -288,11 +229,18 @@ fn read_pdf(
+             l.strip_prefix("Pages:")
+                 .and_then(|n| n.trim().parse::<u32>().ok())
+         })
+-        .filter(|&n| n > 0)
+-        .ok_or("PDF has no readable pages")?;
+-    let (first, last) = page_range(input, pages)?;
++        .unwrap_or(0);
++    let (first, last) = match super::pdf::plan(requested, pages, size)? {
++        super::pdf::Plan::Document => return read_document(path, snapshot.path()),
++        super::pdf::Plan::Render { first, last } => (first, last),
++    };
+     let mut blocks = Vec::new();
+-    let mut size = 0;
++    if requested.is_none()
++        && let Some(text) = super::pdf::more(pages, last)
++    {
++        blocks.push(ToolResultBlock::Text { text });
++    }
++    let mut rendered = 0;
+     for page in first..=last {
+         let mut render = Command::new(&options.pdftoppm);
+         render
+@@ -310,12 +258,12 @@ fn read_pdf(
+             .env("LC_ALL", "C");
+         SessionEnvironment::apply_or_clear(session, &mut render);
+         let raster = helper(&mut render, MAX_IMAGE, deadline)?;
+-        size += raster.len();
+-        if size > MAX_MEDIA {
++        rendered += raster.len();
++        if rendered > MAX_MEDIA {
+             return Err("PDF rendered output exceeds 20 MiB; request fewer pages".into());
+         }
+         blocks.push(ToolResultBlock::Text {
+-            text: format!("PDF page {page} of {pages}\n"),
++            text: super::pdf::page_label(page, pages),
+         });
+         blocks.push(image_block(&raster)?);
+     }
+@@ -324,6 +272,23 @@ fn read_pdf(
+     ))
+ }
+ 
++fn read_document(path: &Path, snapshot: &Path) -> Result<ToolOutput, String> {
++    let mut bytes = Vec::new();
++    File::open(snapshot)
++        .map_err(|e| format!("read: {e}"))?
++        .take(super::text_files::MAX_PDF_BYTES + 1)
++        .read_to_end(&mut bytes)
++        .map_err(|e| format!("read: {e}"))?;
++    let text = super::text_files::pdf_read(path, &bytes)?;
++    Ok(ToolOutput::content(vec![
++        ToolResultBlock::Text { text },
++        ToolResultBlock::Document {
++            file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
++        },
++    ])
++    .with_metadata(json!({"kind":"pdf","bytes":bytes.len()})))
++}
++
+ fn helper(command: &mut Command, max: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+     if Instant::now() >= deadline {
+         return Err("PDF rendering exceeded 30 seconds".into());
+diff --git a/crates/backends/claude/tools/src/tools/mod.rs b/crates/backends/claude/tools/src/tools/mod.rs
+index 831c49352d1d96fa3b7dd8f952eaa57a2b06ceb4..41f3023f7b84a47402e979afb507fd94a0d37229 100644
+--- a/crates/backends/claude/tools/src/tools/mod.rs
++++ b/crates/backends/claude/tools/src/tools/mod.rs
+@@ -4,6 +4,7 @@ pub mod host;
+ mod html;
+ pub mod image;
+ pub mod input;
++pub mod pdf;
+ pub mod tasks;
+ pub mod text_files;
+ pub mod turndown;
+diff --git a/crates/backends/claude/tools/src/tools/pdf.rs b/crates/backends/claude/tools/src/tools/pdf.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a2f9d7b4e29d2d807f894af941d87a6435de72f
+--- /dev/null
++++ b/crates/backends/claude/tools/src/tools/pdf.rs
+@@ -0,0 +1,75 @@
++use serde_json::Value;
++
++pub const PAGES_AT_ONCE: u32 = 10;
++pub const PAGES_PER_READ: u32 = 20;
++pub const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Plan {
++    Document,
++    Render { first: u32, last: u32 },
++}
++
++pub fn requested(input: &Value) -> Result<Option<(u32, u32)>, String> {
++    let Some(value) = input.get("pages") else {
++        return Ok(None);
++    };
++    let value = value
++        .as_str()
++        .ok_or("invalid pages; use a page or inclusive range such as 1-5")?;
++    if value.len() > 32 {
++        return Err("invalid pages".into());
++    }
++    let mut parts = value.split('-');
++    let first = parts
++        .next()
++        .and_then(|s| s.trim().parse::<u32>().ok())
++        .ok_or("invalid pages")?;
++    let last = match parts.next() {
++        Some(s) => s.trim().parse::<u32>().map_err(|_| "invalid pages")?,
++        None => first,
++    };
++    if parts.next().is_some() || first == 0 || last < first {
++        return Err("invalid pages".into());
++    }
++    if last - first >= PAGES_PER_READ {
++        return Err(format!(
++            "PDF reads are limited to {PAGES_PER_READ} pages per request"
++        ));
++    }
++    Ok(Some((first, last)))
++}
++
++pub fn plan(requested: Option<(u32, u32)>, total: u32, size: u64) -> Result<Plan, String> {
++    let (first, last) = range(requested, total)?;
++    if requested.is_none() && total <= PAGES_AT_ONCE && size <= MAX_DOCUMENT_BYTES {
++        Ok(Plan::Document)
++    } else {
++        Ok(Plan::Render { first, last })
++    }
++}
++
++pub fn range(requested: Option<(u32, u32)>, total: u32) -> Result<(u32, u32), String> {
++    if total == 0 {
++        return Err("PDF has no readable pages".into());
++    }
++    let (first, last) = requested.unwrap_or((1, total.min(PAGES_AT_ONCE)));
++    if last > total {
++        return Err(format!("pages must be within 1-{total}"));
++    }
++    Ok((first, last))
++}
++
++pub fn page_label(page: u32, total: u32) -> String {
++    format!("PDF page {page} of {total}\n")
++}
++
++pub fn more(total: u32, last: u32) -> Option<String> {
++    (last < total).then(|| {
++        format!(
++            "This PDF has {total} pages; pages 1-{last} are shown. Use the pages parameter to read more (e.g., pages: \"{}-{}\"). Maximum {PAGES_PER_READ} pages per request.",
++            last + 1,
++            (last + PAGES_AT_ONCE).min(total)
++        )
++    })
++}
+diff --git a/crates/core/process/src/lib.rs b/crates/core/process/src/lib.rs
+index f11f1175abcc0bc60cc397f9f584d7a4a699950f..b43b6f572e154977350d003aa4288452c1e07883 100644
+--- a/crates/core/process/src/lib.rs
++++ b/crates/core/process/src/lib.rs
+@@ -265,6 +265,18 @@ pub trait ForegroundExecutor: Send + Sync {
+     ) -> ProcessFuture<'a, Result<ForegroundOutput, String>>;
+ }
+ 
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum PdfPages {
++    Document {
++        page_count: u32,
++        data: String,
++    },
++    Images {
++        page_count: u32,
++        images: Vec<String>,
++    },
++}
++
+ pub trait FileHost: Send + Sync {
+     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>>;
+     fn write<'a>(
+@@ -305,6 +317,13 @@ pub trait FileHost: Send + Sync {
+             self.write(path, contents).await
+         })
+     }
++    fn read_pdf<'a>(
++        &'a self,
++        _path: &'a Path,
++        _range: Option<(u32, u32)>,
++    ) -> ProcessFuture<'a, Result<Option<PdfPages>, String>> {
++        Box::pin(async { Ok(None) })
++    }
+ }
+ 
+ pub trait ProcessExecutors: Send + Sync {

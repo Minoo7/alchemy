@@ -1,0 +1,1288 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index aafe30833105772c76b432a70a162e7add49f67b..b7836b5c89d928208600efdcbc1712c5f891305e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -509,9 +509,11 @@ dependencies = [
+  "nanocode-gatelog",
+  "nanocode-gates",
+  "nanocode-http",
++ "nanocode-image",
+  "nanocode-platform",
+  "nanocode-process-contracts",
+  "nanocode-sync",
++ "nanocode-sys",
+  "nanocode-tls",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
+diff --git a/bin/nanocode-sim/cfo.sh b/bin/nanocode-sim/cfo.sh
+index 9daa094aecd4522d44210c7e2735040cff2faefe..282aeae63874c46e75f66743ba0d6674c6010fcd 100755
+--- a/bin/nanocode-sim/cfo.sh
++++ b/bin/nanocode-sim/cfo.sh
+@@ -1021,6 +1021,11 @@ default_table='
+ 1 canary_cold_resume_wire_gates_preloaded_tools_unbound canary:4 --scenario cold_resume_wire --mutation gates_preloaded_tools_unbound
+ 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
+ 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
++1 canary_prompt_cache_pi_prompt_file_dropped canary:8 --scenario prompt_cache --mutation pi_prompt_file_dropped
++1 canary_prompt_cache_pi_tool_file_dropped canary:8 --scenario prompt_cache --mutation pi_tool_file_dropped
++1 canary_prompt_cache_pi_gemma_file_sent canary:8 --scenario prompt_cache --mutation pi_gemma_file_sent
++1 canary_prompt_cache_pi_gemma_file_estimated canary:8 --scenario prompt_cache --mutation pi_gemma_file_estimated
++1 canary_prompt_cache_pi_file_estimated_by_length canary:8 --scenario prompt_cache --mutation pi_file_estimated_by_length
+ # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
+ # model_out_uncounted: TurnLog-only (--policy turnlog); GateLog is the only durability design.
+ # journal_loads_finished: OneLog-only: the OneLog thread scope's ThreadJournals load; GateCells loads a session's cells row whole.
+diff --git a/bin/nanocode-sim/src/pi_parity.rs b/bin/nanocode-sim/src/pi_parity.rs
+index 12f80634a6abcaa78c5be269e7369ab53685a767..1eb3fa7d365765dc8c91cff73c2cc78df7587e0e 100644
+--- a/bin/nanocode-sim/src/pi_parity.rs
++++ b/bin/nanocode-sim/src/pi_parity.rs
+@@ -113,12 +113,12 @@ impl PiParityStats {
+     }
+ }
+ 
+-struct MemFiles {
++pub(crate) struct MemFiles {
+     files: Atom<BTreeMap<PathBuf, Vec<u8>>>,
+ }
+ 
+ impl MemFiles {
+-    fn new() -> Self {
++    pub(crate) fn new() -> Self {
+         Self {
+             files: Atom::new(BTreeMap::new()),
+         }
+@@ -193,7 +193,7 @@ impl FileHost for MemFiles {
+     }
+ }
+ 
+-struct MockShell;
++pub(crate) struct MockShell;
+ 
+ impl ShellExecutor for MockShell {
+     fn execute<'a>(
+@@ -864,7 +864,7 @@ fn run_checks_inner(
+             .await?;
+             let text = match read_back {
+                 ReadOutput::Text(t) => t,
+-                ReadOutput::Image { text, .. } => text,
++                ReadOutput::Image { text, .. } | ReadOutput::Pdf { text, .. } => text,
+             };
+             let _ = agent.shutdown().await;
+             Ok::<_, String>((result.final_message, text, sender.captured().len()))
+diff --git a/bin/nanocode-sim/src/prompt_cache/mod.rs b/bin/nanocode-sim/src/prompt_cache/mod.rs
+index cda2e83c6f12432adec83d0daf28dbe300eb2b40..70ae0490c11885cb982e4be8a860bddb60e99a16 100644
+--- a/bin/nanocode-sim/src/prompt_cache/mod.rs
++++ b/bin/nanocode-sim/src/prompt_cache/mod.rs
+@@ -81,6 +81,11 @@ pub enum PromptCacheMutation {
+     PiOpenAiFunctionCallOmitsStatus,
+     PiGoogleRawThoughtsEchoed,
+     PiGoogleSessionIdOmitted,
++    PiPromptFileDropped,
++    PiToolFileDropped,
++    PiGemmaFileSent,
++    PiGemmaFileEstimated,
++    PiFileEstimatedByLength,
+ }
+ 
+ impl PromptCacheMutation {
+@@ -154,6 +159,11 @@ impl PromptCacheMutation {
+         Self::PiOpenAiFunctionCallOmitsStatus,
+         Self::PiGoogleRawThoughtsEchoed,
+         Self::PiGoogleSessionIdOmitted,
++        Self::PiPromptFileDropped,
++        Self::PiToolFileDropped,
++        Self::PiGemmaFileSent,
++        Self::PiGemmaFileEstimated,
++        Self::PiFileEstimatedByLength,
+     ];
+ 
+     pub fn parse(name: &str) -> Option<Self> {
+@@ -251,6 +261,11 @@ impl PromptCacheMutation {
+             Self::PiOpenAiFunctionCallOmitsStatus => "pi_openai_function_call_omits_status",
+             Self::PiGoogleRawThoughtsEchoed => "pi_google_raw_thoughts_echoed",
+             Self::PiGoogleSessionIdOmitted => "pi_google_session_id_omitted",
++            Self::PiPromptFileDropped => "pi_prompt_file_dropped",
++            Self::PiToolFileDropped => "pi_tool_file_dropped",
++            Self::PiGemmaFileSent => "pi_gemma_file_sent",
++            Self::PiGemmaFileEstimated => "pi_gemma_file_estimated",
++            Self::PiFileEstimatedByLength => "pi_file_estimated_by_length",
+         }
+     }
+ 
+@@ -601,6 +616,29 @@ impl PromptCacheMutation {
+                     nanocode_backend_pi::sim::Mutation::GoogleSessionIdOmitted,
+                 );
+             }
++            Self::PiPromptFileDropped => {
++                nanocode_backend_pi::sim::mutate(
++                    nanocode_backend_pi::sim::Mutation::PromptFileDropped,
++                );
++            }
++            Self::PiToolFileDropped => {
++                nanocode_backend_pi::sim::mutate(
++                    nanocode_backend_pi::sim::Mutation::ToolFileDropped,
++                );
++            }
++            Self::PiGemmaFileSent => {
++                nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::GemmaFileSent);
++            }
++            Self::PiGemmaFileEstimated => {
++                nanocode_backend_pi::sim::mutate(
++                    nanocode_backend_pi::sim::Mutation::GemmaFileEstimated,
++                );
++            }
++            Self::PiFileEstimatedByLength => {
++                nanocode_backend_pi::sim::mutate(
++                    nanocode_backend_pi::sim::Mutation::FileEstimatedByLength,
++                );
++            }
+         }
+     }
+ 
+diff --git a/bin/nanocode-sim/src/prompt_cache/pi.rs b/bin/nanocode-sim/src/prompt_cache/pi.rs
+index c56a5e473b180ae8a4d40e837f935b53796d616c..9463564314dd145a5014d6f03ce6c38ef785b644 100644
+--- a/bin/nanocode-sim/src/prompt_cache/pi.rs
++++ b/bin/nanocode-sim/src/prompt_cache/pi.rs
+@@ -30,6 +30,8 @@ use crate::{
+ 
+ use super::{PromptCacheMutation, PromptCacheStats};
+ 
++mod pdf;
++
+ const CLAUDE_MODEL: &str = "claude-opus-5-5";
+ const GEMINI_ALIAS_MODEL: &str = "gemini-3.1-pro-preview";
+ const GEMINI_DATED_MODEL: &str = "gemini-3.1-pro-preview-05-20";
+@@ -1987,5 +1989,7 @@ pub fn run(
+     check_resume_drops_developer_message(seed, stats, digest)?;
+     check_upstream_pi_defaults_and_wire(seed, stats, digest)?;
+     check_pi_google_upstream_alignment(seed, stats, digest)?;
++    pdf::check_pdf_reaches_wire(seed, stats, digest)?;
++    pdf::check_pdf_estimate(seed, stats, digest)?;
+     Ok(())
+ }
+diff --git a/bin/nanocode-sim/src/prompt_cache/pi/pdf.rs b/bin/nanocode-sim/src/prompt_cache/pi/pdf.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8515ee3db373a1ddc6f9fb7687e808fa6127e6da
+--- /dev/null
++++ b/bin/nanocode-sim/src/prompt_cache/pi/pdf.rs
+@@ -0,0 +1,428 @@
++use std::{path::PathBuf, sync::Arc};
++
++use nanocode::{
++    Nanocode, PromptRequest, Thinking,
++    pi::{Pi, PiBuilder, PiHarness, ProviderKind, host_tools},
++};
++use nanocode_gatelog::MemoryGates;
++use nanocode_http::layer::Sender;
++use nanocode_process_contracts::FileHost;
++use nanocode_sys::base64::STANDARD;
++use nanocode_types_core::{Prompt, UserInput};
++use serde_json::{Value, json};
++
++use crate::{
++    executor::Clock,
++    host,
++    pi_parity::{MemFiles, MockShell},
++    rng::{Rng, fnv},
++};
++
++use super::{
++    CLAUDE_MODEL, GEMINI_ALIAS_MODEL, PromptCacheStats, ScriptedSseSender, anthropic_endpoint,
++    anthropic_sse, google_endpoint, google_sse, open_pi_gatelog, openai_endpoint, openai_sse,
++    run_sim,
++};
++
++const PDF_MIME_TYPE: &str = "application/pdf";
++const PROMPT_FILE: &str = "prompt.pdf";
++const READ_FILE: &str = "report.pdf";
++
++struct PdfCase {
++    model: &'static str,
++    reads_pdf: bool,
++}
++
++const CASES: [PdfCase; 4] = [
++    PdfCase {
++        model: CLAUDE_MODEL,
++        reads_pdf: true,
++    },
++    PdfCase {
++        model: "gpt-6.2-astra",
++        reads_pdf: true,
++    },
++    PdfCase {
++        model: GEMINI_ALIAS_MODEL,
++        reads_pdf: true,
++    },
++    PdfCase {
++        model: "gemma-4-31b-it",
++        reads_pdf: false,
++    },
++];
++
++struct PdfData {
++    prompt: String,
++    read: String,
++}
++
++fn read_call_sse(kind: ProviderKind, model: &str) -> String {
++    let arguments = json!({ "path": READ_FILE });
++    match kind {
++        ProviderKind::Anthropic => {
++            let events = [
++                json!({
++                    "type": "message_start",
++                    "message": {
++                        "id": "msg_pdf",
++                        "model": model,
++                        "usage": { "input_tokens": 120, "output_tokens": 1 }
++                    }
++                }),
++                json!({
++                    "type": "content_block_start",
++                    "index": 0,
++                    "content_block": { "type": "tool_use", "id": "toolu_pdf", "name": "read", "input": {} }
++                }),
++                json!({
++                    "type": "content_block_delta",
++                    "index": 0,
++                    "delta": { "type": "input_json_delta", "partial_json": arguments.to_string() }
++                }),
++                json!({ "type": "content_block_stop", "index": 0 }),
++                json!({
++                    "type": "message_delta",
++                    "delta": { "stop_reason": "tool_use" },
++                    "usage": { "output_tokens": 12 }
++                }),
++                json!({ "type": "message_stop" }),
++            ];
++            events
++                .iter()
++                .map(|event| format!("data: {event}\n\n"))
++                .collect()
++        }
++        ProviderKind::OpenAi => {
++            let call = json!({
++                "type": "response.output_item.done",
++                "item": {
++                    "type": "function_call",
++                    "id": "fc_pdf",
++                    "call_id": "call_pdf",
++                    "name": "read",
++                    "arguments": arguments.to_string()
++                }
++            });
++            let completed = json!({
++                "type": "response.completed",
++                "response": {
++                    "model": model,
++                    "status": "completed",
++                    "usage": {
++                        "input_tokens": 100,
++                        "input_tokens_details": { "cached_tokens": 0 },
++                        "output_tokens": 10,
++                        "output_tokens_details": { "reasoning_tokens": 0 }
++                    }
++                }
++            });
++            format!("data: {call}\n\ndata: {completed}\n\n")
++        }
++        ProviderKind::Google => {
++            let chunk = json!({
++                "candidates": [{
++                    "content": {
++                        "role": "model",
++                        "parts": [{ "functionCall": { "name": "read", "args": arguments } }]
++                    },
++                    "finishReason": "STOP"
++                }],
++                "usageMetadata": { "promptTokenCount": 100, "candidatesTokenCount": 15 },
++                "modelVersion": model,
++            });
++            format!("data: {chunk}\n\n")
++        }
++    }
++}
++
++fn reply_sse(kind: ProviderKind, model: &str, text: &str) -> String {
++    match kind {
++        ProviderKind::Anthropic => anthropic_sse(model, text),
++        ProviderKind::OpenAi => openai_sse(model, text),
++        ProviderKind::Google => google_sse(model, None, text),
++    }
++}
++
++fn harness(kind: ProviderKind, sender: Arc<dyn Sender>) -> PiHarness {
++    match kind {
++        ProviderKind::Anthropic => PiHarness::new()
++            .anthropic(anthropic_endpoint())
++            .anthropic_sender(sender),
++        ProviderKind::OpenAi => PiHarness::new().openai(openai_endpoint()).sender(sender),
++        ProviderKind::Google => PiHarness::new()
++            .google(google_endpoint())
++            .google_sender(sender),
++    }
++}
++
++fn find_all(root: &Value, matches: impl Fn(&Value) -> bool) -> Vec<&Value> {
++    let mut found = Vec::new();
++    let mut stack = vec![root];
++    while let Some(value) = stack.pop() {
++        if matches(value) {
++            found.push(value);
++        }
++        match value {
++            Value::Array(items) => stack.extend(items),
++            Value::Object(map) => stack.extend(map.values()),
++            _ => {}
++        }
++    }
++    found
++}
++
++fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
++    value.pointer(pointer).and_then(Value::as_str)
++}
++
++fn prompt_scope(kind: ProviderKind, body: &Value) -> Option<&Value> {
++    match kind {
++        ProviderKind::Anthropic => body.pointer("/messages/0"),
++        ProviderKind::OpenAi => find_all(body, |v| str_at(v, "/role") == Some("user"))
++            .into_iter()
++            .next(),
++        ProviderKind::Google => body.pointer("/contents/0"),
++    }
++}
++
++fn tool_scope(kind: ProviderKind, body: &Value) -> Option<&Value> {
++    let found = match kind {
++        ProviderKind::Anthropic => find_all(body, |v| str_at(v, "/type") == Some("tool_result")),
++        ProviderKind::OpenAi => {
++            find_all(body, |v| str_at(v, "/type") == Some("function_call_output"))
++        }
++        ProviderKind::Google => find_all(body, |v| v.get("functionResponse").is_some()),
++    };
++    found.into_iter().next()
++}
++
++fn has_native_pdf(kind: ProviderKind, scope: &Value, data: &str, name: &str) -> bool {
++    let file_data = format!("data:{PDF_MIME_TYPE};base64,{data}");
++    let found = match kind {
++        ProviderKind::Anthropic => find_all(scope, |v| {
++            str_at(v, "/type") == Some("document")
++                && str_at(v, "/source/media_type") == Some(PDF_MIME_TYPE)
++                && str_at(v, "/source/data") == Some(data)
++                && str_at(v, "/title") == Some(name)
++        }),
++        ProviderKind::OpenAi => find_all(scope, |v| {
++            str_at(v, "/type") == Some("input_file")
++                && str_at(v, "/file_data") == Some(file_data.as_str())
++                && str_at(v, "/filename") == Some(name)
++        }),
++        ProviderKind::Google => find_all(scope, |v| {
++            str_at(v, "/inlineData/mimeType") == Some(PDF_MIME_TYPE)
++                && str_at(v, "/inlineData/data") == Some(data)
++        }),
++    };
++    !found.is_empty()
++}
++
++fn has_notice(scope: &Value, name: &str) -> bool {
++    !find_all(scope, |v| {
++        v.as_str()
++            .is_some_and(|text| text.contains("[file omitted") && text.contains(name))
++    })
++    .is_empty()
++}
++
++fn has_any_pdf(scope: &Value) -> bool {
++    !find_all(scope, |v| {
++        str_at(v, "/inlineData/mimeType") == Some(PDF_MIME_TYPE)
++            || str_at(v, "/source/media_type") == Some(PDF_MIME_TYPE)
++            || str_at(v, "/type") == Some("input_file")
++    })
++    .is_empty()
++}
++
++fn check_file_reached(
++    case: &PdfCase,
++    scope: Option<&Value>,
++    data: &str,
++    name: &str,
++    mutation: &str,
++) -> Result<(), String> {
++    let kind = ProviderKind::for_model(case.model);
++    let scope =
++        scope.ok_or_else(|| format!("{mutation}: {} request lacks a {name} scope", case.model))?;
++    if case.reads_pdf && !has_native_pdf(kind, scope, data, name) {
++        return Err(format!(
++            "{mutation}: {} did not receive {name} as its native PDF part: {scope}",
++            case.model
++        ));
++    }
++    if !case.reads_pdf && has_any_pdf(scope) {
++        return Err(format!(
++            "pi_gemma_file_sent: {} cannot read PDFs but received {name}: {scope}",
++            case.model
++        ));
++    }
++    if !case.reads_pdf && !has_notice(scope, name) {
++        return Err(format!(
++            "{mutation}: {} received no notice naming {name}: {scope}",
++            case.model
++        ));
++    }
++    Ok(())
++}
++
++fn run_case(
++    seed: u64,
++    case: &PdfCase,
++    data: &PdfData,
++    workspace: &str,
++) -> Result<Vec<Value>, String> {
++    let kind = ProviderKind::for_model(case.model);
++    let clock = Clock::new();
++    host::enter(seed ^ fnv(0x7064_6600, case.model.as_bytes()), &clock);
++    let gates = Arc::new(MemoryGates::new());
++    let pdf_bytes = STANDARD
++        .decode(&data.read)
++        .map_err(|error| format!("pi pdf fixture: {error}"))?;
++    let prompt_file = format!("data:{PDF_MIME_TYPE};base64,{}", data.prompt);
++    let workspace = PathBuf::from(workspace);
++    run_sim(seed, &clock, "pi_pdf", async move {
++        let sender = Arc::new(ScriptedSseSender::new(vec![
++            read_call_sse(kind, case.model),
++            reply_sse(kind, case.model, "pdf-done"),
++        ]));
++        let files = Arc::new(MemFiles::new());
++        files
++            .write_bytes(&workspace.join(READ_FILE), &pdf_bytes)
++            .await?;
++        let tools = host_tools(workspace.clone(), files, Arc::new(MockShell))
++            .map_err(|error| format!("pi pdf tools: {error}"))?;
++        let harness = harness(kind, Arc::clone(&sender) as Arc<dyn Sender>)
++            .workspace(workspace.clone())
++            .tools(tools);
++        let runtime = Nanocode::builder()
++            .runner_management(false)
++            .thinking(Thinking::Low)
++            .workspace(workspace)
++            .gates(open_pi_gatelog(&gates))
++            .pi(harness)
++            .for_backend::<Pi>()
++            .model(case.model.to_owned())
++            .build()
++            .map_err(|error| format!("pi pdf runtime: {error}"))?;
++        let (agent, _events) = runtime
++            .spawn()
++            .build()
++            .await
++            .map_err(|error| format!("pi pdf spawn: {error}"))?;
++        let prompt = Prompt::content([
++            UserInput::Text {
++                text: "read both documents".to_owned(),
++            },
++            UserInput::File {
++                file_data: prompt_file,
++                filename: Some(PROMPT_FILE.to_owned()),
++            },
++        ]);
++        let result = agent
++            .prompt(PromptRequest::new(prompt).request_id("pi-pdf-t1"))
++            .await
++            .map_err(|error| format!("pi pdf prompt: {error}"))?
++            .result()
++            .await
++            .map_err(|error| format!("pi pdf result: {error}"))?;
++        agent.shutdown().await.map_err(|error| error.to_string())?;
++        if result.final_message != "pdf-done" {
++            return Err(format!(
++                "pi pdf {} unexpected reply: {:?}",
++                case.model, result.final_message
++            ));
++        }
++        Ok(sender.captured())
++    })
++}
++
++pub(super) fn check_pdf_reaches_wire(
++    seed: u64,
++    stats: &mut PromptCacheStats,
++    digest: &mut u64,
++) -> Result<(), String> {
++    let mut rng = Rng::derive(seed ^ 0x7064_6601, "pi_pdf");
++    let data = PdfData {
++        prompt: STANDARD.encode(format!("%PDF-1.7\n% prompt {:016x}\n", rng.draw())),
++        read: STANDARD.encode(format!("%PDF-1.7\n% read {:016x}\n", rng.draw())),
++    };
++    for case in &CASES {
++        let workspace = format!("/workspace/pi-pdf-{seed}");
++        let bodies = run_case(seed, case, &data, &workspace)?;
++        let [first, second] = bodies.as_slice() else {
++            return Err(format!(
++                "pi pdf {}: expected 2 requests, got {}",
++                case.model,
++                bodies.len()
++            ));
++        };
++        let kind = ProviderKind::for_model(case.model);
++        for body in [first, second] {
++            check_file_reached(
++                case,
++                prompt_scope(kind, body),
++                &data.prompt,
++                PROMPT_FILE,
++                "pi_prompt_file_dropped",
++            )?;
++        }
++        check_file_reached(
++            case,
++            tool_scope(kind, second),
++            &data.read,
++            READ_FILE,
++            "pi_tool_file_dropped",
++        )?;
++        *digest = fnv(*digest, second.to_string().as_bytes());
++        stats.pi_checks += 1;
++    }
++    Ok(())
++}
++
++pub(super) fn check_pdf_estimate(
++    seed: u64,
++    stats: &mut PromptCacheStats,
++    digest: &mut u64,
++) -> Result<(), String> {
++    use nanocode_backend_pi::{PiContent, PiMessage, estimate_model_messages_tokens};
++
++    let mut rng = Rng::derive(seed ^ 0x7064_6602, "pi_pdf_estimate");
++    let mut pdf = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\nstream\n".to_vec();
++    while pdf.len() < 1 << 20 {
++        pdf.extend_from_slice(&rng.draw().to_le_bytes());
++    }
++    let data = STANDARD.encode(&pdf);
++    let messages = [PiMessage::User {
++        content: vec![
++            PiContent::Text {
++                text: "read the scan".to_owned(),
++            },
++            PiContent::File {
++                mime_type: PDF_MIME_TYPE.to_owned(),
++                data: data.clone(),
++                filename: Some("scan.pdf".to_owned()),
++            },
++        ],
++    }];
++    let by_length = u64::try_from(data.len() / 4).unwrap_or(u64::MAX);
++    let gemma = estimate_model_messages_tokens("gemma-4-31b-it", &messages);
++    let claude = estimate_model_messages_tokens(CLAUDE_MODEL, &messages);
++    if gemma.saturating_mul(1000) > by_length {
++        return Err(format!(
++            "pi pdf estimate (pi_gemma_file_estimated): gemma receives a notice for a {} byte PDF but it estimated {gemma} tokens",
++            data.len()
++        ));
++    }
++    if claude <= gemma || claude.saturating_mul(10) > by_length {
++        return Err(format!(
++            "pi pdf estimate (pi_file_estimated_by_length): a one-page {} byte PDF estimated {claude} tokens",
++            data.len()
++        ));
++    }
++    *digest = fnv(*digest, &gemma.to_le_bytes());
++    *digest = fnv(*digest, &claude.to_le_bytes());
++    stats.pi_checks += 1;
++    Ok(())
++}
+diff --git a/crates/backends/pi/Cargo.toml b/crates/backends/pi/Cargo.toml
+index 4c5a67d7ba83f2ceadfde5a46d968e7e500b8b4d..9b4beef2afecf89d6fd906c9b7291e2e0815f51f 100644
+--- a/crates/backends/pi/Cargo.toml
++++ b/crates/backends/pi/Cargo.toml
+@@ -18,9 +18,11 @@ nanocode-durability.workspace = true
+ nanocode-gatelog.workspace = true
+ nanocode-gates.workspace = true
+ nanocode-http.workspace = true
++nanocode-image.workspace = true
+ nanocode-platform.workspace = true
+ nanocode-process-contracts.workspace = true
+ nanocode-sync.workspace = true
++nanocode-sys.workspace = true
+ nanocode-tool-contracts.workspace = true
+ nanocode-tool-host.workspace = true
+ nanocode-types.workspace = true
+diff --git a/crates/backends/pi/src/anthropic.rs b/crates/backends/pi/src/anthropic.rs
+index 90a39acd46daaa119fa09915f8d997eaed06945a..82ba6e0cdc415e1ff0e852f4b1fa0d8f18028ce4 100644
+--- a/crates/backends/pi/src/anthropic.rs
++++ b/crates/backends/pi/src/anthropic.rs
+@@ -1,4 +1,7 @@
+-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
++use crate::types::{
++    CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
++    file_notice,
++};
+ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+ use nanocode_agent_core::{NanocodeError, Result, Thinking};
+ use nanocode_http::Method;
+@@ -514,12 +517,37 @@ fn convert_user_blocks(content: &[PiContent]) -> Vec<Value> {
+                     }
+                 }));
+             }
++            PiContent::File {
++                mime_type,
++                data,
++                filename,
++            } => blocks.push(file_block(mime_type, data, filename.as_deref())),
+             _ => {}
+         }
+     }
+     blocks
+ }
+ 
++fn file_block(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
++    if mime_type != PDF_MIME_TYPE {
++        return json!({ "type": "text", "text": file_notice(mime_type, filename) });
++    }
++    let mut block = json!({
++        "type": "document",
++        "source": {
++            "type": "base64",
++            "media_type": mime_type,
++            "data": data,
++        }
++    });
++    if let Some(name) = filename
++        && let Some(object) = block.as_object_mut()
++    {
++        object.insert("title".to_owned(), Value::String(name.to_owned()));
++    }
++    block
++}
++
+ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec<Value> {
+     let mut blocks = Vec::new();
+     for item in content {
+@@ -576,8 +604,10 @@ fn convert_assistant_blocks(content: &[PiContent], is_subscription: bool) -> Vec
+ }
+ 
+ fn convert_tool_result_content(content: &[PiContent]) -> Value {
+-    let has_image = content.iter().any(|c| matches!(c, PiContent::Image { .. }));
+-    if !has_image {
++    let has_media = content
++        .iter()
++        .any(|c| matches!(c, PiContent::Image { .. } | PiContent::File { .. }));
++    if !has_media {
+         let joined = content
+             .iter()
+             .filter_map(|c| match c {
+@@ -600,6 +630,11 @@ fn convert_tool_result_content(content: &[PiContent]) -> Value {
+                     "data": data,
+                 }
+             })),
++            PiContent::File {
++                mime_type,
++                data,
++                filename,
++            } => Some(file_block(mime_type, data, filename.as_deref())),
+             _ => None,
+         })
+         .collect();
+diff --git a/crates/backends/pi/src/driver.rs b/crates/backends/pi/src/driver.rs
+index 02c246d38779ddc6b2ef94906cb454d58c8518a0..3866785854209e5e9b93d9c4b043f793d7bd225c 100644
+--- a/crates/backends/pi/src/driver.rs
++++ b/crates/backends/pi/src/driver.rs
+@@ -12,7 +12,7 @@ use crate::tools::tool_output_to_pi_content;
+ use crate::types::{
+     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
+     default_context_window, default_max_output_tokens, estimate_messages_tokens,
+-    has_preservable_reasoning,
++    estimate_model_messages_tokens, has_preservable_reasoning,
+ };
+ use nanocode_agent_core::{
+     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
+@@ -624,6 +624,14 @@ fn prompt_to_contents(prompt: &Prompt) -> Vec<PiContent> {
+                             });
+                         }
+                     }
++                    UserInput::File {
++                        file_data,
++                        filename,
++                    } => {
++                        if !crate::sim::mutated(crate::sim::Mutation::PromptFileDropped) {
++                            blocks.push(PiContent::from_file_data(file_data, filename.as_deref()));
++                        }
++                    }
+                     _ => {}
+                 }
+             }
+@@ -1949,13 +1957,13 @@ impl Inner {
+                     .await;
+             }
+ 
+-            let mut est_now = estimate_messages_tokens(&messages);
++            let mut est_now = estimate_model_messages_tokens(self.model_name(), &messages);
+             let est_tokens = calibrated_tokens(est_now, last_input_tokens, last_est_tokens);
+             if context_window > DEFAULT_RESERVE_TOKENS
+                 && est_tokens > context_window.saturating_sub(DEFAULT_RESERVE_TOKENS)
+             {
+                 let _ = self.compact_messages(&mut messages, &events).await;
+-                let after_est = estimate_messages_tokens(&messages);
++                let after_est = estimate_model_messages_tokens(self.model_name(), &messages);
+                 if after_est < est_now {
+                     est_now = after_est;
+                     last_input_tokens = 0;
+@@ -1997,9 +2005,11 @@ impl Inner {
+                         && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
+                     {
+                         overflow_recoveries += 1;
+-                        let before_est = estimate_messages_tokens(&messages);
++                        let before_est =
++                            estimate_model_messages_tokens(self.model_name(), &messages);
+                         if self.compact_messages(&mut messages, &events).await.is_ok()
+-                            && estimate_messages_tokens(&messages) < before_est
++                            && estimate_model_messages_tokens(self.model_name(), &messages)
++                                < before_est
+                         {
+                             last_input_tokens = 0;
+                             last_est_tokens = 0;
+@@ -2081,7 +2091,7 @@ impl Inner {
+             let reported_context = response.usage.context_tokens();
+             if reported_context > 0 {
+                 last_input_tokens = reported_context;
+-                last_est_tokens = estimate_messages_tokens(&messages);
++                last_est_tokens = estimate_model_messages_tokens(self.model_name(), &messages);
+                 self.last_input_tokens
+                     .store(last_input_tokens, Ordering::Release);
+                 self.last_est_tokens
+diff --git a/crates/backends/pi/src/fold.rs b/crates/backends/pi/src/fold.rs
+index bb504162b4a9df6a360fbe84e9a6926351720aa4..437f0f00e894c2f3f984818b9e2bb697fd22eb44 100644
+--- a/crates/backends/pi/src/fold.rs
++++ b/crates/backends/pi/src/fold.rs
+@@ -305,6 +305,7 @@ impl DurableFold for PiFold {
+                         &response.content,
+                         crate::types::ProviderKind::Google,
+                     );
++                let estimated_model = response.reported_model.clone();
+                 if !response.content.is_empty() && (has_visible || has_reasoning) {
+                     self.messages.push(PiMessage::Assistant {
+                         content: response.content,
+@@ -315,7 +316,12 @@ impl DurableFold for PiFold {
+                 }
+                 if reported_context > 0 {
+                     self.last_input_tokens = reported_context;
+-                    self.last_est_tokens = crate::types::estimate_messages_tokens(&self.messages);
++                    self.last_est_tokens = match estimated_model.as_deref() {
++                        Some(model) => {
++                            crate::types::estimate_model_messages_tokens(model, &self.messages)
++                        }
++                        None => crate::types::estimate_messages_tokens(&self.messages),
++                    };
+                 }
+             }
+             Fact::EffectResult(result) => {
+diff --git a/crates/backends/pi/src/google.rs b/crates/backends/pi/src/google.rs
+index 39500dcfe92a39107e0b25fa5cdd3c7e0220d606..e9568a6bedad8fe441582aed13ecf61255b321db 100644
+--- a/crates/backends/pi/src/google.rs
++++ b/crates/backends/pi/src/google.rs
+@@ -1,4 +1,7 @@
+-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind};
++use crate::types::{
++    PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
++    file_notice,
++};
+ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+ use nanocode_agent_core::{NanocodeError, Result, Thinking};
+ use nanocode_http::Method;
+@@ -102,6 +105,35 @@ pub fn requires_tool_call_id(model: &str) -> bool {
+         || gemini_major_version(&lower).is_some_and(|v| v >= 3)
+ }
+ 
++enum FilePart {
++    Inline(Value),
++    Notice(String),
++}
++
++fn inline_data(mime_type: &str, data: &str) -> Value {
++    json!({
++        "inlineData": {
++            "mimeType": mime_type,
++            "data": data,
++        }
++    })
++}
++
++pub(crate) fn reads_pdf(model: &str) -> bool {
++    !normalize_model_id(model)
++        .to_ascii_lowercase()
++        .starts_with("gemma")
++        || crate::sim::mutated(crate::sim::Mutation::GemmaFileSent)
++}
++
++fn file_part(model: &str, mime_type: &str, data: &str, filename: Option<&str>) -> FilePart {
++    if mime_type == PDF_MIME_TYPE && reads_pdf(model) {
++        FilePart::Inline(inline_data(mime_type, data))
++    } else {
++        FilePart::Notice(file_notice(mime_type, filename))
++    }
++}
++
+ fn supports_multimodal_function_response(model: &str) -> bool {
+     gemini_major_version(model).is_none_or(|v| v >= 3)
+ }
+@@ -277,13 +309,16 @@ pub fn build_request_body(
+                             parts.push(json!({ "text": text }));
+                         }
+                         PiContent::Image { mime_type, data } => {
+-                            parts.push(json!({
+-                                "inlineData": {
+-                                    "mimeType": mime_type,
+-                                    "data": data,
+-                                }
+-                            }));
++                            parts.push(inline_data(mime_type, data));
+                         }
++                        PiContent::File {
++                            mime_type,
++                            data,
++                            filename,
++                        } => match file_part(options.model, mime_type, data, filename.as_deref()) {
++                            FilePart::Inline(part) => parts.push(part),
++                            FilePart::Notice(text) => parts.push(json!({ "text": text })),
++                        },
+                         _ => {}
+                     }
+                 }
+@@ -399,6 +434,7 @@ pub fn build_request_body(
+                         }
+                         PiContent::GoogleThoughtSignature { .. }
+                         | PiContent::Image { .. }
++                        | PiContent::File { .. }
+                         | PiContent::RedactedThinking { .. }
+                         | PiContent::ReasoningItem { .. } => {}
+                     }
+@@ -416,32 +452,37 @@ pub fn build_request_body(
+                 content,
+                 is_error,
+             } => {
+-                let text_result = content
+-                    .iter()
+-                    .filter_map(|b| match b {
+-                        PiContent::Text { text } => Some(text.as_str()),
+-                        _ => None,
+-                    })
+-                    .collect::<Vec<_>>()
+-                    .join("\n");
+-                let image_parts: Vec<Value> = content
+-                    .iter()
+-                    .filter_map(|b| match b {
+-                        PiContent::Image { mime_type, data } => Some(json!({
+-                            "inlineData": {
+-                                "mimeType": mime_type,
+-                                "data": data,
++                let mut texts: Vec<String> = Vec::new();
++                let mut media_parts: Vec<Value> = Vec::new();
++                let mut has_file = false;
++                for block in content {
++                    match block {
++                        PiContent::Text { text } => texts.push(text.clone()),
++                        PiContent::Image { mime_type, data } => {
++                            media_parts.push(inline_data(mime_type, data));
++                        }
++                        PiContent::File {
++                            mime_type,
++                            data,
++                            filename,
++                        } => match file_part(options.model, mime_type, data, filename.as_deref()) {
++                            FilePart::Inline(part) => {
++                                has_file = true;
++                                media_parts.push(part);
+                             }
+-                        })),
+-                        _ => None,
+-                    })
+-                    .collect();
++                            FilePart::Notice(text) => texts.push(text),
++                        },
++                        _ => {}
++                    }
++                }
++                let text_result = texts.join("\n");
++                let media_label = if has_file { "file" } else { "image" };
+                 let has_text = !text_result.trim().is_empty();
+-                let has_images = !image_parts.is_empty();
++                let has_media = !media_parts.is_empty();
+                 let response_value = if has_text {
+                     text_result
+-                } else if has_images {
+-                    "(see attached image)".to_owned()
++                } else if has_media {
++                    format!("(see attached {media_label})")
+                 } else {
+                     String::new()
+                 };
+@@ -459,8 +500,8 @@ pub fn build_request_body(
+                         Value::String(normalize_tool_call_id(options.model, tool_call_id)),
+                     );
+                 }
+-                if has_images && multimodal_fr {
+-                    fr.insert("parts".to_owned(), Value::Array(image_parts.clone()));
++                if has_media && multimodal_fr {
++                    fr.insert("parts".to_owned(), Value::Array(media_parts.clone()));
+                 }
+                 let fr_part = json!({ "functionResponse": Value::Object(fr) });
+                 let merged = if let Some(last) = contents.last_mut()
+@@ -483,9 +524,9 @@ pub fn build_request_body(
+                         "parts": [fr_part],
+                     }));
+                 }
+-                if has_images && !multimodal_fr {
+-                    let mut extra = vec![json!({ "text": "Tool result image:" })];
+-                    extra.extend(image_parts);
++                if has_media && !multimodal_fr {
++                    let mut extra = vec![json!({ "text": format!("Tool result {media_label}:") })];
++                    extra.extend(media_parts);
+                     contents.push(json!({ "role": "user", "parts": extra }));
+                 }
+             }
+diff --git a/crates/backends/pi/src/lib.rs b/crates/backends/pi/src/lib.rs
+index 4763e434531945eaf278f441ec0797c3e376f6df..d6d1275368f2a64c949ae356e76b8b86bb3701e5 100644
+--- a/crates/backends/pi/src/lib.rs
++++ b/crates/backends/pi/src/lib.rs
+@@ -42,5 +42,5 @@ pub use tools::{HAND_TOOLS, builtin_tool_specs, host_tools, local_tools};
+ pub use types::{
+     CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolCall, PiToolSpec, PiUsage,
+     ProviderKind, default_context_window, default_max_output_tokens, default_thinking_for_model,
+-    estimate_messages_tokens, has_preservable_reasoning,
++    estimate_messages_tokens, estimate_model_messages_tokens, has_preservable_reasoning,
+ };
+diff --git a/crates/backends/pi/src/openai.rs b/crates/backends/pi/src/openai.rs
+index 98fb3e0a87df2b77396b52b615bdd8a0de61909e..b3eeef4e803bfe2b504a42cacc601e21951f814a 100644
+--- a/crates/backends/pi/src/openai.rs
++++ b/crates/backends/pi/src/openai.rs
+@@ -1,4 +1,7 @@
+-use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
++use crate::types::{
++    CacheRetention, PDF_MIME_TYPE, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage,
++    file_notice,
++};
+ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
+ use nanocode_agent_core::{NanocodeError, Result, Thinking};
+ use nanocode_http::Method;
+@@ -117,6 +120,22 @@ fn supports_verbosity(model: &str) -> bool {
+     tail.starts_with("gpt-5") || tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+ }
+ 
++fn file_part(mime_type: &str, data: &str, filename: Option<&str>) -> Value {
++    if mime_type != PDF_MIME_TYPE {
++        return json!({ "type": "input_text", "text": file_notice(mime_type, filename) });
++    }
++    let mut part = json!({
++        "type": "input_file",
++        "file_data": format!("data:{mime_type};base64,{data}"),
++    });
++    if let Some(name) = filename
++        && let Some(object) = part.as_object_mut()
++    {
++        object.insert("filename".to_owned(), Value::String(name.to_owned()));
++    }
++    part
++}
++
+ fn image_detail_for_model(model: &str) -> &'static str {
+     if is_gpt6_model(model) {
+         "original"
+@@ -284,6 +303,11 @@ pub fn build_request_body_with_retention(
+                             "detail": image_detail_for_model(model),
+                             "image_url": format!("data:{mime_type};base64,{data}"),
+                         })),
++                        PiContent::File {
++                            mime_type,
++                            data,
++                            filename,
++                        } => Some(file_part(mime_type, data, filename.as_deref())),
+                         _ => None,
+                     })
+                     .collect();
+@@ -378,10 +402,10 @@ pub fn build_request_body_with_retention(
+                     })
+                     .collect::<Vec<_>>()
+                     .join("\n");
+-                let has_images = content
++                let has_media = content
+                     .iter()
+-                    .any(|block| matches!(block, PiContent::Image { .. }));
+-                let output_val = if !has_images {
++                    .any(|block| matches!(block, PiContent::Image { .. } | PiContent::File { .. }));
++                let output_val = if !has_media {
+                     Value::String(if text.is_empty() {
+                         "(no output)".to_owned()
+                     } else {
+@@ -393,12 +417,18 @@ pub fn build_request_body_with_retention(
+                         parts.push(json!({ "type": "input_text", "text": text }));
+                     }
+                     for block in content {
+-                        if let PiContent::Image { mime_type, data } = block {
+-                            parts.push(json!({
++                        match block {
++                            PiContent::Image { mime_type, data } => parts.push(json!({
+                                 "type": "input_image",
+                                 "detail": image_detail_for_model(model),
+                                 "image_url": format!("data:{mime_type};base64,{data}"),
+-                            }));
++                            })),
++                            PiContent::File {
++                                mime_type,
++                                data,
++                                filename,
++                            } => parts.push(file_part(mime_type, data, filename.as_deref())),
++                            _ => {}
+                         }
+                     }
+                     Value::Array(parts)
+diff --git a/crates/backends/pi/src/sim.rs b/crates/backends/pi/src/sim.rs
+index 99ff9311cc4b66e49fd83fe23255c73d12e78e4c..af52040dd6a11b7a58a7d166bc743b77c1670d6f 100644
+--- a/crates/backends/pi/src/sim.rs
++++ b/crates/backends/pi/src/sim.rs
+@@ -20,6 +20,11 @@ pub enum Mutation {
+     OpenAiFunctionCallOmitsStatus,
+     GoogleRawThoughtsEchoed,
+     GoogleSessionIdOmitted,
++    PromptFileDropped,
++    ToolFileDropped,
++    GemmaFileSent,
++    GemmaFileEstimated,
++    FileEstimatedByLength,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+diff --git a/crates/backends/pi/src/tools.rs b/crates/backends/pi/src/tools.rs
+index 83b23ba66b28b1d04f6b143d520eb3e1fdded89d..22afe0cef5cb47fc2683f4162d856ef6a687ee46 100644
+--- a/crates/backends/pi/src/tools.rs
++++ b/crates/backends/pi/src/tools.rs
+@@ -100,6 +100,17 @@ impl PiTool {
+                     detail: ImageDetail::Auto,
+                 },
+             ])),
++            Ok(ToolRunOutput::Pdf {
++                text,
++                data_base64,
++                filename,
++            }) => Ok(ToolOutput::content(vec![
++                ToolOutputContent::InputText { text },
++                ToolOutputContent::InputFile {
++                    file_data: format!("data:application/pdf;base64,{data_base64}"),
++                    filename,
++                },
++            ])),
+             Err(error) => Ok(ToolOutput::error(error)),
+         }
+     }
+@@ -165,6 +176,14 @@ pub fn tool_output_to_pi_content(output: &ToolOutput) -> (Vec<PiContent>, bool)
+                             });
+                         }
+                     }
++                    ToolOutputContent::InputFile {
++                        file_data,
++                        filename,
++                    } => {
++                        if !crate::sim::mutated(crate::sim::Mutation::ToolFileDropped) {
++                            content.push(PiContent::from_file_data(file_data, filename.as_deref()));
++                        }
++                    }
+                     _ => {}
+                 }
+             }
+diff --git a/crates/backends/pi/src/types.rs b/crates/backends/pi/src/types.rs
+index c436f269418066bbbb7868552b5671595a1ce12e..1e11288db7ccfc10ceacf87f679059b42c18125e 100644
+--- a/crates/backends/pi/src/types.rs
++++ b/crates/backends/pi/src/types.rs
+@@ -64,6 +64,12 @@ pub enum PiContent {
+         mime_type: String,
+         data: String,
+     },
++    File {
++        mime_type: String,
++        data: String,
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        filename: Option<String>,
++    },
+     Thinking {
+         thinking: String,
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -87,6 +93,62 @@ pub enum PiContent {
+     },
+ }
+ 
++pub(crate) const PDF_MIME_TYPE: &str = "application/pdf";
++
++impl PiContent {
++    #[must_use]
++    pub(crate) fn from_file_data(file_data: &str, filename: Option<&str>) -> Self {
++        let parsed = file_data
++            .strip_prefix("data:")
++            .and_then(|rest| rest.split_once(";base64,"));
++        match parsed {
++            Some((mime_type, data)) if !mime_type.is_empty() && !data.is_empty() => Self::File {
++                mime_type: mime_type.to_owned(),
++                data: data.to_owned(),
++                filename: filename.map(ToOwned::to_owned),
++            },
++            _ => Self::Text {
++                text: format!(
++                    "[file omitted: {} is not a base64 data URL]",
++                    file_label(filename)
++                ),
++            },
++        }
++    }
++}
++
++fn file_label(filename: Option<&str>) -> &str {
++    filename
++        .filter(|name| !name.is_empty())
++        .unwrap_or("an attached file")
++}
++
++pub(crate) fn sends_file(model: &str, mime_type: &str) -> bool {
++    mime_type == PDF_MIME_TYPE
++        && (crate::google::reads_pdf(model)
++            || crate::sim::mutated(crate::sim::Mutation::GemmaFileEstimated))
++}
++
++fn pdf_chars(data: &str) -> usize {
++    if crate::sim::mutated(crate::sim::Mutation::FileEstimatedByLength) {
++        return data.len();
++    }
++    nanocode_sys::base64::STANDARD
++        .decode(data)
++        .ok()
++        .and_then(|bytes| nanocode_image::pdf_pages(&bytes))
++        .map_or(data.len(), |pages| {
++            pages.saturating_mul(IMAGE_CHARS + nanocode_image::PDF_PAGE_TEXT_TOKENS * 4)
++        })
++}
++
++pub(crate) fn file_notice(mime_type: &str, filename: Option<&str>) -> String {
++    format!(
++        "[file omitted: this model cannot read {} ({mime_type})]",
++        file_label(filename)
++    )
++}
++
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(tag = "role", rename_all = "snake_case")]
+ pub enum PiMessage {
+@@ -362,17 +424,26 @@ pub fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind)
+ 
+ #[must_use]
+ pub fn estimate_messages_tokens(messages: &[PiMessage]) -> u64 {
++    estimate_tokens(None, messages)
++}
++
++#[must_use]
++pub fn estimate_model_messages_tokens(model: &str, messages: &[PiMessage]) -> u64 {
++    estimate_tokens(Some(model), messages)
++}
++
++fn estimate_tokens(model: Option<&str>, messages: &[PiMessage]) -> u64 {
+     let mut chars = 0usize;
+     for msg in messages {
+         match msg {
+             PiMessage::User { content } | PiMessage::Assistant { content, .. } => {
+                 for block in content {
+-                    chars += estimate_block_chars(block);
++                    chars += estimate_block_chars(model, block);
+                 }
+             }
+             PiMessage::ToolResult { content, .. } => {
+                 for block in content {
+-                    chars += estimate_block_chars(block);
++                    chars += estimate_block_chars(model, block);
+                 }
+             }
+         }
+@@ -411,10 +482,20 @@ pub fn canonicalize_json(value: Value) -> Value {
+     }
+ }
+ 
+-fn estimate_block_chars(block: &PiContent) -> usize {
++const IMAGE_CHARS: usize = 4800;
++
++fn estimate_block_chars(model: Option<&str>, block: &PiContent) -> usize {
+     match block {
+         PiContent::Text { text } => text.len(),
+-        PiContent::Image { .. } => 4800,
++        PiContent::Image { .. } => IMAGE_CHARS,
++        PiContent::File {
++            mime_type,
++            filename,
++            ..
++        } if model.is_some_and(|model| !sends_file(model, mime_type)) => {
++            file_notice(mime_type, filename.as_deref()).len()
++        }
++        PiContent::File { data, .. } => pdf_chars(data),
+         PiContent::Thinking { thinking, .. } => thinking.len(),
+         PiContent::RedactedThinking { data } => data.len() / 4,
+         PiContent::ReasoningItem { .. } => 512,
+diff --git a/crates/backends/pi/tools/src/engine.rs b/crates/backends/pi/tools/src/engine.rs
+index df7fcd92782913fc0416e2edd15276b1e41720c1..1ecad1ba47d3272d3df570774c615c46b7c940ed 100644
+--- a/crates/backends/pi/tools/src/engine.rs
++++ b/crates/backends/pi/tools/src/engine.rs
+@@ -12,6 +12,11 @@ pub enum ToolRunOutput {
+         mime: &'static str,
+         data_base64: String,
+     },
++    Pdf {
++        text: String,
++        data_base64: String,
++        filename: Option<String>,
++    },
+ }
+ 
+ #[derive(Clone)]
+@@ -59,6 +64,15 @@ impl Engine {
+                     mime,
+                     data_base64,
+                 }),
++                ReadOutput::Pdf {
++                    text,
++                    data_base64,
++                    filename,
++                } => Ok(ToolRunOutput::Pdf {
++                    text,
++                    data_base64,
++                    filename,
++                }),
+             },
+             "write" => crate::write::run(self.files.as_ref(), &self.workspace, args)
+                 .await
+diff --git a/crates/backends/pi/tools/src/read.rs b/crates/backends/pi/tools/src/read.rs
+index 75990f15b52c8634362ec7a32c74932d214b2336..d3b363bd0eb31734b5c96cdc4159df6e31af42af 100644
+--- a/crates/backends/pi/tools/src/read.rs
++++ b/crates/backends/pi/tools/src/read.rs
+@@ -12,6 +12,11 @@ pub enum ReadOutput {
+         mime: &'static str,
+         data_base64: String,
+     },
++    Pdf {
++        text: String,
++        data_base64: String,
++        filename: Option<String>,
++    },
+ }
+ 
+ fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+@@ -85,6 +90,16 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<ReadO
+         .await?
+         .ok_or_else(|| format!("ENOENT: no such file or directory, open '{}'", absolute_path.display()))?;
+ 
++    if bytes.starts_with(b"%PDF-") {
++        return Ok(ReadOutput::Pdf {
++            text: "Read PDF file [application/pdf]".to_owned(),
++            data_base64: encode_base64(&bytes),
++            filename: absolute_path
++                .file_name()
++                .map(|name| name.to_string_lossy().into_owned()),
++        });
++    }
++
+     if let Some(mime) = image_mime_from_bytes(&bytes) {
+         return Ok(ReadOutput::Image {
+             text: format!("Read image file [{mime}]"),

@@ -1,0 +1,24 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4699932b2790ac053b455c5912ce518f62859281..a423c257c27a13094b3e5cd2a00a5989e8ef2f73 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -315,6 +315,7 @@ dependencies = [
+  "nanocode-platform",
+  "nanocode-process-contracts",
+  "nanocode-sync",
++ "nanocode-sys",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
+  "nanocode-tools",
+@@ -502,9 +503,11 @@ dependencies = [
+  "nanocode-gatelog",
+  "nanocode-gates",
+  "nanocode-http",
++ "nanocode-image",
+  "nanocode-platform",
+  "nanocode-process-contracts",
+  "nanocode-sync",
++ "nanocode-sys",
+  "nanocode-tls",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",

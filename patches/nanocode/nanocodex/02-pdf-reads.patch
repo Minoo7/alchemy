@@ -1,0 +1,1084 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f44c4726cf8857e0757ae94e91bdb70f0d88b948..aafe30833105772c76b432a70a162e7add49f67b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -321,6 +321,7 @@ dependencies = [
+  "nanocode-platform",
+  "nanocode-process-contracts",
+  "nanocode-sync",
++ "nanocode-sys",
+  "nanocode-tool-contracts",
+  "nanocode-tool-host",
+  "nanocode-tools",
+diff --git a/bin/nanocode-sim/cfo.sh b/bin/nanocode-sim/cfo.sh
+index 396ab84b412e41f066318da125c0745ad53c193b..9daa094aecd4522d44210c7e2735040cff2faefe 100755
+--- a/bin/nanocode-sim/cfo.sh
++++ b/bin/nanocode-sim/cfo.sh
+@@ -199,6 +199,8 @@ default_table='
+ 4 workspace_host pass --scenario workspace_host
+ 1 canary_workspace_host_hand_environment_ignored canary:8 --scenario workspace_host --mutation hand_environment_ignored
+ 1 canary_workspace_host_shell_environment_dropped canary:8 --scenario workspace_host --mutation shell_environment_dropped
++1 canary_workspace_host_read_pdf_dropped canary:8 --scenario workspace_host --mutation read_pdf_dropped
++1 canary_workspace_host_view_pdf_decoded canary:8 --scenario workspace_host --mutation view_pdf_decoded
+ 8 workspace_stack pass --scenario workspace_stack
+ 2 workspace_stack_twice pass --scenario workspace_stack --twice
+ 1 canary_workspace_stack_torn_commit canary:200 --scenario workspace_stack --mutation torn_commit
+@@ -452,6 +454,8 @@ default_table='
+ 1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
+ 1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
+ 1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
++1 canary_antigravity_read_pdf_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_pdf_dropped
++1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
+ 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
+ 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
+ 4 inbox_stress pass --scenario inbox_stress
+@@ -981,6 +985,7 @@ default_table='
+ 1 canary_prompt_cache_codex_anthropic_file_dropped canary:8 --scenario prompt_cache --mutation codex_anthropic_file_dropped
+ 1 canary_prompt_cache_codex_file_estimated_by_length canary:8 --scenario prompt_cache --mutation codex_file_estimated_by_length
+ 1 canary_prompt_cache_codex_retained_file_uncharged canary:8 --scenario prompt_cache --mutation codex_retained_file_uncharged
++1 canary_prompt_cache_codex_nested_pdf_hidden canary:8 --scenario prompt_cache --mutation codex_nested_pdf_hidden
+ 1 canary_prompt_cache_agy_resume_rebuilds_prefix canary:8 --scenario prompt_cache --mutation agy_resume_rebuilds_prefix
+ 1 canary_prompt_cache_agy_fork_prefix_diverges canary:8 --scenario prompt_cache --mutation agy_fork_prefix_diverges
+ 1 canary_prompt_cache_agy_subscription_session_constant canary:8 --scenario prompt_cache --mutation agy_subscription_session_constant
+diff --git a/bin/nanocode-sim/src/antigravitydurable.rs b/bin/nanocode-sim/src/antigravitydurable.rs
+index c15214e6ebb5f6f0bbd226f11f9fd649fbe1f4d2..be6475fde890bc0ce93c44e82c086b8d63aad7b6 100644
+--- a/bin/nanocode-sim/src/antigravitydurable.rs
++++ b/bin/nanocode-sim/src/antigravitydurable.rs
+@@ -140,10 +140,12 @@ pub enum AntigravityMutation {
+     WebSearchUsesAgent,
+     ReadImageDropped,
+     ReadImageStructuredDropped,
++    ReadPdfDropped,
++    NestedPdfHidden,
+ }
+ 
+ impl AntigravityMutation {
+-    const ALL: [Self; 67] = [
++    const ALL: [Self; 69] = [
+         Self::None,
+         Self::MovedForgetsResults,
+         Self::ReplayReruns,
+@@ -211,6 +213,8 @@ impl AntigravityMutation {
+         Self::WebSearchUsesAgent,
+         Self::ReadImageDropped,
+         Self::ReadImageStructuredDropped,
++        Self::ReadPdfDropped,
++        Self::NestedPdfHidden,
+     ];
+ 
+     pub fn parse(name: &str) -> Option<Self> {
+@@ -288,6 +292,8 @@ impl AntigravityMutation {
+             Self::WebSearchUsesAgent => "antigravity_web_search_uses_agent",
+             Self::ReadImageDropped => "antigravity_read_image_dropped",
+             Self::ReadImageStructuredDropped => "antigravity_read_image_structured_dropped",
++            Self::ReadPdfDropped => "antigravity_read_pdf_dropped",
++            Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
+         }
+     }
+ 
+@@ -341,6 +347,8 @@ impl AntigravityMutation {
+             Self::UserRulesDedupeDropped => Production::UserRulesDedupeDropped,
+             Self::ReadImageDropped => Production::ReadImageDropped,
+             Self::ReadImageStructuredDropped => Production::ReadImageStructuredDropped,
++            Self::ReadPdfDropped => Production::ReadPdfDropped,
++            Self::NestedPdfHidden => Production::NestedPdfHidden,
+             Self::RoutedSessionIdDropped
+             | Self::NeonAliasUnresolved
+             | Self::RetryHintKept
+@@ -470,7 +478,9 @@ impl AntigravityMutation {
+             | Self::UserRulesDedupeDropped
+             | Self::WebSearchUsesAgent
+             | Self::ReadImageDropped
+-            | Self::ReadImageStructuredDropped => Types::None,
++            | Self::ReadImageStructuredDropped
++            | Self::ReadPdfDropped
++            | Self::NestedPdfHidden => Types::None,
+         }
+     }
+ 
+diff --git a/bin/nanocode-sim/src/antigravitydurable/read_image.rs b/bin/nanocode-sim/src/antigravitydurable/read_image.rs
+index f940d975be9300aa40aeaf10ef4c51d66510deab..e68d144f3cb7509990d505bf91b194bc79967e9e 100644
+--- a/bin/nanocode-sim/src/antigravitydurable/read_image.rs
++++ b/bin/nanocode-sim/src/antigravitydurable/read_image.rs
+@@ -117,6 +117,7 @@ struct Fixtures {
+     png_b64: String,
+     jpeg_b64: String,
+     webp_b64: String,
++    pdf_b64: String,
+     files: Arc<ImageFiles>,
+ }
+ 
+@@ -179,10 +180,13 @@ fn build_fixtures() -> Result<Fixtures, String> {
+         header.copy_from_slice(b"\x89PNG\r\n\x1a\n");
+     }
+     entries.insert(PathBuf::from("/sim/oversized.png"), oversized);
++    let pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
++    entries.insert(PathBuf::from("/sim/doc.pdf"), pdf.to_vec());
+     Ok(Fixtures {
+         png_b64: nanocode_sys::base64::STANDARD.encode(&png),
+         jpeg_b64: nanocode_sys::base64::STANDARD.encode(&jpeg),
+         webp_b64: nanocode_sys::base64::STANDARD.encode(&webp),
++        pdf_b64: nanocode_sys::base64::STANDARD.encode(pdf),
+         files: Arc::new(ImageFiles { entries }),
+     })
+ }
+@@ -225,6 +229,7 @@ fn direct_tool_calls() -> Vec<Value> {
+         read_file_call(json!({"Path": "/sim/corrupt.png"})),
+         read_file_call(json!({"Path": "/sim/junk.png"})),
+         read_file_call(json!({"Path": "/sim/oversized.png"})),
++        read_file_call(json!({"Path": "/sim/doc.pdf"})),
+     ]
+ }
+ 
+@@ -324,10 +329,11 @@ async fn verify_direct_checkpoint_and_resume(
+ }
+ 
+ fn verify_direct_parts(parts: &[Value], fixtures: &Fixtures) -> Result<(), String> {
+-    if parts.len() != 14 {
+-        return Err(format!("expected 14 tool responses, got {}", parts.len()));
++    if parts.len() != 15 {
++        return Err(format!("expected 15 tool responses, got {}", parts.len()));
+     }
+     verify_direct_image_parts(parts, fixtures)?;
++    verify_direct_pdf_part(parts, fixtures)?;
+     verify_direct_text_and_error_parts(parts)
+ }
+ 
+@@ -375,6 +381,20 @@ fn verify_direct_image_parts(parts: &[Value], fixtures: &Fixtures) -> Result<(),
+     Ok(())
+ }
+ 
++fn verify_direct_pdf_part(parts: &[Value], fixtures: &Fixtures) -> Result<(), String> {
++    let part = parts.get(14).ok_or("missing direct pdf response")?;
++    let fr = &part["functionResponse"];
++    let out = fr["response"]["output"].as_str().unwrap_or_default();
++    let inline = fr.pointer("/parts/0/inlineData");
++    if !out.contains("Showing binary file of type application/pdf")
++        || inline.and_then(|v| v["mimeType"].as_str()) != Some("application/pdf")
++        || inline.and_then(|v| v["data"].as_str()) != Some(fixtures.pdf_b64.as_str())
++    {
++        return Err(format!("direct pdf response mismatch: {part}"));
++    }
++    Ok(())
++}
++
+ fn verify_direct_text_and_error_parts(parts: &[Value]) -> Result<(), String> {
+     let expected_text = [
+         (7usize, "BM25 ranking algorithm"),
+@@ -430,6 +450,7 @@ image("/sim/valid.png");
+ const res = await tools.read_file({ Path: "/sim/noext" });
+ image(res);
+ image(res.content[0]);
++await tools.read_file({ Path: "/sim/doc.pdf" });
+ "#;
+     let sender = ScriptedSender::new(vec![
+         finish_chunk(
+@@ -490,13 +511,19 @@ fn verify_code_mode_bodies(bodies: &[Value], fixtures: &Fixtures) -> Result<(),
+         .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/parts"))
+         .and_then(Value::as_array)
+         .ok_or("agy cm img missing functionResponse.parts")?;
+-    if fr_parts.len() != 3 {
++    if fr_parts.len() != 4 {
+         return Err(format!(
+-            "agy cm img expected 3 parts, got {}",
++            "agy cm img expected 3 images and a nested pdf (antigravity_nested_pdf_hidden), got {} parts",
+             fr_parts.len()
+         ));
+     }
+-    for (idx, part) in fr_parts.iter().enumerate() {
++    let pdf = &fr_parts[3]["inlineData"];
++    if pdf["mimeType"].as_str() != Some("application/pdf")
++        || pdf["data"].as_str() != Some(fixtures.pdf_b64.as_str())
++    {
++        return Err(format!("agy cm nested pdf mismatch: {}", fr_parts[3]));
++    }
++    for (idx, part) in fr_parts[..3].iter().enumerate() {
+         let inline = &part["inlineData"];
+         if inline["mimeType"].as_str() != Some("image/png")
+             || inline["data"].as_str() != Some(fixtures.png_b64.as_str())
+diff --git a/bin/nanocode-sim/src/prompt_cache/codex.rs b/bin/nanocode-sim/src/prompt_cache/codex.rs
+index 7d9474746b87dcb9e371b0729c274edbcfc21bab..91c44754b3566b3824fb00584a70c4812c275e89 100644
+--- a/bin/nanocode-sim/src/prompt_cache/codex.rs
++++ b/bin/nanocode-sim/src/prompt_cache/codex.rs
+@@ -79,6 +79,7 @@ pub fn run(
+     check_stored_ws_renewal_drops_continuation(seed, digest, stats)?;
+     check_pdf_input_file(seed, digest, stats)?;
+     check_anthropic_pdf_document(seed, digest, stats)?;
++    check_code_mode_view_pdf(seed, digest, stats)?;
+     check_pdf_compaction_budget(seed, digest, stats)?;
+     Ok(())
+ }
+@@ -2431,13 +2432,14 @@ fn check_prompt_cache_ttl_dropped(
+ }
+ 
+ struct PdfTool {
++    name: &'static str,
+     file_data: String,
+ }
+ 
+ impl Tool for PdfTool {
+     fn definition(&self) -> nanocode_tool_runtime::ToolDefinition {
+         nanocode_tool_runtime::ToolDefinition::function(
+-            "fetch_pdf",
++            self.name,
+             "Return a PDF document",
+             json!({ "type": "object", "properties": {} }),
+         )
+@@ -2538,6 +2540,7 @@ fn check_pdf_input_file(
+             .without_defaults()
+             .exposure(nanocode_tool_host::ToolExposure::DirectOnly)
+             .tool(PdfTool {
++                name: "fetch_pdf",
+                 file_data: tool_data,
+             })
+             .build()
+@@ -2810,3 +2813,88 @@ fn check_pdf_compaction_budget(
+     stats.codex_checks += 1;
+     Ok(())
+ }
++
++fn check_code_mode_view_pdf(
++    seed: u64,
++    digest: &mut u64,
++    stats: &mut PromptCacheStats,
++) -> Result<(), String> {
++    let mut rng = Rng::derive(seed, "codex-check-code-mode-pdf");
++    let clock = Clock::new();
++    let state_id = format!("codex-cm-pdf-{seed}-{:x}", rng.draw());
++    let pdf = format!("data:application/pdf;base64,JVBERi0z{:x}", rng.draw());
++    let call_id = format!("call_cm_pdf_{seed}");
++    let wire = SimWire::new(Arc::clone(&clock));
++    wire.push_http(HttpPlan::ResponsesCustomToolCall {
++        response_id: format!("resp_cm_pdf1_{seed}"),
++        call_id: call_id.clone(),
++        tool_name: "exec".to_owned(),
++        input: "await tools.view_image({ path: \"doc.pdf\" }); text(\"viewed\")".to_owned(),
++    });
++    wire.push_http(HttpPlan::ResponsesText {
++        response_id: format!("resp_cm_pdf2_{seed}"),
++        text: "cm-pdf-done".to_owned(),
++    });
++    let wire_run = Arc::clone(&wire);
++    let file_data = pdf.clone();
++    run_to_completion(seed ^ 0xc0df, &clock, async move {
++        let env = SimGateEnv::new(&state_id)?;
++        let openai = base_openai_https(&wire_run, Model::Sol62, true)?;
++        let durable = env.open_durable(&state_id).await?;
++        let tools = Tools::builder()
++            .without_defaults()
++            .exposure(nanocode_tool_host::ToolExposure::CodeModeOnly)
++            .tool(PdfTool {
++                name: "view_image",
++                file_data,
++            })
++            .build()
++            .map_err(|err| format!("code mode pdf tools build: {err}"))?
++            .with_code_mode_policy(nanocode_backend_codex::sim::standard_tool_policy());
++        let (agent, _events) = openai
++            .into_builder()
++            .workspace(sim_workspace())
++            .tools(tools)
++            .durability(durable)
++            .await
++            .map_err(|err| format!("code mode pdf durability: {err}"))?
++            .build()
++            .map_err(|err| format!("code mode pdf agent build: {err}"))?;
++        agent
++            .prompt(PromptRequest::new("view doc.pdf").request_id("cm-pdf-t1"))
++            .await
++            .map_err(|err| format!("prompt cm-pdf-t1: {err}"))?
++            .result()
++            .await
++            .map_err(|err| format!("turn cm-pdf-t1 result: {err}"))?;
++        Ok(())
++    })?;
++    let reqs = wire.http_requests();
++    let [_, second] = reqs.as_slice() else {
++        return Err(format!(
++            "check code mode pdf: expected 2 HTTP requests, got {}",
++            reqs.len()
++        ));
++    };
++    let output = input_items(second)
++        .iter()
++        .find(|item| item.get("call_id").and_then(Value::as_str) == Some(call_id.as_str()))
++        .and_then(|item| item.get("output"));
++    let surfaced = if nanocode_backend_codex::sim::input_files_released() {
++        has_input_file(output, &pdf, "tool.pdf")
++    } else {
++        has_text(
++            output,
++            "[document omitted: Codex function call outputs carry text and images]",
++        )
++    };
++    if !surfaced {
++        return Err(format!(
++            "check code mode pdf (codex_nested_pdf_hidden): a PDF from a nested view_image never reached the exec output: {}",
++            second.body
++        ));
++    }
++    feed_bytes(digest, second.body.as_bytes());
++    stats.codex_checks += 1;
++    Ok(())
++}
+diff --git a/bin/nanocode-sim/src/prompt_cache/mod.rs b/bin/nanocode-sim/src/prompt_cache/mod.rs
+index 633b9793610d1aee8b38fc2c298362e9172ba889..cda2e83c6f12432adec83d0daf28dbe300eb2b40 100644
+--- a/bin/nanocode-sim/src/prompt_cache/mod.rs
++++ b/bin/nanocode-sim/src/prompt_cache/mod.rs
+@@ -57,6 +57,7 @@ pub enum PromptCacheMutation {
+     CodexAnthropicFileDropped,
+     CodexFileEstimatedByLength,
+     CodexRetainedFileUncharged,
++    CodexNestedPdfHidden,
+     AgyResumeRebuildsPrefix,
+     AgyForkPrefixDiverges,
+     AgySubscriptionSessionConstant,
+@@ -129,6 +130,7 @@ impl PromptCacheMutation {
+         Self::CodexAnthropicFileDropped,
+         Self::CodexFileEstimatedByLength,
+         Self::CodexRetainedFileUncharged,
++        Self::CodexNestedPdfHidden,
+         Self::AgyResumeRebuildsPrefix,
+         Self::AgyForkPrefixDiverges,
+         Self::AgySubscriptionSessionConstant,
+@@ -223,6 +225,7 @@ impl PromptCacheMutation {
+             Self::CodexAnthropicFileDropped => "codex_anthropic_file_dropped",
+             Self::CodexFileEstimatedByLength => "codex_file_estimated_by_length",
+             Self::CodexRetainedFileUncharged => "codex_retained_file_uncharged",
++            Self::CodexNestedPdfHidden => "codex_nested_pdf_hidden",
+             Self::AgyResumeRebuildsPrefix => "agy_resume_rebuilds_prefix",
+             Self::AgyForkPrefixDiverges => "agy_fork_prefix_diverges",
+             Self::AgySubscriptionSessionConstant => "agy_subscription_session_constant",
+@@ -478,6 +481,11 @@ impl PromptCacheMutation {
+                     nanocode_backend_codex::client::sim::Mutation::RetainedFileUncharged,
+                 );
+             }
++            Self::CodexNestedPdfHidden => {
++                nanocode_backend_codex::sim::mutate(
++                    nanocode_backend_codex::sim::Mutation::NestedPdfHidden,
++                );
++            }
+             Self::AgyResumeRebuildsPrefix => {
+                 nanocode_backend_antigravity::sim::mutate(
+                     nanocode_backend_antigravity::sim::Mutation::ResumeRebuildsPrefix,
+diff --git a/bin/nanocode-sim/src/workspacehost.rs b/bin/nanocode-sim/src/workspacehost.rs
+index 566096c1839b08c05f6c46fde39fc01fd26f63fb..aa10d647ce9657d9809e9d3f29a30f46da09f48b 100644
+--- a/bin/nanocode-sim/src/workspacehost.rs
++++ b/bin/nanocode-sim/src/workspacehost.rs
+@@ -13,13 +13,14 @@ use std::{
+ };
+ 
+ use nanocode_code_mode::embedded::HandCalls;
+-use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody};
++use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody, ToolOutputContent};
+ use nanocode_hands::{ChunkError, Chunks, HostFuture, Sha256Digest, Workspace as HandWorkspace};
+ use nanocode_process_contracts::{ExecCommand, SessionEnvironment, ShellExecutor};
+ use nanocode_shell::{
+     Commands, FileSystem, HostInfo, Identity, Limits, Machine, MemFs, NoCommands,
+ };
+ use nanocode_sync::block_on;
++use nanocode_sys::base64::STANDARD;
+ use nanocode_workspace::{
+     Command, Config, Workspace, WorkspaceHost,
+     sim::{self as workspace_sim, Mutation as Rule},
+@@ -49,10 +50,12 @@ pub enum WorkspaceHostMutation {
+     WriteSkipsParents,
+     HandEnvironmentIgnored,
+     ShellEnvironmentDropped,
++    ReadPdfDropped,
++    ViewPdfDecoded,
+ }
+ 
+ impl WorkspaceHostMutation {
+-    const ALL: [Self; 7] = [
++    const ALL: [Self; 9] = [
+         Self::None,
+         Self::ReadTruncates,
+         Self::RunsTwice,
+@@ -60,6 +63,8 @@ impl WorkspaceHostMutation {
+         Self::WriteSkipsParents,
+         Self::HandEnvironmentIgnored,
+         Self::ShellEnvironmentDropped,
++        Self::ReadPdfDropped,
++        Self::ViewPdfDecoded,
+     ];
+ 
+     pub fn parse(name: &str) -> Option<Self> {
+@@ -77,6 +82,8 @@ impl WorkspaceHostMutation {
+             Self::WriteSkipsParents => "write_skips_parents",
+             Self::HandEnvironmentIgnored => "hand_environment_ignored",
+             Self::ShellEnvironmentDropped => "shell_environment_dropped",
++            Self::ReadPdfDropped => "read_pdf_dropped",
++            Self::ViewPdfDecoded => "view_pdf_decoded",
+         }
+     }
+ 
+@@ -98,15 +105,24 @@ impl WorkspaceHostMutation {
+             Self::WriteSkipsParents => Rule::WriteSkipsParents,
+             Self::HandEnvironmentIgnored => Rule::None,
+             Self::ShellEnvironmentDropped => Rule::ShellEnvironmentDropped,
++            Self::ReadPdfDropped | Self::ViewPdfDecoded => Rule::None,
+         }
+     }
+ 
+     const fn claude(self) -> nanocode::claude::sim::Mutation {
+         match self {
+             Self::HandEnvironmentIgnored => nanocode::claude::sim::Mutation::HandEnvironmentIgnored,
++            Self::ReadPdfDropped => nanocode::claude::sim::Mutation::HostReadPdfDropped,
+             _ => nanocode::claude::sim::Mutation::None,
+         }
+     }
++
++    const fn codex(self) -> nanocode_backend_codex::sim::Mutation {
++        match self {
++            Self::ViewPdfDecoded => nanocode_backend_codex::sim::Mutation::ViewPdfDecodedAsImage,
++            _ => nanocode_backend_codex::sim::Mutation::None,
++        }
++    }
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -193,6 +209,65 @@ fn text(output: &ToolOutput) -> String {
+     }
+ }
+ 
++const PDF: &[u8] =
++    b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
++
++fn attaches_pdf(output: &ToolOutput, filename: Option<&str>) -> bool {
++    let expected = format!("data:application/pdf;base64,{}", STANDARD.encode(PDF));
++    let ToolOutputBody::Content(content) = &output.output else {
++        return false;
++    };
++    output.success
++        && content.iter().any(|item| {
++            matches!(item, ToolOutputContent::InputFile { file_data, filename: named }
++                if *file_data == expected && named.as_deref() == filename)
++        })
++}
++
++async fn read_pdf(files: &Workspace, host: &WorkspaceHost) -> Result<(), String> {
++    files
++        .write(b"/w/doc.pdf", PDF)
++        .await
++        .map_err(|error| format!("setup: {error}"))?;
++    let context = ToolContext::new("", SESSION, "read-pdf", &[], usize::MAX);
++    let output = host
++        .call("Read", json!({"file_path": absolute("doc.pdf")}), context)
++        .await;
++    if !attaches_pdf(&output, None) {
++        return Err(format!(
++            "read_pdf: Read of a PDF returned {}, not the PDF bytes as a document",
++            text(&output)
++        ));
++    }
++    Ok(())
++}
++
++async fn view_pdf(files: &Workspace, bytes_max: u64) -> Result<(), String> {
++    let built = nanocode_backend_codex::builtin_tools::host_file_tools(
++        PathBuf::from(ROOT),
++        Arc::new(files.clone()),
++    )
++    .map_err(|error| format!("codex host tools: {error:?}"))?;
++    let host = WorkspaceHost::new(
++        HAND,
++        ROOT,
++        files.clone(),
++        bytes_max,
++        built.registered_tools().cloned(),
++    );
++    let context = ToolContext::new("", SESSION, "view-pdf", &[], usize::MAX);
++    let output = host
++        .call("view_image", json!({"path": "doc.pdf"}), context)
++        .await;
++    if !attaches_pdf(&output, Some("doc.pdf")) {
++        return Err(format!(
++            "view_pdf: view_image of a PDF returned {}, not the PDF bytes as an input_file",
++            text(&output)
++        ));
++    }
++    Ok(())
++}
++
+ fn absolute(path: &str) -> String {
+     format!("{ROOT}/{path}")
+ }
+@@ -290,6 +365,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome
+         );
+         workspace_sim::mutate(mutation.rule());
+         nanocode::claude::sim::mutate(mutation.claude());
++        nanocode_backend_codex::sim::mutate(mutation.codex());
+         let calling = ToolContext::new("", SESSION, "environment", &[], usize::MAX)
+             .with_root_session_id(Some(ROOT_SESSION));
+         let environment = host
+@@ -326,6 +402,8 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome
+             ));
+         }
+         digest = fnv(digest, expected.as_bytes());
++        read_pdf(&files, &host).await?;
++        view_pdf(&files, bytes_max).await?;
+         let mut model: BTreeMap<&'static str, String> = BTreeMap::new();
+         for op in 0..ops {
+             let step = format!("step-{op}");
+diff --git a/crates/backends/antigravity/Cargo.toml b/crates/backends/antigravity/Cargo.toml
+index d635ead120a1f387ee4385d262c6421fcb91c1e9..5154dbbf6c48a6cbc89f6b3a2c1f64cc1e7fa543 100644
+--- a/crates/backends/antigravity/Cargo.toml
++++ b/crates/backends/antigravity/Cargo.toml
+@@ -23,6 +23,7 @@ nanocode-http.workspace = true
+ nanocode-platform.workspace = true
+ nanocode-process-contracts.workspace = true
+ nanocode-sync.workspace = true
++nanocode-sys.workspace = true
+ nanocode-tool-contracts.workspace = true
+ nanocode-tool-host.workspace = true
+ nanocode-tools.workspace = true
+diff --git a/crates/backends/antigravity/src/sim.rs b/crates/backends/antigravity/src/sim.rs
+index cec6e33b88ad3cd90c640af97433b8e594062ac9..fa2827af2774cd2723f5a151d8d776084e9b1653 100644
+--- a/crates/backends/antigravity/src/sim.rs
++++ b/crates/backends/antigravity/src/sim.rs
+@@ -85,6 +85,8 @@ pub enum Mutation {
+     UserRulesDedupeDropped,
+     ReadImageDropped,
+     ReadImageStructuredDropped,
++    ReadPdfDropped,
++    NestedPdfHidden,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+diff --git a/crates/backends/antigravity/src/tools.rs b/crates/backends/antigravity/src/tools.rs
+index 26f63d9ca55baafa66124266e6f69dc2ff5dd060..fef8cef2107880e494c8b4d0f97f88719231bddd 100644
+--- a/crates/backends/antigravity/src/tools.rs
++++ b/crates/backends/antigravity/src/tools.rs
+@@ -5,8 +5,9 @@ use nanocode_tool_contracts::Tool;
+ use nanocode_tool_host::contract::ToolOutputContent;
+ use nanocode_tool_host::embedded::HostFuture;
+ use nanocode_tool_host::{
+-    CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext, ToolDefinition, ToolInput,
+-    ToolOutput, ToolResult, Tools, ToolsBuildError, WorkspaceToolRouting,
++    CodeModeToolObservation, CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext,
++    ToolDefinition, ToolInput, ToolOutput, ToolResult, Tools, ToolsBuildError,
++    WorkspaceToolRouting,
+ };
+ use nanocode_types::ImageDetail;
+ use serde_json::{Value, json};
+@@ -112,22 +113,9 @@ impl Tool for AgyTool {
+             };
+             let output = scope
+                 .scope(async {
+-                    match self.engine.run_output(&environment, self.name, &args).await {
+-                        Ok(RunOutput::Text(text)) => ToolOutput::text(text),
+-                        Ok(RunOutput::Image { text, mime, bytes }) => {
+-                            match crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) {
+-                                true => ToolOutput::text(text),
+-                                false => {
+-                                    let path = args
+-                                        .get("Path")
+-                                        .and_then(Value::as_str)
+-                                        .unwrap_or_default();
+-                                    image_output(Path::new(path), text, mime, bytes)
+-                                }
+-                            }
+-                        }
+-                        Err(error) => ToolOutput::error(error),
+-                    }
++                    let ran = self.engine.run_output(&environment, self.name, &args).await;
++                    let path = args.get("Path").and_then(Value::as_str).unwrap_or_default();
++                    run_output(Path::new(path), ran)
+                 })
+                 .await;
+             Ok(output)
+@@ -135,6 +123,41 @@ impl Tool for AgyTool {
+     }
+ }
+ 
++fn run_output(path: &Path, ran: Result<RunOutput, String>) -> ToolOutput {
++    match ran {
++        Ok(RunOutput::Text(text)) => ToolOutput::text(text),
++        Ok(RunOutput::Image { text, .. })
++            if crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) =>
++        {
++            ToolOutput::text(text)
++        }
++        Ok(RunOutput::Image { text, mime, bytes }) => image_output(path, text, mime, bytes),
++        Ok(RunOutput::Pdf { text, .. })
++            if crate::sim::mutated(crate::sim::Mutation::ReadPdfDropped) =>
++        {
++            ToolOutput::text(text)
++        }
++        Ok(RunOutput::Pdf { text, bytes }) => pdf_output(path, text, &bytes),
++        Err(error) => ToolOutput::error(error),
++    }
++}
++
++fn pdf_output(path: &Path, text: String, bytes: &[u8]) -> ToolOutput {
++    assert!(!bytes.is_empty());
++    let file = ToolOutputContent::InputFile {
++        file_data: format!(
++            "data:application/pdf;base64,{}",
++            nanocode_sys::base64::STANDARD.encode(bytes)
++        ),
++        filename: path
++            .file_name()
++            .map(|name| name.to_string_lossy().into_owned()),
++    };
++    let structured = json!({ "content": [&file] });
++    ToolOutput::content(vec![ToolOutputContent::InputText { text }, file])
++        .with_structured_result(structured)
++}
++
+ const MAX_IMAGE_DATA_URL_BYTES: usize = 5 * 1024 * 1024;
+ 
+ fn data_url_mime(url: &str) -> Option<&str> {
+@@ -202,6 +225,16 @@ impl CodeModeToolPolicy for Notices {
+         }
+     }
+ 
++    fn append_observation_content(
++        &self,
++        calls: &[CodeModeToolObservation<'_>],
++        content: &mut Vec<ToolOutputContent>,
++    ) {
++        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
++            nanocode_tool_host::append_nested_files(calls, "read_file", content);
++        }
++    }
++
+     fn session_notices(&self, session_id: &str) -> Vec<String> {
+         let notices = self.0.take_notices(session_id);
+         match crate::sim::mutated(crate::sim::Mutation::NoticesDropped) {
+diff --git a/crates/backends/antigravity/tools/src/engine.rs b/crates/backends/antigravity/tools/src/engine.rs
+index 037cdd189fd44006e7f0fd1cad354a64b22c567c..e01a7b7ac6cf629a99a689265ea0df3844060ff5 100644
+--- a/crates/backends/antigravity/tools/src/engine.rs
++++ b/crates/backends/antigravity/tools/src/engine.rs
+@@ -29,6 +29,7 @@ pub trait WebSearch: Send + Sync {
+ pub enum Outcome {
+     Output(String),
+     Image { mime: &'static str, bytes: Vec<u8> },
++    Pdf(Vec<u8>),
+     Background(String),
+     Error(String),
+ }
+@@ -41,6 +42,10 @@ pub enum RunOutput {
+         mime: &'static str,
+         bytes: Vec<u8>,
+     },
++    Pdf {
++        text: String,
++        bytes: Vec<u8>,
++    },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -429,7 +434,9 @@ impl Engine {
+         self.run_output(environment, name, args)
+             .await
+             .map(|output| match output {
+-                RunOutput::Text(text) | RunOutput::Image { text, .. } => text,
++                RunOutput::Text(text)
++                | RunOutput::Image { text, .. }
++                | RunOutput::Pdf { text, .. } => text,
+             })
+     }
+ 
+@@ -457,6 +464,11 @@ impl Engine {
+                 let text = with_header(created, now(), &body);
+                 Ok(RunOutput::Image { text, mime, bytes })
+             }
++            Outcome::Pdf(bytes) => {
++                let body = "Showing binary file of type application/pdf";
++                let text = with_header(created, now(), body);
++                Ok(RunOutput::Pdf { text, bytes })
++            }
+             Outcome::Background(text) => Ok(RunOutput::Text(text)),
+             Outcome::Error(error) => Err(error),
+         }
+@@ -504,6 +516,7 @@ impl Engine {
+             .map(|content| match content {
+                 files::FileContent::Text(text) => Outcome::Output(text),
+                 files::FileContent::Image { mime, bytes } => Outcome::Image { mime, bytes },
++                files::FileContent::Pdf(bytes) => Outcome::Pdf(bytes),
+             }),
+             "write_file" => files::write_file(
+                 self.inner.files.as_ref(),
+diff --git a/crates/backends/antigravity/tools/src/files.rs b/crates/backends/antigravity/tools/src/files.rs
+index 3cfe00ff0cf1c25d2efa7d710b4fd0177fddbd0d..3a83d5f17b435b6cc86a01ccdfcdc5c3f277c78a 100644
+--- a/crates/backends/antigravity/tools/src/files.rs
++++ b/crates/backends/antigravity/tools/src/files.rs
+@@ -5,12 +5,14 @@ use std::path::Path;
+ pub const MAX_LINES: usize = 800;
+ pub const MAX_BYTES: usize = 46_080;
+ pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
++pub const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
+ const BMP_HEADER_BYTES: usize = 14;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub(crate) enum FileContent {
+     Text(String),
+     Image { mime: &'static str, bytes: Vec<u8> },
++    Pdf(Vec<u8>),
+ }
+ 
+ enum Classified {
+@@ -75,6 +77,17 @@ fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
+     Ok(Classified::Image(FileContent::Image { mime, bytes }))
+ }
+ 
++fn pdf(path: &Path, bytes: Vec<u8>) -> Result<FileContent, String> {
++    if bytes.len() > MAX_PDF_BYTES {
++        return Err(format!(
++            "cannot read {:?}: file size ({} bytes) exceeds the {MAX_PDF_BYTES}-byte PDF limit",
++            path.display(),
++            bytes.len()
++        ));
++    }
++    Ok(FileContent::Pdf(bytes))
++}
++
+ fn absolute(path: &str) -> Result<&Path, String> {
+     let candidate = Path::new(path);
+     match candidate.has_root() {
+@@ -122,6 +135,9 @@ pub(crate) async fn read_file(
+     if bytes.is_empty() {
+         return Ok(FileContent::Text("File is empty".to_owned()));
+     }
++    if bytes.starts_with(b"%PDF-") {
++        return pdf(file, bytes);
++    }
+     let bytes = match classify_image(file, bytes)? {
+         Classified::Image(image) => return Ok(image),
+         Classified::Text(bytes) => bytes,
+diff --git a/crates/backends/antigravity/tools/src/lib.rs b/crates/backends/antigravity/tools/src/lib.rs
+index 3fad13381bf2644fcbd6e5177fe6177b8ded4a9d..ee195c894f6a6f7de34f600828dc067dfe1d76f2 100644
+--- a/crates/backends/antigravity/tools/src/lib.rs
++++ b/crates/backends/antigravity/tools/src/lib.rs
+@@ -6,7 +6,7 @@ pub mod sim;
+ mod validate;
+ 
+ pub use engine::{Engine, Outcome, RunOutput, WebSearch, WebSearchFuture};
+-pub use files::{LocalFiles, MAX_IMAGE_BYTES};
++pub use files::{LocalFiles, MAX_IMAGE_BYTES, MAX_PDF_BYTES};
+ pub use format::{
+     REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,
+     truncate_output, with_header,
+diff --git a/crates/backends/claude/src/claude_output.rs b/crates/backends/claude/src/claude_output.rs
+index a14deafb1a6d5acbec1c9806c4e9bbb480dbaafd..403769eca322ec36e08b5bc91c671c786a18361d 100644
+--- a/crates/backends/claude/src/claude_output.rs
++++ b/crates/backends/claude/src/claude_output.rs
+@@ -40,9 +40,6 @@ pub(super) fn schema(name: &str) -> JsonSchema {
+ 
+ pub(super) fn host_schema(name: &str) -> JsonSchema {
+     match name {
+-        "Read" => nanocode_tools::lazy_json_schema!(read(
+-            json!({"type": "array", "items": image(), "minItems": 1, "maxItems": 1})
+-        )),
+         "Bash" => nanocode_tools::lazy_json_schema!(bash(
+             "the last line says so in brackets.",
+             json!({"type": "null"}),
+diff --git a/crates/backends/claude/src/host_tools.rs b/crates/backends/claude/src/host_tools.rs
+index d4e1f9f83827c07ca789601453d661b16e458dd2..e71b238cb7935a3c5191f75cb4f8103a9c2b48e3 100644
+--- a/crates/backends/claude/src/host_tools.rs
++++ b/crates/backends/claude/src/host_tools.rs
+@@ -155,20 +155,59 @@ impl HostFileTool {
+         }
+     }
+ 
+-    async fn image(&self, input: &Value) -> Option<Result<ToolOutput, String>> {
++    async fn media(&self, input: &Value) -> Option<Result<ToolOutput, String>> {
+         let file_path = input.get("file_path").and_then(Value::as_str)?;
+         let path = self.workspace.join(file_path);
+         let extension = path.extension().and_then(|extension| extension.to_str())?;
+-        if self.name != "Read"
+-            || !IMAGE_EXTENSIONS
+-                .iter()
+-                .any(|known| extension.eq_ignore_ascii_case(known))
++        if self.name != "Read" {
++            return None;
++        }
++        if extension.eq_ignore_ascii_case("pdf") {
++            return Some(self.read_pdf(input, &path).await);
++        }
++        if !IMAGE_EXTENSIONS
++            .iter()
++            .any(|known| extension.eq_ignore_ascii_case(known))
+         {
+             return None;
+         }
+         Some(self.read_image(input, &path).await)
+     }
+ 
++    async fn read_pdf(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
++        text_files::check(&self.name, input)?;
++        if input.get("pages").is_some() {
++            return Err(
++                "pages needs PDF page rendering, which this host does not provide; omit pages to read the whole PDF"
++                    .into(),
++            );
++        }
++        if input.get("offset").is_some() || input.get("limit").is_some() {
++            return Err(
++                "offset and limit apply to text lines or notebook cells; use pages for PDF files"
++                    .into(),
++            );
++        }
++        let bytes = self
++            .files
++            .read_bytes(path)
++            .await?
++            .ok_or_else(|| self.missing())?;
++        let text = text_files::pdf_read(path, &bytes)?;
++        let content = match crate::sim::mutated(crate::sim::Mutation::HostReadPdfDropped) {
++            true => vec![ToolOutputContent::InputText { text }],
++            false => vec![
++                ToolOutputContent::InputText { text },
++                ToolOutputContent::InputFile {
++                    file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
++                    filename: None,
++                },
++            ],
++        };
++        Ok(crate::claude_output::media(content)
++            .with_metadata(json!({"kind": "pdf", "bytes": bytes.len()})))
++    }
++
+     async fn read_image(&self, input: &Value, path: &Path) -> Result<ToolOutput, String> {
+         text_files::check(&self.name, input)?;
+         if input.get("pages").is_some() {
+@@ -255,8 +294,8 @@ impl Tool for HostFileTool {
+     {
+         Box::pin(async move {
+             let input: Value = input.decode_json()?;
+-            if let Some(image) = self.image(&input).await {
+-                return Ok(image.unwrap_or_else(ToolOutput::error));
++            if let Some(media) = self.media(&input).await {
++                return Ok(media.unwrap_or_else(ToolOutput::error));
+             }
+             Ok(
+                 match self.run(&input, context.output_token_budget()).await {
+diff --git a/crates/backends/claude/src/sim.rs b/crates/backends/claude/src/sim.rs
+index 04217691986e4502c17100e045a53479acce351b..9cb6ea956d9a4e914720313f113753969c5924c8 100644
+--- a/crates/backends/claude/src/sim.rs
++++ b/crates/backends/claude/src/sim.rs
+@@ -105,6 +105,7 @@ pub enum Mutation {
+     ToolSchemaKeysUncanonicalized,
+     BlobImageSizeUsesUrlLen,
+     SubscriptionDropsDefaultOneHourCache,
++    HostReadPdfDropped,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+diff --git a/crates/backends/claude/tools/src/tools/media.rs b/crates/backends/claude/tools/src/tools/media.rs
+index c9bc57c760aa6b6e26b99efcacb1baa6ac960372..364eeb5fe5ebfed9faaf9c7a2de5588560a7b4b2 100644
+--- a/crates/backends/claude/tools/src/tools/media.rs
++++ b/crates/backends/claude/tools/src/tools/media.rs
+@@ -16,7 +16,6 @@ const MAX_IMAGE: usize = 5 * 1024 * 1024;
+ const MAX_IMAGE_EDGE: u32 = 2576;
+ const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
+ const MAX_MEDIA: usize = 20 * 1024 * 1024;
+-const MAX_PDF: u64 = 20 * 1024 * 1024;
+ const PDF_PAGES_AT_ONCE: u32 = 10;
+ const PDF_PAGES_PER_READ: u32 = 20;
+ const PDFINFO_TIMEOUT: Duration = Duration::from_secs(10);
+@@ -242,32 +241,12 @@ fn read_whole_pdf(
+     let mut bytes = Vec::new();
+     File::open(path)
+         .map_err(|e| format!("read: {e}"))?
+-        .take(MAX_PDF + 1)
++        .take(super::text_files::MAX_PDF_BYTES + 1)
+         .read_to_end(&mut bytes)
+         .map_err(|e| format!("read: {e}"))?;
+-    if bytes.is_empty() {
+-        return Err(format!("PDF file is empty: {}", path.display()));
+-    }
+-    if bytes.len() as u64 > MAX_PDF {
+-        return Err(format!(
+-            "PDF file exceeds maximum allowed size of {}.",
+-            super::text_files::size_text(MAX_PDF)
+-        ));
+-    }
+-    if !bytes.starts_with(b"%PDF-") {
+-        return Err(format!(
+-            "File is not a valid PDF (missing %PDF- header): {}",
+-            path.display()
+-        ));
+-    }
++    let text = super::text_files::pdf_read(path, &bytes)?;
+     Ok(ToolOutput::content(vec![
+-        ToolResultBlock::Text {
+-            text: format!(
+-                "PDF file read: {} ({})",
+-                path.display(),
+-                super::text_files::size_text(bytes.len() as u64)
+-            ),
+-        },
++        ToolResultBlock::Text { text },
+         ToolResultBlock::Document {
+             file_data: format!("data:application/pdf;base64,{}", STANDARD.encode(&bytes)),
+         },
+diff --git a/crates/backends/claude/tools/src/tools/text_files.rs b/crates/backends/claude/tools/src/tools/text_files.rs
+index 5b7b998fbe237773ecf11c50ddebe3c50789fadd..a401082b1c1397fc7ee0052a4d40bddba5345741 100644
+--- a/crates/backends/claude/tools/src/tools/text_files.rs
++++ b/crates/backends/claude/tools/src/tools/text_files.rs
+@@ -44,6 +44,31 @@ pub(crate) fn size_text(bytes: u64) -> String {
+     format!("{}GB", trimmed(megabytes / 1024.0))
+ }
+ 
++pub const MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
++
++pub fn pdf_read(path: &std::path::Path, bytes: &[u8]) -> Result<String, String> {
++    if bytes.is_empty() {
++        return Err(format!("PDF file is empty: {}", path.display()));
++    }
++    if bytes.len() as u64 > MAX_PDF_BYTES {
++        return Err(format!(
++            "PDF file exceeds maximum allowed size of {}.",
++            size_text(MAX_PDF_BYTES)
++        ));
++    }
++    if !bytes.starts_with(b"%PDF-") {
++        return Err(format!(
++            "File is not a valid PDF (missing %PDF- header): {}",
++            path.display()
++        ));
++    }
++    Ok(format!(
++        "PDF file read: {} ({})",
++        path.display(),
++        size_text(bytes.len() as u64)
++    ))
++}
++
+ pub fn read<I: Iterator<Item = Result<String, String>>>(
+     file_path: &str,
+     size: u64,
+diff --git a/crates/backends/codex/src/builtin_tools/code_mode_policy.rs b/crates/backends/codex/src/builtin_tools/code_mode_policy.rs
+index cac6be4412acf00e4071467a43e6793b9a3c4a73..f478e488352ddf3f926848626a0c33afbecdaa15 100644
+--- a/crates/backends/codex/src/builtin_tools/code_mode_policy.rs
++++ b/crates/backends/codex/src/builtin_tools/code_mode_policy.rs
+@@ -140,6 +140,9 @@ impl CodeModeToolPolicy for StandardToolPolicy {
+         calls: &[CodeModeToolObservation<'_>],
+         content: &mut Vec<ToolOutputContent>,
+     ) {
++        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
++            nanocode_tool_host::append_nested_files(calls, StandardTool::ViewImage.name(), content);
++        }
+         let exec_command = StandardTool::ExecCommand.name();
+         let write_stdin = StandardTool::WriteStdin.name();
+         let mut running = BTreeSet::new();
+diff --git a/crates/backends/codex/src/builtin_tools/mod.rs b/crates/backends/codex/src/builtin_tools/mod.rs
+index 00cee9e6d03990b3d787fced37d2c105a1ae39bc..8259c256c6ee2f397c20a61155f76e5007a098be 100644
+--- a/crates/backends/codex/src/builtin_tools/mod.rs
++++ b/crates/backends/codex/src/builtin_tools/mod.rs
+@@ -9,7 +9,7 @@ pub mod contract {
+ pub use nanocode_image as image;
+ 
+ pub mod apply_patch;
+-mod code_mode_policy;
++pub(crate) mod code_mode_policy;
+ pub mod extensions;
+ pub mod standard;
+ pub use standard::StandardTool;
+diff --git a/crates/backends/codex/src/builtin_tools/view_image/host.rs b/crates/backends/codex/src/builtin_tools/view_image/host.rs
+index 8e91de278e6d540e7392f297905fee5ece309645..62db858f0eaec2cf0b5eef05951e514655092258 100644
+--- a/crates/backends/codex/src/builtin_tools/view_image/host.rs
++++ b/crates/backends/codex/src/builtin_tools/view_image/host.rs
+@@ -90,7 +90,33 @@ pub(crate) fn detail(detail: Option<&str>) -> Result<ImageDetail, ToolOutput> {
+     }
+ }
+ 
++const MAX_PDF_BYTES: usize = 50 * 1000 * 1000;
++
++fn pdf_output(path: &Path, bytes: &[u8]) -> ToolOutput {
++    if bytes.len() > MAX_PDF_BYTES {
++        return ToolOutput::error(format!(
++            "PDF at `{}` is {} bytes, over the {MAX_PDF_BYTES}-byte limit for a file sent to the model",
++            path.display(),
++            bytes.len()
++        ));
++    }
++    ToolOutput::content(vec![ToolOutputContent::InputFile {
++        file_data: format!(
++            "data:application/pdf;base64,{}",
++            nanocode_sys::base64::STANDARD.encode(bytes)
++        ),
++        filename: path
++            .file_name()
++            .map(|name| name.to_string_lossy().into_owned()),
++    }])
++}
++
+ pub(crate) fn output(path: &Path, bytes: Vec<u8>, detail: ImageDetail) -> ToolOutput {
++    if bytes.starts_with(b"%PDF-")
++        && !crate::sim::mutated(crate::sim::Mutation::ViewPdfDecodedAsImage)
++    {
++        return pdf_output(path, &bytes);
++    }
+     let image_url = match nanocode_image::load_for_prompt_data_url(path, bytes, detail) {
+         Ok(image_url) => image_url,
+         Err(error) => {
+diff --git a/crates/backends/codex/src/sim.rs b/crates/backends/codex/src/sim.rs
+index 058ee6494a06702f30c4e5e7801b50cb4ec3b5e7..1f01bce237fb7772de241b8f8f8fa31c1c4f127e 100644
+--- a/crates/backends/codex/src/sim.rs
++++ b/crates/backends/codex/src/sim.rs
+@@ -50,6 +50,8 @@ pub enum Mutation {
+     ServedTierIgnored,
+     ToolFileOmitted,
+     InputFileUngated,
++    ViewPdfDecodedAsImage,
++    NestedPdfHidden,
+ }
+ 
+ static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+@@ -116,3 +118,8 @@ pub fn release_input_files(released: bool) {
+ pub fn input_files_released() -> bool {
+     INPUT_FILES_RELEASED.load(Ordering::Relaxed)
+ }
++
++#[doc(hidden)]
++pub fn standard_tool_policy() -> std::sync::Arc<dyn nanocode_tool_host::CodeModeToolPolicy> {
++    crate::builtin_tools::code_mode_policy::standard_tool_policy()
++}
+diff --git a/crates/runtime/tool-host/src/lib.rs b/crates/runtime/tool-host/src/lib.rs
+index 60a9de6313151ef1d1c9e8b8e5435e500c66dc1c..af0935cde1ecbfd2c0832a2286a8bf47620e96c8 100644
+--- a/crates/runtime/tool-host/src/lib.rs
++++ b/crates/runtime/tool-host/src/lib.rs
+@@ -35,7 +35,7 @@ pub mod sim;
+ pub use escalation::ESCALATION_INPUTS;
+ pub use nanocode_code_mode::CodeModeToolObservation;
+ pub use pins::TextPins;
+-pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting};
++pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting, append_nested_files};
+ #[cfg(not(target_family = "wasm"))]
+ pub use selection::{AttachTarget, RemoteRunnerTools};
+ pub use selection::{ToolExposure, ToolSource, Tools, ToolsBuildError, ToolsBuilder};
+diff --git a/crates/runtime/tool-host/src/policy.rs b/crates/runtime/tool-host/src/policy.rs
+index dc15ad59ca847372cec6f74718a8f3e11a2ba1bf..6b1bc8f5806769a13c6e36f47f9e0dfedf066cd9 100644
+--- a/crates/runtime/tool-host/src/policy.rs
++++ b/crates/runtime/tool-host/src/policy.rs
+@@ -139,3 +139,26 @@ pub(crate) fn augment_direct_definition(
+     }
+     definition
+ }
++
++pub fn append_nested_files(
++    calls: &[CodeModeToolObservation<'_>],
++    tool: &str,
++    content: &mut Vec<ToolOutputContent>,
++) {
++    for observed in calls.iter().filter(|observed| observed.call.name == tool) {
++        let nanocode_tools::ToolOutputBody::Content(items) = &observed.call.output else {
++            continue;
++        };
++        for item in items {
++            let ToolOutputContent::InputFile { file_data, .. } = item else {
++                continue;
++            };
++            let shown = content.iter().any(|shown| {
++                matches!(shown, ToolOutputContent::InputFile { file_data: shown, .. } if shown == file_data)
++            });
++            if !shown {
++                content.push(item.clone());
++            }
++        }
++    }
++}
