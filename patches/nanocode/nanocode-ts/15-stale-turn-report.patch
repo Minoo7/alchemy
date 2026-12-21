@@ -1,0 +1,54 @@
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 9fe118d017bc94a1f20edc15bbe79ab2fe7ff6d2..d14f21455afcc94e05504bc465fe6916822addd4 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -5530,7 +5530,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             turn,
+             env,
+             held.metadata.codex_calls,
+-          )
++          ).catch((error) => {
++            if (!isStaleRequestIo(error)) throw error
++            return null
++          })
+         )
+       })
+       if (found && !unfinishedStatuses.has(found.status)) return json(found)
+diff --git a/test/cloudflare-mcp-warm.test.ts b/test/cloudflare-mcp-warm.test.ts
+index 39c9650f156a74ee79f4eb9b64e2e7782ee5e5f4..9dd8217327fc9693c33a211d0cfd504da28cf044 100644
+--- a/test/cloudflare-mcp-warm.test.ts
++++ b/test/cloudflare-mcp-warm.test.ts
+@@ -238,3 +238,33 @@ describe('Cloudflare warm event reads', () => {
+     }
+   })
+ })
++
++describe('Cloudflare warm turn reports', () => {
++  it('reads the saved report after stale request I/O without driving the turn again', async () => {
++    runtimeRegistry.reset()
++    const { app, driven, env, turn } = harness()
++    try {
++      assert.equal((await turn('report', 'req-1')).status, 202)
++      const warm = latest()
++      let hits = 0
++      runtimeRegistry.faults.onPage = ({ id }) => {
++        if (id !== warm.id) return
++        hits++
++        throw new Error(staleIo)
++      }
++      const response = await app.fetch(
++        new Request('https://test.local/sessions/report/turns/req-1'),
++        env as unknown as AppTypes.Env,
++      )
++      assert.equal(hits, 1)
++      assert.equal(response.status, 200)
++      const report = (await response.json()) as Contracts.TurnReport
++      assert.equal(report.request_id, 'req-1')
++      assert.equal(report.status, 'completed')
++      assert.deepEqual(driven, ['req-1'])
++    } finally {
++      runtimeRegistry.faults.onPage = undefined
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})

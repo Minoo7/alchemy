@@ -30,6 +30,7 @@ then rebase the remaining patches and run their regression tests.
 | 12 | Workspace upload concurrency, prompt paths and shell guidance |
 | 13 | Cloudflare warm session tests and the simulator's memory reading |
 | 14 | Crash recovery progress and byte-bounded reads of completed reports |
+| 15 | Read the saved turn report if a cached runner holds another request’s I/O |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns
