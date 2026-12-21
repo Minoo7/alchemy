@@ -31,7 +31,7 @@ const layer = (path: string, wait: Effect.Effect<void> = Effect.void) =>
   );
 const png = { mediaType: "image/png", data: base64ToBytes(pixel) } as const;
 const pdf = { mediaType: "application/pdf", data: report, fileName: "q3.pdf" } as const;
-const large = new Uint8Array(5 * 1024 * 1024 + 1);
+const large = new Uint8Array(20 * 1024 * 1024 + 1);
 large.set(report);
 const largePdf = { mediaType: "application/pdf", data: large, fileName: "large.pdf" } as const;
 

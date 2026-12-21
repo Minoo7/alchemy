@@ -6,6 +6,7 @@ import {
   controls,
   open,
   HarnessLive,
+  Storage,
   harness,
   configuredModel,
   nativeModel,
@@ -283,10 +284,79 @@ describe("Native AI.Process", { tags: ["unit", "provider:nanocode"] }, () => {
       ),
     );
   });
+  test.effect("Codex receives a 20 MiB PDF as an input_file without a workspace", () => {
+    const data = new Uint8Array(20 * 1024 * 1024);
+    data.set(report);
+    const bounded = Layer.effect(
+      Storage,
+      Effect.gen(function* () {
+        const storage = yield* Storage;
+        const sql = Effect.isEffect(storage.sql) ? yield* storage.sql : storage.sql;
+        const limit = 2 * 1024 * 1024;
+        return {
+          ...storage,
+          sql: {
+            ...sql,
+            value_limit: limit,
+            transaction(...args: Parameters<Contracts.SqlHost["transaction"]>) {
+              for (const [, ...params] of args[2]) {
+                const size = params.reduce<number>(
+                  (total, value) =>
+                    total +
+                    (typeof value === "string"
+                      ? Buffer.byteLength(value)
+                      : value instanceof ArrayBuffer
+                        ? value.byteLength
+                        : 8),
+                  0,
+                );
+                if (size > limit) throw new Error("SQL statement exceeds the storage limit");
+              }
+              return sql.transaction(...args);
+            },
+          },
+        };
+      }),
+    ).pipe(Layer.provide(SqliteStorage(":memory:")));
+    let received = false;
+    const live = nativeModel(Direct, {
+      provider: "codex",
+      model: "gpt-6.1-sol",
+      egress: { type: "direct", apiKey: Redacted.make("test-key") },
+      fetch: async (request) => {
+        const { input } = (await request.json()) as {
+          input: { content?: { type: string; file_data?: string }[] }[];
+        };
+        received = input.some(
+          ({ content }) =>
+            Array.isArray(content) &&
+            content.some(
+              (part) =>
+                part.type === "input_file" &&
+                part.file_data === "data:application/pdf;base64," + bytesToBase64(data),
+            ),
+        );
+        return stream(codex);
+      },
+    });
+    return Effect.gen(function* () {
+      const session = (yield* Harness({ models: [Direct] })).session("pdf");
+      yield* session.prompt("Read the report.", {
+        attachments: [{ mediaType: "application/pdf", data, fileName: "report.pdf" }],
+      });
+      expect(received).toBe(true);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(HarnessLive, RuntimeContext.phantom).pipe(
+          Layer.provideMerge(Layer.mergeAll(live, bounded)),
+        ),
+      ),
+    );
+  });
   test.effect("a PDF past Nanocode's prompt limits is read from the session workspace", () => {
     const written = new Map<string, Uint8Array>();
     const bodies: string[] = [];
-    const large = new Uint8Array(5 * 1024 * 1024 + 1);
+    const large = new Uint8Array(20 * 1024 * 1024 + 1);
     large.set(report);
     const small = (n: number) =>
       ({ mediaType: "application/pdf", data: report, fileName: `part ${n}.pdf` }) as const;
