@@ -1,0 +1,160 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index c4267415851d1c414db1bf23ae94b4ee2cfedab2..a08eb2e199b80686c9c5eb95876ea9fd5dbc3ae9 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -3908,7 +3908,10 @@ export declare namespace create {
+       fetch?(authority: SessionAuthority, env: E, subagent?: Contracts.Subagent): typeof fetch
+       servers:
+         | Contracts.McpServer[]
+-        | ((authority: SessionAuthority, env: E) => Contracts.McpServer[])
++        | ((
++            authority: SessionAuthority,
++            env: E,
++          ) => Contracts.McpServer[] | Promise<Contracts.McpServer[]>)
+       store?(env: E): Contracts.McpStore | undefined
+     }
+     onTurnComplete?(event: TurnComplete, env: E): void | Promise<void>
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 8d89667e53d9ec241b681f2fa152c0ac9964a03d..6444de250832a49c30a2824ea24fbd03bade4096 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -404,6 +404,7 @@ type RunnerRef<E extends App.Env> = {
+   syncHands?: (() => Promise<void>) | undefined
+   hasSubagentEvents?: boolean | undefined
+   live: (events: Contracts.LoggedEvent[]) => void
++  mcp?: { authority: App.SessionAuthority; key: string } | undefined
+   metadata: Record<string, string>
+   modelStreamOutcome?:
+     | ((outcome: { producedOutput: boolean; stalled: boolean }) => void)
+@@ -928,6 +929,14 @@ function settledWithin(promise: Promise<unknown>, ms = retireTimeoutMs): Promise
+   })
+ }
+ 
++function isStaleRequestIo(error: unknown): boolean {
++  const message = error instanceof Error ? error.message : String(error)
++  return (
++    message.startsWith('durability store failed: ') &&
++    message.includes('Cannot perform I/O on behalf of a different request.')
++  )
++}
++
+ export function configDigest(
+   descriptor: App.SessionDescriptor,
+   provider: Contracts.ModelProvider,
+@@ -1789,17 +1798,30 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     })
+   }
+ 
+-  function buildMcp(authority: App.SessionAuthority, env: E) {
++  async function mcpServerList(
++    authority: App.SessionAuthority,
++    env: E,
++  ): Promise<Contracts.McpServer[]> {
+     const rawServers = app.mcp?.servers
+-    const servers =
+-      typeof rawServers === 'function' ? rawServers(authority, env) : (rawServers ?? [])
++    return [
++      ...((typeof rawServers === 'function' ? await rawServers(authority, env) : rawServers) ?? []),
++    ]
++  }
++
++  async function mcpUnchanged(ref: RunnerRef<E>, env: E): Promise<boolean> {
++    return !ref.mcp || JSON.stringify(await mcpServerList(ref.mcp.authority, env)) === ref.mcp.key
++  }
++
++  async function buildMcp(authority: App.SessionAuthority, env: E, ref: RunnerRef<E>) {
++    const servers = await mcpServerList(authority, env)
++    ref.mcp = { authority, key: JSON.stringify(servers) }
+     const sessionFetch: SessionOptions.Fetch = app.mcp?.fetch
+       ? app.mcp.fetch(authority, env)
+       : (input, init) => fetch(input, init)
+     return {
+       fetch: (subagent?: Contracts.Subagent): SessionOptions.Fetch =>
+         app.mcp?.fetch ? app.mcp.fetch(authority, env, subagent) : sessionFetch,
+-      servers: [...servers],
++      servers,
+       session: sessionFetch,
+       store: app.mcp?.store?.(env),
+     }
+@@ -1977,7 +2000,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const handsMode =
+       app.hands === 'always' || (app.hands === 'attached' && openOptions.attachedHands.length > 0)
+     const mcp = {
+-      ...buildMcp(authority, env),
++      ...(await buildMcp(authority, env, ref)),
+       waitUntil: (promise: Promise<unknown>) => {
+         if (ref.waitUntil) ref.waitUntil(promise)
+         else void promise
+@@ -3505,9 +3528,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+     const retireBytes = runtimeMemoryBudgetBytes
+     const existing = warm.get(key)
++    const mcpCurrent = !existing || (await mcpUnchanged(existing.ref, env))
+ 
+     if (
+       existing &&
++      mcpCurrent &&
+       !acquireOptions.forceBegin &&
+       !acquireOptions.ifIdle &&
+       acquireOptions.child === undefined &&
+@@ -3599,18 +3624,23 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const started = subscribing(descriptor, input, env)
+     const mcpStore = app.mcp?.store?.(env)
+     if (mcpStore) {
+-      try {
+-        const rawServers = app.mcp?.servers
+-        const prefetchAuthority: App.SessionAuthority = {
+-          account_id: descriptor.account_id,
+-          ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
+-          session_id: '',
+-          session_name: descriptor.session_name,
+-        }
+-        const servers =
+-          typeof rawServers === 'function' ? rawServers(prefetchAuthority, env) : (rawServers ?? [])
+-        if (servers.length > 0) Mcp.prefetch(mcpStore, servers)
+-      } catch {}
++      const child = acquireOptions.child
++        ? (JSON.parse(acquireOptions.child.info) as SessionOptions.Child)
++        : undefined
++      const prefetchAuthority: App.SessionAuthority = {
++        account_id: descriptor.account_id,
++        ...(descriptor.executor_id ? { executor_id: descriptor.executor_id } : {}),
++        session_id: '',
++        session_name: child
++          ? (JSON.parse(child.parent) as { session_name: string }).session_name
++          : descriptor.session_name,
++      }
++      void mcpServerList(prefetchAuthority, env).then(
++        (servers) => {
++          if (servers.length > 0) Mcp.prefetch(mcpStore, servers)
++        },
++        () => undefined,
++      )
+     }
+     // If no reusable warm session exists, check isolate admission BEFORE taking a DO lease
+     // or instantiating WASM so saturated isolates refuse cleanly without OOM-killing active work.
+@@ -3789,6 +3819,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+ 
+       if (
+         existing &&
++        mcpCurrent &&
+         !keepsCrossRequestIo(existing) &&
+         existing.epoch === begun.epoch &&
+         existing.runtime.reusable &&
+@@ -5675,9 +5706,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             return next
+           })
+         } catch (error) {
+-          if (!(error instanceof RemoteSql.StaleLeaseError)) throw error
+-          await evict(key, held)
+-          if (error.deleted) return json({ error: 'session deleted' }, 410)
++          if (error instanceof RemoteSql.StaleLeaseError) {
++            await evict(key, held)
++            if (error.deleted) return json({ error: 'session deleted' }, 410)
++          } else if (isStaleRequestIo(error)) {
++            if (!driving.has(key) && !isKeyActive(key) && !keepsCrossRequestIo(held))
++              await evict(key, held)
++          } else throw error
+           priorModelCalls = undefined
+         }
+       }

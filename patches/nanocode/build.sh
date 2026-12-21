@@ -24,9 +24,9 @@ prepare() (
 )
 
 prepare nanocodex nanocode \
-  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 1a940da0d1441d4950b1f255b8cdbb7b808f68ee
+  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 09f27a21ddcdbd26db0134e79bea2ac92bd103f0
 prepare nanocode-ts nanocode-ts \
-  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad 8cad391dea47cf27d0abfda4f7da6d0f6c987396
+  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad d9642fbda1ab317b6276b12b6709982f0d38285d
 
 cd "$work/nanocodex"
 date=$(git show -s --format=%cI HEAD)

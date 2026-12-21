@@ -1,0 +1,151 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index c4267415851d1c414db1bf23ae94b4ee2cfedab2..6e5f5e6eaa57d0ca101c01f022a6de1e8e0c2d28 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -307,40 +307,6 @@ function isFatalHandFailure(failure: string): boolean {
+   return /max_frame_bytes|JSON text frames|deadline elapsed|refused|session deleted/i.test(failure)
+ }
+ 
+-function eventsShowProgress(events: readonly Contracts.LoggedEvent[]): boolean {
+-  for (const entry of events) {
+-    const raw = entry.event
+-    let outer: Record<string, unknown> | undefined
+-    if (typeof raw === 'string') {
+-      try {
+-        const parsed = JSON.parse(raw) as unknown
+-        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
+-      } catch {
+-        continue
+-      }
+-    } else if (raw && typeof raw === 'object') {
+-      outer = raw as Record<string, unknown>
+-    }
+-    if (!outer) continue
+-    const inner =
+-      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
+-        ? (outer.event as Record<string, unknown>)
+-        : outer
+-    const type = inner.type
+-    if (type === 'turn.completed' || type === 'assistant.message') return true
+-    if (type === 'model.call.completed') {
+-      const payload = inner.payload as { usage?: { output_tokens?: unknown } } | undefined
+-      if (typeof payload?.usage?.output_tokens === 'number' && payload.usage.output_tokens > 0)
+-        return true
+-    }
+-    if (type === 'tool.result') {
+-      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
+-      if (!text.includes('interrupted by a host crash')) return true
+-    }
+-  }
+-  return false
+-}
+-
+ function runtimeOf(catalog: string | undefined): string | undefined {
+   if (!catalog) return undefined
+   try {
+@@ -1247,7 +1213,7 @@ export function compose<E extends Env>(
+       const epoch = Lease.current(this.metadata)
+       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+       if (request.published?.length) {
+-        if (eventsShowProgress(request.published)) this.metadata.delete('recovery_failures')
++        if (Lease.progressed(request.published)) this.metadata.delete('recovery_failures')
+         this.published(request.scope, request.published, request.published_bytes ?? [])
+       }
+       if (request.live?.length) this.lived(request.scope, request.live)
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 40a887ba8330f8792843f5d130c6d9210df74191..23d55be11f1772fb993883aa66c2e6222c807969 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -3321,37 +3321,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       }
+       declare()
+       if (!ref.watched) {
+-        if (
+-          ref.hadRecovery &&
+-          events.some((entry) => {
+-            let o: unknown = entry.event
+-            if (typeof o === 'string') {
+-              try {
+-                o = JSON.parse(o)
+-              } catch {
+-                return false
+-              }
+-            }
+-            const ev =
+-              o &&
+-              typeof o === 'object' &&
+-              (o as { source?: unknown }).source === 'agent' &&
+-              (o as { event?: unknown }).event
+-                ? (o as { event: Record<string, unknown> }).event
+-                : (o as Record<string, unknown> | null)
+-            const t = ev?.type
+-            return (
+-              t === 'tool.result' ||
+-              t === 'turn.completed' ||
+-              t === 'assistant.message' ||
+-              (t === 'model.call.completed' &&
+-                Number(
+-                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
+-                    ?.output_tokens ?? 0,
+-                ) > 0)
+-            )
+-          })
+-        ) {
++        if (ref.hadRecovery && Lease.progressed(events)) {
+           ref.hadRecovery = false
+           enqueuePublished(() => ({ bytes, events }))
+         }
+diff --git a/src/cloudflare/internal/Lease.ts b/src/cloudflare/internal/Lease.ts
+index ed2b1f489109a3e639915a920ab6a1e04c85b732..90fc4dfdfd4d98613f47722c76b7cd879f060221 100644
+--- a/src/cloudflare/internal/Lease.ts
++++ b/src/cloudflare/internal/Lease.ts
+@@ -198,6 +198,34 @@ export declare namespace put {
+   type ReturnType = Stale | { kind: 'stored' }
+ }
+ 
++export function progressed(events: readonly Contracts.LoggedEvent[]): boolean {
++  for (const entry of events) {
++    const raw = entry.event
++    let outer: Record<string, unknown> | undefined
++    if (typeof raw === 'string') {
++      try {
++        const parsed = JSON.parse(raw) as unknown
++        if (parsed && typeof parsed === 'object') outer = parsed as Record<string, unknown>
++      } catch {
++        continue
++      }
++    } else if (raw && typeof raw === 'object') {
++      outer = raw as Record<string, unknown>
++    }
++    if (!outer) continue
++    const inner =
++      outer.source === 'agent' && outer.event && typeof outer.event === 'object'
++        ? (outer.event as Record<string, unknown>)
++        : outer
++    if (inner.type === 'turn.completed') return true
++    if (inner.type === 'tool.result') {
++      const text = typeof raw === 'string' ? raw : JSON.stringify(raw)
++      if (!text.includes('interrupted by a host crash')) return true
++    }
++  }
++  return false
++}
++
+ export type SqlError = {
+   bytes?: number | undefined
+   kind: 'error'
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -5422,7 +5422,10 @@
+     let after = 0
+     const seenCodex = new Map<string, number>()
+     for (;;) {
+-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
++      const page = await runtime.page(scope, after, pageSize, {
++        max_bytes: eventPageDefaultBytes,
++        request_id: report.request_id,
++      })
+       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
+       for (const logged of events) {
+         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
