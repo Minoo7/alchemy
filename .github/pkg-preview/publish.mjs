@@ -46,6 +46,8 @@ const visit = (name) => {
   for (const dep of workspaceDeps(manifestOf(project).dependencies)) visit(dep);
 };
 visit(target);
+// Keep the v2 runner on the same core and Distilled revision as Nanocode.
+if (target === "@alchemy.run/nanocode") visit("@alchemy.run/daytona");
 for (const peer of workspaceDeps(manifestOf(workspace.get(target)).peerDependencies)) visit(peer);
 const projects = [...selected]
   .map((name) => workspace.get(name))

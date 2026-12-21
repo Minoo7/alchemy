@@ -48,6 +48,13 @@ writeFileSync(
       dependencies: {
         [metadata.target]: urlOf(metadata.target),
         alchemy: urlOf("alchemy"),
+        ...(metadata.target === "@alchemy.run/nanocode"
+          ? {
+              "@alchemy.run/cloudflare": urlOf("@alchemy.run/cloudflare"),
+              "@alchemy.run/daytona": urlOf("@alchemy.run/daytona"),
+              "@alchemy.run/docker": urlOf("@alchemy.run/docker"),
+            }
+          : {}),
         effect: metadata.effect,
       },
     },
@@ -71,7 +78,19 @@ if (fromNpm.size > 0) {
   throw new Error(`Installed from npm instead of the preview: ${[...fromNpm].join(", ")}`);
 }
 
-const check = `await import(${JSON.stringify(metadata.target)}); console.log("Provider import passed")`;
+const check = `
+  await import(${JSON.stringify(metadata.target)});
+  if (${JSON.stringify(metadata.target)} === "@alchemy.run/nanocode") {
+    const { Agent } = await import("@alchemy.run/nanocode/Cloudflare");
+    const { PythonCommand } = await import("@alchemy.run/nanocode/Cloudflare/PythonCommand");
+    const { makeShell } = await import("@alchemy.run/nanocode/Cloudflare/Workspace");
+    const { Image, CreateSandbox, MountVolume } = await import("@alchemy.run/daytona");
+    if (!Agent || !PythonCommand || !makeShell || !Image || !CreateSandbox || !MountVolume) {
+      throw new Error("Missing Nanocode or Daytona v2 exports");
+    }
+  }
+  console.log("Provider import passed");
+`;
 execFileSync(process.execPath, ["--input-type=module", "-e", check], {
   cwd: directory,
   stdio: "inherit",
