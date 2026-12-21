@@ -3,6 +3,7 @@ import { env, WorkerEntrypoint } from "cloudflare:workers";
 import { Contracts } from "nanocode-ts";
 import { type App, Forward, Gateway, Split } from "nanocode-ts/cloudflare";
 import type { Service } from "nanocode-ts/cloudflare/sandbox";
+import { storage } from "nanocode-ts/cloudflare/workspace";
 import { active, post } from "../internal/authority.ts";
 import { blobs, type BlobEnv } from "../internal/blobs.ts";
 import { denyNetwork } from "../internal/denyNetwork.ts";
@@ -14,14 +15,13 @@ import {
   type SessionStart as StartRequest,
   validOperation,
 } from "../internal/sessionState.ts";
-import { childSequence } from "../internal/splitLog.ts";
-import { workspaceFiles } from "../internal/workspaceFiles.ts";
 import type { AgentSettings } from "./Agent.ts";
 import { deleteWorkspace, sessionWorkspacePrefix, workspacePrefix } from "./Workspace.ts";
 
 type Env = App.Env &
   BlobEnv &
   Record<`MCP_${number}`, App.PrivateBinding> & {
+    MCP_RESOLVER?: App.PrivateBinding;
     TOKEN?: string;
     AUTH?: App.PrivateBinding;
     stream?: { principal?: App.Principal };
@@ -156,7 +156,10 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
     subagentBudgets: children?.budgets,
     active,
     activeCacheMs: 0,
-    mcp: settings.mcp?.length ? mcpServers(settings.mcp) : undefined,
+    mcp:
+      settings.mcp?.length || (env as Env).MCP_RESOLVER
+        ? mcpServers(settings.mcp ?? [])
+        : undefined,
     ...settings.runtime,
     onTurnComplete: (env as Env).TURN_EVENTS ? onTurnComplete : undefined,
     workspace: settings.workspace
@@ -164,6 +167,18 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
           cwd: settings.workspace.cwd,
           maxFileBytes: settings.workspace.maxFileBytes,
           sandbox: (bindings) => bindings.SANDBOX,
+          ...((env as Env).WORKSPACE
+            ? {
+                pythonInstructions:
+                  "Python runs in a separate sandbox. Only /workspace persists between commands.",
+                storage: async ({ account, object, scope }, bindings) =>
+                  storage(
+                    bindings.WORKSPACE!,
+                    await workspacePrefix(account, object, scope),
+                    settings.workspace?.maxFileBytes,
+                  ),
+              }
+            : {}),
           blobs: (authority, bindings) => blobs(authority.account_id, bindings),
           externalThresholdBytes: (env as Env).BLOB_THRESHOLD
             ? Number((env as Env).BLOB_THRESHOLD)
@@ -220,17 +235,6 @@ export class SessionRunner extends WorkerEntrypoint<Env> {
     return (await this.#entry()).evict(...args);
   }
   async files(...args: Parameters<Entry["files"]>) {
-    if (this.env.WORKSPACE) {
-      const [call, request, rest] = args;
-      if (call.descriptor.read_only && request.method !== "GET")
-        return new Response(null, { status: 403 });
-      return workspaceFiles(
-        this.env.WORKSPACE,
-        await workspacePrefix(call.account, call.object, call.scope),
-        request,
-        rest,
-      );
-    }
     return (await this.#entry()).files(...args);
   }
   async readTurn(...args: Parameters<Entry["readTurn"]>) {
@@ -259,22 +263,6 @@ export default {
   async fetch(request: Request, bindings: Env, ctx: Parameters<Runner["fetch"]>[2]) {
     const runner = await runnerFor(bindings);
     const path = new URL(request.url).pathname;
-    const files = bindings.WORKSPACE && /^\/sessions\/([^/]+)\/files(\/.*)?$/.exec(path);
-    if (files && bindings.WORKSPACE) {
-      const principal = await authenticate(request, bindings);
-      if (!principal || (principal.read_only && request.method !== "GET"))
-        return new Response(null, { status: 401 });
-      let name: string;
-      try {
-        name = decodeURIComponent(files[1]!);
-      } catch {
-        return new Response(null, { status: 400 });
-      }
-      if (!name || name.includes("\0")) return new Response(null, { status: 400 });
-      if (!(await started(bindings, principal, name))) return new Response(null, { status: 412 });
-      const prefix = await sessionWorkspacePrefix(bindings.SESSIONS, principal.account, name);
-      return workspaceFiles(bindings.WORKSPACE, prefix, request, files[2] ?? "");
-    }
     const state =
       (request.method === "POST" || request.method === "GET") &&
       /^\/sessions\/[^/]+\/alchemy$/.test(path);
@@ -344,7 +332,7 @@ export default {
           if (stream.principal?.account !== principal.account)
             return new Response(null, { status: 403 });
           const page: Contracts.LogPage = await response.json();
-          const more = page.has_more && page.next_cursor < childSequence;
+          const more = page.has_more && !Contracts.isChildSeq(page.next_cursor);
           const result = await stub.alchemyIndex({
             head,
             events: page.events,

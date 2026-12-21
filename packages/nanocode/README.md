@@ -1,7 +1,7 @@
 # @alchemy.run/nanocode
 
 Run [Nanocode 1.0](https://nanocode.xyz/) in an Alchemy process. The npm package includes
-the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-6120d9534ed8)
+the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-0f190eb1c1da)
 and its licenses. Consumers install the SDK from the package itself.
 
 ```sh
@@ -57,10 +57,15 @@ const checkpoint = yield* session.snapshot;
 ```
 
 Both `send` and `prompt` persist image and PDF inputs with the queued message.
-The Plana preview sends PDFs up to 20 MiB each directly to supported models.
-Codex receives them as `input_file`. The provider's total request limit still
-applies. PDFs over the limit or beyond the four attachment slots need a session
-workspace. The agent can read those files from `uploads/`. The SDK
+The Plana preview accepts PDF uploads up to 20 MiB and other uploads up to
+5 MiB. The Claude harness accepts inline PDFs up to 10 MiB. Codex can send up
+to 20 MiB as `input_file` on a compatible model. The total request limit still
+applies. Attachments beyond four slots or over the inline limit need a workspace.
+The SDK names those paths in the prompt so the agent can read them on demand.
+
+The shared R2 workspace keeps inline PDFs and page reads within 2 MiB each.
+For a long scan, Claude's `Read` can return the first ten pages and fetch later
+pages by range. The original stays available to Python. The SDK
 formats file references as prompt text. A reference does not upload data or
 grant file access. The SDK returns `{ snapshot: true }` when it writes a checkpoint and
 `{ snapshot: false }` when no checkpoint is due. If it returns
@@ -102,6 +107,9 @@ Its `runtime` prop passes `hedge`, `isolateMemoryBudgetBytes`, `retainedTurns`
 and `cellYieldMs` to the SDK's `Split.create` unchanged. The runner keeps each
 MCP Worker's tool listing per account in its Durable Objects, so a server must
 list the same tools for every session of an account.
+For per-session tools, pass a private Worker as `mcpResolver`. The SDK checks
+the server list again before warm reuse and reopens the session on the same
+event log when the list changes. The Worker owns credentials and permissions.
 Use `@alchemy.run/nanocode/Client` for the native SDK transport and WebSocket commands.
 It also re-exports the SDK's browser utilities unchanged: `Config` for chat state,
 `TabLeader` for tab coordination, `Capabilities` for browser hand tools, `Subagents`

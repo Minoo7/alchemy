@@ -5,7 +5,9 @@ import * as Response from "effect/http/HttpServerResponse";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
-import { PdfRange, poppler } from "../internal/poppler.ts";
+import { Pdf } from "nanocode-ts/bash";
+
+const PdfRange = Schema.Struct({ first: Schema.Int, last: Schema.Int });
 
 const Session = Schema.String.check(Schema.isPattern(/^[a-z0-9-]{1,64}$/));
 const pdf = Schema.decodeUnknownOption(
@@ -55,7 +57,18 @@ export const PythonCommand = <E, R, CommandError>(
       const input = pdf(yield* req.text);
       if (Option.isNone(input)) return Response.text("Invalid PDF request", { status: 400 });
       const { session, path, range } = input.value;
-      return yield* poppler(yield* open(session, false), path, range);
+      const box = yield* open(session, false);
+      if (!box.files.read)
+        return Response.text("PDF rendering requires sandbox file reads", { status: 501 });
+      const { argv, output } = Pdf.poppler(path, range);
+      const result = yield* box.exec(argv, { cwd: "/tmp", timeout: "60 seconds" });
+      if (result.exitCode !== 0)
+        return Response.text(result.stderr.trim().slice(-512) || "Unable to render PDF", {
+          status: 422,
+        });
+      return Response.uint8Array(yield* box.files.read(output), {
+        contentType: "application/json",
+      });
     }
     const input = command(yield* req.text);
     if (Option.isNone(input)) return Response.text("Invalid Python command", { status: 400 });

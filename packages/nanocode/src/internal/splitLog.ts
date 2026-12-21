@@ -4,12 +4,9 @@ import type {
   SessionLive,
   SessionState,
 } from "@alchemy.run/ai/Session";
-import type { Contracts } from "nanocode-ts";
+import { Contracts } from "nanocode-ts";
 import { agentEvent, itemOf, Progress } from "./history.ts";
 import { modelCall } from "./telemetry.ts";
-
-// The pinned runner appends child logs in a separate sequence space.
-export const childSequence = 4_398_046_511_104;
 
 export type Checkpoint = ReturnType<SplitLog["checkpoint"]>;
 
@@ -73,7 +70,7 @@ export class SplitLog {
   accept(event: Contracts.LoggedEvent, transient = false): SessionEvent[] {
     const updates: SessionEvent[] = [];
     if (!transient) {
-      if (event.seq <= this.cursor || event.seq >= childSequence) return updates;
+      if (event.seq <= this.cursor || Contracts.isChildSeq(event.seq)) return updates;
       this.cursor = event.seq;
       const agent = agentEvent(event);
       const id = event.request_id;

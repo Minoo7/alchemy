@@ -87,16 +87,64 @@ export async function onTurnComplete(event: App.TurnComplete, env: Services) {
   }).catch(() => undefined);
 }
 
+type McpEnv = Record<`MCP_${number}`, App.PrivateBinding> & { MCP_RESOLVER?: App.PrivateBinding };
+
+// Resolved servers carry no credentials. The resolver authorizes each session and
+// forwards its requests; only the MCP_<i> bindings reach the private origins.
+async function resolveServers(
+  resolver: App.PrivateBinding,
+  authority: App.SessionAuthority,
+  own: Contracts.McpServer[],
+  origins: Set<string>,
+): Promise<Contracts.McpServer[]> {
+  if (!authority.session_name) throw new Error("MCP resolution requires a named session");
+  const response = await resolver.fetch(
+    new Request("https://resolver/servers", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session: authority.session_name }),
+      redirect: "manual",
+    }),
+  );
+  if (!response.ok) throw new Error(`MCP resolver answered ${response.status}`);
+  const listed: unknown = ((await response.json()) as { servers?: unknown } | null)?.servers;
+  if (!Array.isArray(listed)) throw new Error("MCP resolver returned no server list");
+  const names = new Set(own.map((server) => server.name));
+  const servers = [...own];
+  for (const server of listed as { name?: unknown; url?: unknown }[]) {
+    const url =
+      typeof server?.url === "string" && URL.canParse(server.url) ? new URL(server.url) : undefined;
+    // The SDK keys cached tool listings by origin and path, so a revision must sit in the path.
+    if (
+      typeof server?.name !== "string" ||
+      !server.name ||
+      url?.protocol !== "https:" ||
+      url.search ||
+      url.hash ||
+      url.username ||
+      url.password
+    )
+      throw new Error("MCP resolver returned an invalid server");
+    if (names.has(server.name) || origins.has(url.origin)) continue;
+    names.add(server.name);
+    servers.push({ name: server.name, url: url.href });
+  }
+  return servers;
+}
+
 export function mcpServers(names: string[]) {
   const servers = names.map((name, i) => ({ name, url: `https://mcp-${i}.internal/mcp` }));
+  const origins = new Set(servers.map((server) => new URL(server.url).origin));
   return {
     // The SDK keys cached tool listings by server URL and headers, so this
     // header gives every account its own listing in memory and in the store.
-    servers: (authority: App.SessionAuthority) =>
-      servers.map((server) => ({
+    servers: (authority: App.SessionAuthority, env: McpEnv) => {
+      const own = servers.map((server) => ({
         ...server,
         headers: { "x-nanocode-account": encodeURIComponent(authority.account_id) },
-      })),
+      }));
+      return env.MCP_RESOLVER ? resolveServers(env.MCP_RESOLVER, authority, own, origins) : own;
+    },
     // One Durable Object per listing key. Session objects are named by a JSON
     // array, so these names never address a session.
     store: (env: App.Env): Contracts.McpStore => {
@@ -107,14 +155,37 @@ export function mcpServers(names: string[]) {
         put: (key, value, ttlMs) => object(key).alchemyMcpPut(value, ttlMs),
       };
     },
-    fetch(authority: App.SessionAuthority, env: Record<`MCP_${number}`, App.PrivateBinding>) {
+    fetch(authority: App.SessionAuthority, env: McpEnv) {
       const send = async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, { ...init, redirect: "manual" });
         const i = servers.findIndex((server) => server.url === request.url);
         const binding = env[`MCP_${i}`];
-        if (i < 0 || !binding) return new Response(null, { status: 403 });
-        request.headers.set("x-nanocode-authority", encodeURIComponent(JSON.stringify(authority)));
-        return binding.fetch(request);
+        if (i >= 0 && binding) {
+          request.headers.set(
+            "x-nanocode-authority",
+            encodeURIComponent(JSON.stringify(authority)),
+          );
+          return binding.fetch(request);
+        }
+        const url = new URL(request.url);
+        if (
+          i >= 0 ||
+          !env.MCP_RESOLVER ||
+          !authority.session_name ||
+          url.protocol !== "https:" ||
+          origins.has(url.origin)
+        )
+          return new Response(null, { status: 403 });
+        for (const name of [
+          "authorization",
+          "cookie",
+          "proxy-authorization",
+          "x-nanocode-authority",
+          "x-nanocode-account",
+        ])
+          request.headers.delete(name);
+        request.headers.set("x-nanocode-session", encodeURIComponent(authority.session_name));
+        return env.MCP_RESOLVER.fetch(request);
       };
       return Object.assign(send, { preconnect() {} });
     },

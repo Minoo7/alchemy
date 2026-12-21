@@ -2,35 +2,11 @@ import type { EngineValues } from "@alchemy.run/ai/Harness";
 import type { SessionEntry, SessionItem } from "@alchemy.run/ai/Session";
 import { threadStateKey } from "@alchemy.run/ai/ThreadState";
 import * as Effect from "effect/Effect";
-import type { Contracts } from "nanocode-ts";
+import { GateLog, type Contracts } from "nanocode-ts";
+import type { Gates } from "nanocode-ts/postgres";
 import { storageError as failure } from "../Errors.ts";
 
-// GateLog 1.0 uses these identifiers in both SQL and sqlite_master lookups.
-// Reject new DDL before it can create shared state in a multi-session database.
-const gateTables = new Set([
-  "nanocode_formats",
-  "mws_root",
-  "mws_gate",
-  "mws_spill",
-  "mws_template",
-]);
-function scopedStatement(
-  prefix: string,
-  [query, ...params]: Contracts.Statement,
-): Contracts.Statement {
-  if (/^\s*(CREATE|DROP|ALTER)\b/i.test(query)) {
-    const table = /^\s*(?:CREATE|ALTER|DROP) TABLE (?:IF (?:NOT )?EXISTS )?(\w+)\b/i.exec(
-      query,
-    )?.[1];
-    if (!table || !gateTables.has(table)) throw new Error("Unsupported Nanocode schema change");
-  }
-  return [
-    query.replace(/\b\w+\b/g, (word) => (gateTables.has(word) ? prefix + word : word)),
-    ...params,
-  ];
-}
-
-export function store(sql: Contracts.SqlHost, entity = "") {
+export function store(sql: Contracts.SqlHost, entity = "", gates?: Gates.Gates) {
   const postgres = sql.dialect === "postgres";
   const run = async (...statements: Contracts.Statement[]) => {
     if (!sql.sole_writer)
@@ -69,7 +45,7 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       ]),
     delete: (key) => write(["DELETE FROM alchemy_nanocode WHERE key = ?", entity + key]),
   };
-  // Nanocode 1.0 has no delete-session operation.
+  // On SQLite, session tables share the GateLog prefix, so GateLog.drops deletes them with it.
   const tables = (id: string) => {
     const hex = id.replaceAll("-", "");
     if (!/^[a-f0-9]{32}$/.test(hex)) throw new Error("Invalid Nanocode session id");
@@ -162,43 +138,16 @@ export function store(sql: Contracts.SqlHost, entity = "") {
       "calls",
       "id TEXT PRIMARY KEY, turn TEXT, name TEXT, context TEXT, receipt TEXT",
     );
-    const host: Contracts.SqlHost = {
-      ...sql,
-      transaction: (kind, op, statements, access, reach) =>
-        sql.transaction(
-          kind,
-          op,
-          statements.map((statement) => scopedStatement(prefix, statement)),
-          access,
-          reach,
-        ),
-    };
     return {
-      host: postgres ? sql : host,
+      host: postgres ? sql : GateLog.scoped(sql, prefix),
       history: history(),
       inbox: inbox(),
       calls: calls(),
       remove: async (key: string) => {
-        const drops: Contracts.Statement[] = [];
-        if (postgres) {
-          drops.push(
-            historyRows.remove(),
-            messages.remove(),
-            receipts.remove(),
-            ["DELETE FROM alchemy_nc_gate WHERE id=?", session],
-            ["DELETE FROM alchemy_nc_head WHERE id=?", session],
-          );
-        } else {
-          const [, names] = await run([
-            "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB ?",
-            prefix + "*",
-          ]);
-          for (const [name] of names!) {
-            if (typeof name !== "string" || !/^\w+$/.test(name) || !name.startsWith(prefix))
-              throw new Error("Invalid GateLog table");
-            drops.push(["DROP TABLE IF EXISTS " + name]);
-          }
-        }
+        if (postgres && !gates) throw new Error("PostgreSQL session deletion requires a GateLog");
+        const drops: Contracts.Statement[] = postgres
+          ? [historyRows.remove(), messages.remove(), receipts.remove(), ...gates!.remove(id)]
+          : await GateLog.drops(sql, prefix);
         const name = key.slice("session:".length);
         await run(...drops, [
           "DELETE FROM alchemy_nanocode WHERE key IN (?,?,?)",

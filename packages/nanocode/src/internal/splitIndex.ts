@@ -1,8 +1,8 @@
 import type { HistoryOptions, SessionEntry } from "@alchemy.run/ai/Session";
 import type { NativeDurableObjectState } from "alchemy/Workers/Workerd/DurableObjectState";
-import type { Contracts } from "nanocode-ts";
+import { Contracts } from "nanocode-ts";
 import { agentEvent } from "./history.ts";
-import { SplitLog, childSequence, type Checkpoint } from "./splitLog.ts";
+import { SplitLog, type Checkpoint } from "./splitLog.ts";
 
 export interface Snapshot {
   checkpoint: Checkpoint;
@@ -37,7 +37,7 @@ export function index(storage: NativeDurableObjectState["storage"], append?: App
     const previous = log.cursor;
     const finished = new Map<string, boolean>();
     for (const event of append?.events ?? []) {
-      if (event.seq <= log.cursor || event.seq >= childSequence) continue;
+      if (event.seq <= log.cursor || Contracts.isChildSeq(event.seq)) continue;
       // GateLog can republish a completed turn at new offsets when it reopens.
       const id = event.request_id;
       if (id) {

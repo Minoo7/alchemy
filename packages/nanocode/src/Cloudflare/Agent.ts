@@ -146,6 +146,18 @@ export type AgentProps = Selection &
      * a server must list the same tools for every session of an account.
      */
     mcp?: Record<string, Worker | Effect.Effect<Worker>>;
+    /**
+     * Private Worker that resolves more MCP servers for each session. The runner
+     * POSTs `{ session }` to /servers and expects `{ servers: [{ name, url }] }`
+     * with https URLs that carry no credentials, query or fragment. Requests to
+     * those servers go through this Worker with `x-nanocode-session` and without
+     * credentials, so it authorizes and signs them. Include the tenant and
+     * settings revision in the URL path to isolate cached tool listings.
+     * Session names must be unique across accounts using this resolver.
+     * Each warm session asks again on its next turn. A changed list reopens
+     * the session on the same event log. Discovery failure blocks the turn.
+     */
+    mcpResolver?: Worker | Effect.Effect<Worker>;
     /** Private Worker receiving completion metadata at POST /turn. */
     turnEvents?: Worker;
     /** Forward host tool calls to a private Worker that returns JSON. */
@@ -251,6 +263,7 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       token,
       authority: auth,
       mcp,
+      mcpResolver,
       turnEvents,
       provider: _provider,
       model: _model,
@@ -498,6 +511,9 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
         ...(auth ? { AUTH: authority! } : { TOKEN: token }),
         ...(turnEvents ? { TURN_EVENTS: turnEvents } : {}),
         ...Object.fromEntries(servers.map(([, server], i) => ["MCP_" + i, server])),
+        ...(mcpResolver
+          ? { MCP_RESOLVER: Effect.isEffect(mcpResolver) ? yield* mcpResolver : mcpResolver }
+          : {}),
         ...storage,
         ...(r2 ? { WORKSPACE: r2.bucket } : {}),
         ...(workerLoader ? { LOADER: WorkerLoader() } : {}),

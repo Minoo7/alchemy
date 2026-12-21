@@ -10,7 +10,7 @@ const sdk = JSON.parse(await readFile(join(source, "package.json"), "utf8"));
 
 // These are the distribution paths used by the SDK root, Node SQLite,
 // the Cloudflare runner and the private session objects in this release.
-if (!manifest.dependencies["nanocode-ts"].endsWith("/nanocode-ts-6120d9534ed8.tgz"))
+if (!manifest.dependencies["nanocode-ts"].endsWith("/nanocode-ts-0f190eb1c1da.tgz"))
   throw new Error("Review the Nanocode SDK file list before updating the release");
 
 const modules = new Set(["bash", "internal", "node", "cloudflare", "plans", "postgres", "client"]);
@@ -41,7 +41,8 @@ const dependencies = {
 };
 
 // pnpm pack skips symlinks. Stage a physical copy of the pinned SDK so
-// consumers never need to fetch a transitive GitHub release dependency.
+// pnpm can use the bundle. Keep the release URL for Bun, which also resolves
+// this dependency even when the SDK is present in the archive.
 await rm(stage, { recursive: true, force: true });
 await mkdir(target, { recursive: true });
 for (const file of [...manifest.files, "README.md"]) {
@@ -108,6 +109,5 @@ manifest.bundleDependencies = ["nanocode-ts"];
 manifest.dependencies = {
   ...manifest.dependencies,
   ...dependencies,
-  "nanocode-ts": sdk.version,
 };
 await writeFile(join(stage, "package.json"), JSON.stringify(manifest, null, 2));

@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 import { AgentRuntime, type Contracts } from "nanocode-ts";
+import type { Gates } from "nanocode-ts/postgres";
 
 /** The Nanocode module source and the SQL database that holds its GateLog. */
 export class Storage extends Context.Service<
@@ -14,7 +15,7 @@ export class Storage extends Context.Service<
     readonly sql: Contracts.SqlHost | Effect.Effect<Contracts.SqlHost>;
     readonly harness?: () => Promise<{
       sql: Contracts.SqlHost;
-      gates: Contracts.GateShardHost;
+      gates: Gates.Gates;
       prefix: string;
     }>;
     readonly gates?: Contracts.GateShardHost;

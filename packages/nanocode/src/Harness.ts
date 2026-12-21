@@ -20,7 +20,6 @@ import { ThreadStateStore, threadStateStoreOf } from "@alchemy.run/ai/ThreadStat
 import { isTool, isToolTag } from "@alchemy.run/ai/Tool";
 import { makeCallback, type Callback } from "alchemy/Callback";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
-import { bytesToBase64 } from "alchemy/Util/base64";
 import { InstanceSetup } from "alchemy/Workers/InstanceSetup";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -35,12 +34,11 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import { type AgentRuntime, Contracts } from "nanocode-ts";
+import { type AgentRuntime, Contracts, Workspace as SDKWorkspace } from "nanocode-ts";
 import { Transport } from "nanocode-ts/client";
 import { ModelUnavailable, RecoveryError, UnsupportedAttachment } from "./Errors.ts";
 import { itemOf, Progress, publishedProgress } from "./internal/history.ts";
 import { messagesStream } from "./internal/model.ts";
-import { recoverCalls } from "./internal/recovery.ts";
 import * as Retry from "./internal/retry.ts";
 import { store } from "./internal/store.ts";
 import { modelCall, timings, type SessionMetric, type Metric } from "./internal/telemetry.ts";
@@ -136,18 +134,12 @@ interface Pool {
 const attempt = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call, catch: failure });
 const refuse = (message: string) => Effect.fail(failure(new Error(message)));
 
-const images = /^image\/(png|jpeg|gif|webp)$/;
-const promptAttachments = 4;
-const promptPdfBytes = 20 * 1024 * 1024;
 type Workspace = Effect.Success<ReturnType<typeof toolset>>["workspace"];
-
-/** A Workers AI model behind Codex takes no files, as Nanocode's runner decides. */
-const workersAi = (model: string) => model === "glm-5.3" || model.startsWith("@cf/");
 
 /**
  * The prompt, inline images and inline PDFs that carry `attachments` to
- * `model`. A PDF goes to the model whole while it fits Nanocode's prompt
- * limits. Otherwise, and for a model that takes no files,
+ * `model`. An attachment goes to the model whole while it fits Nanocode's
+ * prompt limits. Otherwise,
  * it is written to the session's workspace and named in the prompt, for the
  * model's read tool.
  */
@@ -162,39 +154,32 @@ const attach = Effect.fnUntraced(function* (
   const files: Contracts.PromptFile[] = [];
   const uploads: Transport.Attachment[] = [];
   const native = model.options instanceof Native ? model.options.identity : undefined;
-  const fileless =
-    !!native &&
-    Contracts.wireProvider(native.provider, native.model) === "codex" &&
-    workersAi(native.model);
   for (const [index, { mediaType, data, fileName }] of attachments.entries()) {
     const unsupported = (detail: string) =>
       new UnsupportedAttachment({ mediaType, model: name, detail });
     const pdf = mediaType === "application/pdf";
-    if (!pdf && !images.test(mediaType))
-      return yield* unsupported("Unsupported attachment type " + mediaType);
     if (!(pdf ? model.options.pdfs : model.options.images))
       return yield* unsupported(`Model ${name} does not accept ${pdf ? "PDFs" : "images"}`);
-    const url = () => "data:" + mediaType + ";base64," + bytesToBase64(data);
-    if (!pdf) {
-      inline.push(url());
+    const plan = SDKWorkspace.attachment(
+      { mediaType, data, fileName },
+      index,
+      inline.length + files.length,
+      native?.provider,
+      native?.model,
+    );
+    if (!plan) return yield* unsupported("Unsupported attachment type " + mediaType);
+    if (plan.kind === "image") {
+      inline.push(plan.url);
       continue;
     }
-    const file =
-      (fileName ?? "")
-        .replace(/^.*\//, "")
-        .replace(/[^\w.-]+/g, "_")
-        .replace(/^[._-]+/, "") || "attachment-" + (index + 1) + ".pdf";
-    if (
-      !fileless &&
-      inline.length + files.length < promptAttachments &&
-      data.byteLength <= promptPdfBytes
-    ) {
-      files.push({ file_data: url(), filename: file });
+    if (plan.kind === "file") {
+      files.push(plan.file);
       continue;
     }
+    const file = plan.name;
     if (!workspace)
       return yield* unsupported(
-        `Nanocode cannot send model ${name} this PDF without a workspace to read it from`,
+        `Nanocode cannot send model ${name} this attachment without a workspace to read it from`,
       );
     const path = workspace.root.replace(/\/$/, "") + "/uploads/" + file;
     yield* attempt(() => workspace.host.writeBytes(path, data, false));
@@ -263,7 +248,7 @@ function makeEngine(
     const storage = claimed ? { ...base, ...claimed } : base;
     const { waitUntil } = storage;
     const sql = yield* sqlHost(storage);
-    const { tables, values } = store(sql, claimed?.prefix);
+    const { tables, values } = store(sql, claimed?.prefix, claimed?.gates);
     const context = yield* Effect.context<RuntimeContext>();
     const run = Effect.runPromiseWith(context);
     const emitMetric = telemetry ? Effect.runSyncWith(context) : undefined;
@@ -574,7 +559,6 @@ function makeEngine(
         if (codeMode && (config.code_mode === false || orchestration === "direct"))
           return yield* refuse("AI.CodeMode requires Nanocode Code Mode orchestration");
         if (codeMode) config.code_mode = true;
-        const uncertain = new Set<string>();
         const lookupReceipt: typeof tools.recover = recover
           ? async (name, signal, context) => {
               const event = { type: "recovery" as const, name, callId: context.call_id };
@@ -596,22 +580,16 @@ function makeEngine(
               }
             }
           : undefined;
-        const receipts = specs.some((spec) => spec.effect === "external") && lookupReceipt;
-        const bridge = receipts
-          ? yield* attempt(() =>
-              recoverCalls(
-                calls,
-                receipts,
-                tools,
-                specs,
-                () => entry.active,
-                uncertain,
-                dispatch,
-                // recoverCalls rethrows into the SDK's dispatch, which reports the log's own error.
-                () => run(Effect.mapError(transcript(runtime, name), (error) => error.cause)),
-              ),
-            )
-          : { tools: { ...tools, recover: lookupReceipt }, dispatch };
+        const receipts = specs.some((spec) => spec.effect === "external") && !!lookupReceipt;
+        const journal: Contracts.ToolJournal | undefined = receipts
+          ? {
+              begin: async (tool, context) =>
+                entry.active === undefined || calls.begin(entry.active, tool, context),
+              failed: async (id) => void (await calls.failed(id)),
+              receipt: async (id, receipt) => void (await calls.receipt(id, receipt)),
+              list: calls.list,
+            }
+          : undefined;
         const runtime: AgentRuntime.AgentRuntime = yield* openRuntime(
           config,
           {
@@ -619,18 +597,17 @@ function makeEngine(
             fetch,
             workspace: workspace?.host,
             mcp: services?.mcp,
-            // Recovery reconciles external tool receipts in the HTTP request body.
-            socket:
-              socket && !receipts
-                ? {
-                    open: (request, signal, timing) =>
-                      authorized(() => socket.open(request, signal, timing), signal),
-                    // A warm connection still needs authorization for each send.
-                    admit: (origin, subagent) => authorized(() => socket.admit(origin, subagent)),
-                    release: socket.release?.bind(socket),
-                  }
-                : undefined,
-            ...bridge,
+            socket: socket
+              ? {
+                  open: (request, signal, timing) =>
+                    authorized(() => socket.open(request, signal, timing), signal),
+                  // A warm connection still needs authorization for each send.
+                  admit: (origin, subagent) => authorized(() => socket.admit(origin, subagent)),
+                  release: socket.release?.bind(socket),
+                }
+              : undefined,
+            dispatch,
+            tools: { ...tools, recover: lookupReceipt, journal },
           },
           {
             wake: () => Deferred.doneUnsafe(wake, Effect.void),
@@ -644,22 +621,11 @@ function makeEngine(
           dispose,
           inbox,
           entry,
-          receipts: !!receipts,
+          receipts,
           workspace,
           reusable: !waitUntil && !recover && !acting && !options.tools.length && !workspace,
         };
-        if (entry.active) {
-          metric({ type: "resume" });
-          if (
-            receipts &&
-            native &&
-            Contracts.wireProvider(native.identity.provider, native.identity.model) === "codex"
-          ) {
-            // Responses API outputs have no error flag. GateLog records the result status.
-            for (const { item } of yield* transcript(runtime, name, entry.active))
-              if (item.type === "tool" && item.isError) uncertain.add(item.callId);
-          }
-        }
+        if (entry.active) metric({ type: "resume" });
         for (const row of yield* attempt(() => inbox.list())) {
           const turn = yield* attempt(() => runtime.turn(name, row.id));
           if (turn?.last_seq != null && row.id !== entry.active)

@@ -104,7 +104,20 @@ HTTP 202 for a running call or HTTP 204 for an unknown outcome.
 Bind private MCP Workers with `mcp: { catalog: catalogWorker }`. Each serves
 `/mcp` and receives the URI-encoded JSON session authority in
 `x-nanocode-authority`. Keep these endpoints private. The runner sets the
-header, and a public client could forge it. A `turnEvents` Worker receives
+header, and a public client could forge it.
+
+For per-session MCP servers, pass `mcpResolver: gateway` to `Agent` or
+`AgentSessions`. The private Worker answers `POST /servers` with
+`{ servers: [{ name, url }] }` for the supplied `{ session }`. Give each
+tenant and settings revision a distinct HTTPS path. Keep credentials,
+queries and fragments out of the URLs. The resolver receives calls to those
+URLs with the URI-encoded session name in `x-nanocode-session`. It must
+authorize the session and destination on every call. Session names must be
+unique across accounts sharing a resolver. Static private names take priority.
+Discovery failure blocks the turn. Changing the list reopens the runtime
+on the existing log and leaves already dispatched calls in flight.
+
+A `turnEvents` Worker receives
 `{ account, session_id, request_id, status, metric }` at `POST /turn` on a best-effort basis.
 Deduplicate deliveries by account, session and request ID before calling
 `yield* Telemetry.record(metric)` from `@alchemy.run/nanocode/Telemetry`.
@@ -131,9 +144,10 @@ For Claude, set `workspace.pdf: true` with a `PythonCommand` image containing
 `poppler-utils` and a Nanocode SDK supporting `WorkspaceHost.readPdf`.
 Claude's `Read` returns the first ten pages of long PDFs as images and
 accepts `pages` for later ranges. Short documents up to 2 MiB and ten
-pages stay native. Older SDKs ignore this setting.
-The R2 route accepts PDFs up to 20 MiB and other files up to 5 MiB. Inline
-attachment limits remain model-specific. Session deletion removes that
+pages stay native.
+The R2 route accepts PDFs up to 20 MiB and other files up to 5 MiB. A lower
+`maxFileBytes` also limits uploads. Files over the 2 MiB inline PDF budget
+stay available by path. Shared storage accepts uploads during active turns. Session deletion removes that
 prefix. Switching the backend does not migrate files from existing sessions.
 
 To run Python in the shell, deploy the SDK's private Python Worker in the same stack.

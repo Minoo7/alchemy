@@ -30,7 +30,8 @@ const Stack = Alchemy.Stack(
       token: Redacted.make(token),
       provider: "claude",
       model: "claude-haiku-5-5",
-      egress: { type: "direct", apiKey: Redacted.make("unused") },
+      egress: { type: "service", worker: runner },
+      mcpResolver: runner,
       workspace: { storage: "r2", bucket: files, runner },
       deleteSessions: true,
       workersDev: true,
@@ -100,6 +101,46 @@ describe(
   "Nanocode Agent with an R2 workspace",
   { tags: ["local", "provider:nanocode", "provider:cloudflare"] },
   () => {
+    test(
+      "the private MCP resolver receives the session name when warming a runner",
+      Effect.gen(function* () {
+        const { agent: url } = yield* stack;
+        const warm = yield* send(
+          HttpClientRequest.post(url + "/sessions/tools/warm").pipe(
+            HttpClientRequest.bearerToken(token),
+            HttpClientRequest.bodyJsonUnsafe({ provider: "claude", model: "claude-haiku-5-5" }),
+          ),
+        );
+        expect(warm).toMatchObject({ status: 204 });
+        expect(yield* probe({ op: "keys", prefix: "resolved/" })).toEqual(["resolved/tools"]);
+        expect((yield* agent("DELETE", "/sessions/tools")).status).toBe(204);
+      }),
+    );
+
+    test(
+      "the public file route streams a 20 MiB PDF and enforces the type-specific ceiling",
+      Effect.gen(function* () {
+        const { agent: url } = yield* stack;
+        const upload = (length: number, header: string) => {
+          const bytes = new Uint8Array(length);
+          bytes.set(new TextEncoder().encode(header));
+          return send(
+            HttpClientRequest.post(url + "/sessions/boundary/files?name=plan.pdf").pipe(
+              HttpClientRequest.bearerToken(token),
+              HttpClientRequest.bodyUint8Array(bytes),
+            ),
+          );
+        };
+        const mib = 1024 * 1024;
+        const exact = yield* upload(20 * mib, "%PDF-1.7");
+        expect(exact.status).toBe(200);
+        expect(JSON.parse(exact.text)).toMatchObject({ type: "application/pdf", size: 20 * mib });
+        expect((yield* upload(20 * mib + 1, "%PDF-1.7")).status).toBe(413);
+        expect((yield* upload(5 * mib + 1, "plain text")).status).toBe(413);
+        expect((yield* agent("DELETE", "/sessions/boundary")).status).toBe(204);
+      }),
+    );
+
     test(
       "the Agent's sandbox reads uploads, shares files with the client and drops a deleted session's files",
       Effect.gen(function* () {

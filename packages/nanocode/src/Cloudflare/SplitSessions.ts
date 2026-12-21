@@ -28,7 +28,7 @@ import type * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import type { Contracts } from "nanocode-ts";
+import { Contracts } from "nanocode-ts";
 import { ConfigurationError } from "../ConfigurationError.ts";
 import { AuthorizationError, ModelUnavailable, harnessError, storageError } from "../Errors.ts";
 import { Actor, type DeclaredProcess, wireModel } from "../internal/declaredProcess.ts";
@@ -36,7 +36,7 @@ import * as Retry from "../internal/retry.ts";
 import { refused, remoteFailure, runnerClient } from "../internal/runnerClient.ts";
 import { stateStore, type Operation } from "../internal/sessionState.ts";
 import type { Snapshot } from "../internal/splitIndex.ts";
-import { SplitLog, childSequence } from "../internal/splitLog.ts";
+import { SplitLog } from "../internal/splitLog.ts";
 import { serveSession } from "../internal/splitSocket.ts";
 import { contextWindow } from "../Models.ts";
 import {
@@ -308,7 +308,7 @@ export const SplitSessions = <Service, Name extends string, R, As = never>(
               Effect.mapError(remoteFailure),
             );
             const updates = page.events.flatMap((event) => log.accept(event));
-            if (!page.has_more || page.next_cursor >= childSequence)
+            if (!page.has_more || Contracts.isChildSeq(page.next_cursor))
               return [updates, Option.none<number>()] as const;
             if (log.cursor <= after)
               return yield* new HarnessError({ message: "Nanocode log cursor did not advance" });
