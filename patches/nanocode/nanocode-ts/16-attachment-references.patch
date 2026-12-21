@@ -1,0 +1,241 @@
+diff --git a/src/Workspace.ts b/src/Workspace.ts
+index a88c7d8b235020458065571dfc6e5a6824b499da..19aae9eb82aa66a73097fe629629a2ccdca3976f 100644
+--- a/src/Workspace.ts
++++ b/src/Workspace.ts
+@@ -8,6 +8,7 @@ export function attachment(
+   inline: number,
+   provider: Contracts.ModelProvider = 'claude',
+   model?: string,
++  remaining = Files.mediaBudget(provider, model),
+ ) {
+   const name = Files.safeName(
+     file.fileName || 'attachment-' + (index + 1) + '.' + file.mediaType.split('/')[1],
+@@ -18,6 +19,7 @@ export function attachment(
+   if (
+     inline >= Files.maxPromptAttachments ||
+     !limit ||
++    Files.encodedSize(file.data.byteLength) > remaining ||
+     file.data.byteLength > (Files.promptFileTypes.has(type) ? limit : Files.maxUploadBytes)
+   )
+     return { kind: 'path', name } as const
+@@ -27,6 +29,20 @@ export function attachment(
+     : ({ kind: 'file', file: { file_data: url, filename: name } } as const)
+ }
+ 
++/** Plan one prompt in order, counting only media that actually went inline. */
++export function attachments(provider: Contracts.ModelProvider = 'claude', model?: string) {
++  let remaining = Files.mediaBudget(provider, model)
++  let inline = 0
++  return (file: Parameters<typeof attachment>[0], index: number) => {
++    const plan = attachment(file, index, inline, provider, model, remaining)
++    if (plan && plan.kind !== 'path') {
++      inline++
++      remaining -= Files.encodedSize(file.data.byteLength)
++    }
++    return plan
++  }
++}
++
+ export type Acquired = {
+   workspace: Contracts.WorkspaceHost
+   release?(): void | Promise<void>
+diff --git a/src/client/Transport.ts b/src/client/Transport.ts
+index 8e164e9648c3bc51c52ca2b4b10434451b7ffe66..1655cc3547f10268a020792cac0461061b084bd9 100644
+--- a/src/client/Transport.ts
++++ b/src/client/Transport.ts
+@@ -1,4 +1,4 @@
+-import type * as InternalFiles from '../internal/Files.ts'
++import * as InternalFiles from '../internal/Files.ts'
+ import * as Format from './internal/Format.ts'
+ import type * as LiveEvent from './LiveEvent.ts'
+ import type * as Subagents from './Subagents.ts'
+@@ -6,6 +6,25 @@ import type * as Transcript from './Transcript.ts'
+ 
+ export type Attachment = InternalFiles.Attachment
+ 
++/** Upload ceiling for this media type, before any smaller host limit. */
++export const maxBytesFor = InternalFiles.maxBytes
++
++/** Pass paths to the host. It checks the stored bytes before inlining media. */
++export function withAttachments(text: string, attachments: readonly Attachment[]) {
++  const images: string[] = []
++  const files: string[] = []
++  for (const item of attachments) {
++    if (images.length + files.length >= InternalFiles.maxPromptAttachments) break
++    if (InternalFiles.promptImageTypes.has(item.type)) images.push(item.path)
++    else if (InternalFiles.promptFileTypes.has(item.type)) files.push(item.path)
++  }
++  return {
++    prompt: prompt(text, { attachments }),
++    ...(images.length ? { images } : {}),
++    ...(files.length ? { files } : {}),
++  }
++}
++
+ export type Files = {
+   blob?(url: string, signal?: AbortSignal): Promise<Blob>
+   maxBytes?: number
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index 1584601fa6f934835da1485fd0a5b11951d893e2..9809bdb03364258b5afc36b0a8a405a482b1a57f 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -282,8 +282,7 @@ export function create(options: create.Options): create.ReturnType {
+       const hand = await options.hand?.(session.id!, signal)
+       const body = JSON.stringify({
+         request_id: requestId,
+-        prompt: ClientTransport.prompt(prompt, { attachments }),
+-        ...inline(attachments),
++        ...ClientTransport.withAttachments(prompt, attachments),
+         provider: model.provider,
+         model: model.model,
+         ...(model.thinking ? { thinking: model.thinking } : {}),
+@@ -311,16 +310,6 @@ export function create(options: create.Options): create.ReturnType {
+     }
+   }
+ 
+-  const inline = (attachments: readonly ClientTransport.Attachment[]) => {
+-    const images = attachments
+-      .filter((item) => item.type.startsWith('image/'))
+-      .map((item) => item.path)
+-    const files = attachments
+-      .filter((item) => Files.promptFileTypes.has(item.type))
+-      .map((item) => item.path)
+-    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
+-  }
+-
+   const failure = async (response: Response) => {
+     const body = await response.text()
+     try {
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index d14f21455afcc94e05504bc465fe6916822addd4..8ae9c0be496db440f82df547f9f9123054a9e155 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -1734,8 +1734,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+   ) {
+     const paths = [input.images, input.files].flatMap((list) => (Array.isArray(list) ? list : []))
+     if (app.workspace === false || paths.length === 0) return { prompt }
+-    const limit = Files.documentLimit(descriptor.provider ?? 'claude', descriptor.model)
++    const provider = descriptor.provider ?? 'claude'
++    const limit = Files.documentLimit(provider, descriptor.model)
+     const media = await Files.promptMedia(await fs(), paths, {
++      encodedBytes: Files.mediaBudget(provider, descriptor.model),
+       documentBytes: app.workspace?.storage ? Math.min(limit, Files.maxResultBytes) : limit,
+       root: app.workspace?.cwd ?? '/workspace',
+     })
+diff --git a/src/internal/Files.ts b/src/internal/Files.ts
+index 43c8dd50918270dcaf9c5bff127f6c6db2fe2176..ed1f593e052ac97419339d63f2890e6dc7e6cbf6 100644
+--- a/src/internal/Files.ts
++++ b/src/internal/Files.ts
+@@ -28,6 +28,13 @@ export const maxUploads = 64
+ 
+ export const maxPromptAttachments = 4
+ 
++/** The Claude request window counts encoded bytes across images and documents. */
++export function mediaBudget(provider: ModelProvider, model?: string) {
++  return provider === 'claude' || wireProvider(provider, model) === 'claude' ? 20 * 1024 * 1024 : Infinity
++}
++
++export const encodedSize = (bytes: number) => Math.ceil(bytes / 3) * 4
++
+ export const promptImageTypes: ReadonlySet<string> = new Set([
+   'image/png',
+   'image/jpeg',
+@@ -243,19 +250,21 @@ export function dataUrl(bytes: Uint8Array, type = sniff(bytes)): string {
+ export type PromptMedia = { images: string[]; files: PromptFile[]; paths?: string[] }
+ 
+ export async function promptMedia(
+-  fs: FileSystem,
++  fs: Pick<FileSystem, 'stat' | 'read'>,
+   paths: unknown,
+-  options: Options & { max?: number; documentBytes?: number } = {},
++  options: Options & { max?: number; documentBytes?: number; encodedBytes?: number } = {},
+ ): Promise<PromptMedia> {
+   const media: PromptMedia = { images: [], files: [] }
+   if (!Array.isArray(paths)) return media
++  let remaining = options.encodedBytes ?? Infinity
+   for (const raw of paths) {
+     if (typeof raw !== 'string') continue
+     const path = resolve(raw, options.root)
+     const stat = path ? await fs.stat(path).catch(() => null) : null
+     if (!path || stat?.kind !== 'file') continue
+-    if (media.images.length + media.files.length >= (options.max ?? maxPromptAttachments)) break
+     if (
++      media.images.length + media.files.length >= (options.max ?? maxPromptAttachments) ||
++      encodedSize(stat.size) > remaining ||
+       stat.size > (options.maxBytes ?? maxPdfBytes) ||
+       options.documentBytes === 0 ||
+       (options.documentBytes !== undefined &&
+@@ -267,11 +276,16 @@ export async function promptMedia(
+     }
+     const bytes = await fs.read(path)
+     const type = sniff(bytes)
+-    if (bytes.length > (options.maxBytes ?? maxBytes(type))) continue
+-    if (promptImageTypes.has(type)) media.images.push(dataUrl(bytes, type))
+-    else if (promptFileTypes.has(type) && bytes.length <= (options.documentBytes ?? maxPdfBytes))
+-      media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+-    else (media.paths ??= []).push(path)
++    const encoded = encodedSize(bytes.length)
++    const image = promptImageTypes.has(type)
++    const document = promptFileTypes.has(type) && bytes.length <= (options.documentBytes ?? maxPdfBytes)
++    if (encoded > remaining || bytes.length > (options.maxBytes ?? maxBytes(type)) || !(image || document)) {
++      ;(media.paths ??= []).push(path)
++      continue
++    }
++    remaining -= encoded
++    if (image) media.images.push(dataUrl(bytes, type))
++    else media.files.push({ file_data: dataUrl(bytes, type), filename: safeName(path) })
+   }
+   return media
+ }
+diff --git a/test/attachment-references.test.ts b/test/attachment-references.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3d8a5a5e83bef22f88387e5a61797a37f19f3d7
+--- /dev/null
++++ b/test/attachment-references.test.ts
+@@ -0,0 +1,46 @@
++import * as assert from 'node:assert/strict'
++import { test } from 'node:test'
++import * as Transport from '../src/client/Transport.ts'
++import * as Files from '../src/internal/Files.ts'
++import * as Workspace from '../src/Workspace.ts'
++
++test('all paths survive the inline count bound, including non-media', () => {
++  const attachments = ['text/plain','image/png','application/pdf','image/jpeg','image/webp','application/pdf'].map((type, i) => ({
++    name: String(i), path: '/workspace/' + i, size: 15, type,
++  }))
++  const turn = Transport.withAttachments('look', attachments)
++  assert.deepEqual(turn.images, ['/workspace/1', '/workspace/3', '/workspace/4'])
++  assert.deepEqual(turn.files, ['/workspace/2'])
++  for (const file of attachments) assert.ok(turn.prompt.includes(file.path))
++  assert.deepEqual(Transport.withAttachments('hello', []), {prompt:'hello'})
++})
++
++test('the encoded budget is shared and checked before reads and after a size change', async () => {
++  const pdf = new TextEncoder().encode('%PDF-1')
++  const png = new Uint8Array([0x89, 80, 78, 71])
++  const calls: string[] = []
++  const fs: Parameters<typeof Files.promptMedia>[0] = {
++    stat: async (path: string) => ({ kind: 'file', mtime: 0, mode: 0, size: path.endsWith('grows') ? 3 : 6 }),
++    read: async (path: string) => {
++      calls.push(path)
++      return path.endsWith('pdf') ? pdf : png
++    },
++  }
++  const paths = ['/workspace/test.pdf', '/workspace/grows', '/workspace/other']
++  const result = await Files.promptMedia(fs, paths, {encodedBytes:12})
++  assert.deepEqual(calls,paths.slice(0,2))
++  assert.deepEqual(result.paths,paths.slice(1))
++  assert.equal(result.files.length,1)
++  assert.equal(result.images.length,0)
++  const exact = await Files.promptMedia(fs,paths.slice(0,2),{encodedBytes:16})
++  assert.equal(exact.images.length,1)
++  assert.equal(exact.files.length,1)
++})
++
++test('a local prompt falls back by path for a second large PDF and still admits a thumbnail', () => {
++  const plan = Workspace.attachments('claude')
++  const pdf = { mediaType: 'application/pdf', data: new Uint8Array(8 * 1024 * 1024) }
++  assert.equal(plan(pdf, 0)?.kind, 'file')
++  assert.equal(plan(pdf, 1)?.kind, 'path')
++  assert.equal(plan({ mediaType: 'image/png', data: new Uint8Array(32) }, 2)?.kind, 'image')
++})

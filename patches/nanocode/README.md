@@ -10,13 +10,13 @@ checkout in the SDK fingerprint. By default the script builds WASM from source.
 For a TypeScript change, set `NANOCODE_REUSE_WASM=1` to use the previous
 release's generated files. The script checks the archive SHA-256, computes
 the WASM fingerprint from the patched sources and checks every generated
-file against the manifest. A mismatch fails the build. CI uses this mode.
+file against the manifest. A mismatch fails the build. CI currently builds WASM from source.
 Set the workflow variable to `"0"` when changing any WASM input. After a
 full build, update the archive URL and digest before enabling reuse again.
 
 ## Ownership and removal
 
-The Rust patches add native PDF input, page reads and Code Mode replay. The TypeScript patches
+The Rust patches cover PDF input, page reads, Code Mode replay, the Claude media window (08), child identity (09) and Claude model selection (10). The TypeScript patches
 apply in order. When upgrading, drop the patches covered by the new SDK,
 then rebase the remaining patches and run their regression tests.
 
@@ -31,6 +31,11 @@ then rebase the remaining patches and run their regression tests.
 | 13 | Cloudflare warm session tests and the simulator's memory reading |
 | 14 | Crash recovery progress and byte-bounded reads of completed reports |
 | 15 | Read the saved turn report if a cached runner holds another request’s I/O |
+| 16 | Workspace references and an encoded media budget shared by documents and images |
+| 17 | Resumable log reads and committed parent pages for turn settlement |
+| 18 | Per-call Code Mode identities and child controls scoped by session ID |
+| 19 | Authorization before workspace, shell, host tool and MCP operations |
+| 20 | Per-turn Claude model selection within the same provider and runtime limits |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns

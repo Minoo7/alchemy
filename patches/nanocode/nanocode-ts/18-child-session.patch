@@ -1,0 +1,708 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index db45c2fcd78f9f1c0199a71c3a8e73d43874feec..05dafe63a17f6ab629c5d51f9697cdfb0caba3a4 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -4575,32 +4575,50 @@ async function create(
+         })) as Contracts.AgentDirectoryPage
+       },
+ 
+-      async close(agent_id: number): Promise<Contracts.AgentSummary[]> {
+-        return (await internal.command('close', { agent_id })) as Contracts.AgentSummary[]
++      async close(
++        agent_id: number,
++        options: { session_id?: string | undefined } = {},
++      ): Promise<Contracts.AgentSummary[]> {
++        return (await internal.command('close', {
++          agent_id,
++          session_id: options.session_id,
++        })) as Contracts.AgentSummary[]
+       },
+ 
+-      async interrupt(agent_id: number): Promise<Contracts.AgentSummary[]> {
+-        return (await internal.command('interrupt', { agent_id })) as Contracts.AgentSummary[]
++      async interrupt(
++        agent_id: number,
++        options: { session_id?: string | undefined } = {},
++      ): Promise<Contracts.AgentSummary[]> {
++        return (await internal.command('interrupt', {
++          agent_id,
++          session_id: options.session_id,
++        })) as Contracts.AgentSummary[]
+       },
+ 
+       async sendUserMessage(
+         agent_id: number,
+-        options: { message: string; priority?: Contracts.MessagePriority | undefined },
++        options: {
++          message: string
++          priority?: Contracts.MessagePriority | undefined
++          session_id?: string | undefined
++        },
+       ): Promise<Contracts.MessageReceipt> {
+         return (await internal.command('send_user_message', {
+           agent_id,
+           message: options.message,
+           priority: options.priority ?? 'deferred',
++          session_id: options.session_id,
+         })) as Contracts.MessageReceipt
+       },
+ 
+       async sideQuestion(
+         agent_id: number,
+-        options: { question: string },
++        options: { question: string; session_id?: string | undefined },
+       ): Promise<Contracts.SideAnswer> {
+         return (await internal.command('side_question', {
+           agent_id,
+           question: options.question,
++          session_id: options.session_id,
+         })) as Contracts.SideAnswer
+       },
+ 
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index acb652a4ea312e83ca9707b241832ed69b9413bb..966635ef91de6e61685bfbb0ed7188d5a9c40afd 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -333,6 +333,8 @@ export type AgentSummary = {
+ }
+ 
+ export type AgentDirectoryEntry = AgentSummary & {
++  /** The child's own session. Its agent ID can name another child after a restart; this cannot. */
++  session_id?: string
+   can_manage: boolean
+   can_message: boolean
+   resuming?: boolean
+diff --git a/src/client/Subagents.ts b/src/client/Subagents.ts
+index a370f250b72de1227b2df06fe754530d94f3020e..bf27598d70a9603492c28c56f6c18fcd431c1d4a 100644
+--- a/src/client/Subagents.ts
++++ b/src/client/Subagents.ts
+@@ -1,23 +1,32 @@
+-import type * as Contracts from '../Contracts.ts'
++import * as Contracts from '../Contracts.ts'
++
++/** Child agents' events start at this cursor in the session's log, past every event of its own. */
++export const firstSeq = Contracts.childSeqBase
+ 
+ export type Control = {
+   agents(options?: agents.Options): Promise<readonly Contracts.AgentDirectoryEntry[]>
+-  close(id: number): Promise<readonly Contracts.AgentSummary[]>
+-  interrupt(id: number): Promise<readonly Contracts.AgentSummary[]>
++  close(id: number, options?: Target): Promise<readonly Contracts.AgentSummary[]>
++  interrupt(id: number, options?: Target): Promise<readonly Contracts.AgentSummary[]>
+   sendUserMessage(id: number, options: sendUserMessage.Options): Promise<Contracts.MessageReceipt>
+   sideQuestion(id: number, options: sideQuestion.Options): Promise<Contracts.SideAnswer>
+ }
+ 
++/**
++ * Name the child's session beside its agent ID. A restarted runner can give the
++ * same ID to another child; the call then fails instead of reaching that child.
++ */
++export type Target = { session_id?: string | undefined }
++
+ export declare namespace agents {
+   type Options = { signal?: AbortSignal | undefined }
+ }
+ 
+ export declare namespace sendUserMessage {
+-  type Options = { message: string; priority?: Contracts.MessagePriority | undefined }
++  type Options = Target & { message: string; priority?: Contracts.MessagePriority | undefined }
+ }
+ 
+ export declare namespace sideQuestion {
+-  type Options = { question: string; signal?: AbortSignal | undefined }
++  type Options = Target & { question: string; signal?: AbortSignal | undefined }
+ }
+ 
+ export type Update = {
+@@ -27,6 +36,7 @@ export type Update = {
+     parent?: unknown
+     reasoning_mode?: unknown
+     role?: unknown
++    session_id?: unknown
+     task?: unknown
+     thinking?: unknown
+   }
+@@ -71,7 +81,8 @@ export function entries(updates: Iterable<Update>): Contracts.AgentDirectoryEntr
+         parent_agent_id: typeof agent.parent === 'number' ? agent.parent : null,
+         reasoning_mode: agent.reasoning_mode === 'pro' ? 'pro' : 'standard',
+         role: typeof agent.role === 'string' ? agent.role : '',
+-        status: known?.status ?? { state: 'running' },
++        ...(typeof agent.session_id === 'string' ? { session_id: agent.session_id } : {}),
++        status: known && known.session_id === agent.session_id ? known.status : { state: 'running' },
+         task: typeof agent.task === 'string' ? agent.task : '',
+         ...(agent.model === undefined
+           ? {}
+diff --git a/src/cloudflare/Transport.ts b/src/cloudflare/Transport.ts
+index 9809bdb03364258b5afc36b0a8a405a482b1a57f..f75bf2dfd6774957bf82eab8f3e63fee792223ea 100644
+--- a/src/cloudflare/Transport.ts
++++ b/src/cloudflare/Transport.ts
+@@ -62,6 +62,51 @@ function identifier(prefix: string): string {
+   return `${prefix}-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
+ }
+ 
++/** Share the runner's child controls with authenticated service bindings. */
++export function childControls(
++  control: (suffix: string, init: RequestInit) => Promise<unknown>,
++): Omit<import('../client/Subagents.ts').Control, 'agents'> {
++  const target = (options: { session_id?: string | undefined }) =>
++    options.session_id ? { body: JSON.stringify({ session_id: options.session_id }) } : {}
++
++  return {
++    async close(id, options = {}) {
++      return (
++        (await control(`subagents/${id}/close`, { method: 'POST', ...target(options) })) as {
++          agents: Contracts.AgentSummary[]
++        }
++      ).agents
++    },
++    async interrupt(id, options = {}) {
++      return (
++        (await control(`subagents/${id}/interrupt`, { method: 'POST', ...target(options) })) as {
++          agents: Contracts.AgentSummary[]
++        }
++      ).agents
++    },
++    async sendUserMessage(id, options) {
++      return (await control(`subagents/${id}/messages`, {
++        method: 'POST',
++        body: JSON.stringify({
++          message: options.message,
++          ...(options.priority ? { priority: options.priority } : {}),
++          ...(options.session_id ? { session_id: options.session_id } : {}),
++        }),
++      })) as Contracts.MessageReceipt
++    },
++    async sideQuestion(id, options) {
++      return (await control(`subagents/${id}/side_question`, {
++        method: 'POST',
++        body: JSON.stringify({
++          question: options.question,
++          ...(options.session_id ? { session_id: options.session_id } : {}),
++        }),
++        ...(options.signal ? { signal: options.signal } : {}),
++      })) as Contracts.SideAnswer
++    },
++  }
++}
++
+ export function create(options: create.Options): create.ReturnType {
+   const base = options.url ?? ''
+   const ceilingMs = 15_000
+@@ -453,36 +498,7 @@ export function create(options: create.Options): create.ReturnType {
+           }
+         ).agents
+       },
+-      async close(id) {
+-        return (
+-          (await control(`subagents/${id}/close`, { method: 'POST' })) as {
+-            agents: Contracts.AgentSummary[]
+-          }
+-        ).agents
+-      },
+-      async interrupt(id) {
+-        return (
+-          (await control(`subagents/${id}/interrupt`, { method: 'POST' })) as {
+-            agents: Contracts.AgentSummary[]
+-          }
+-        ).agents
+-      },
+-      async sendUserMessage(id, options) {
+-        return (await control(`subagents/${id}/messages`, {
+-          method: 'POST',
+-          body: JSON.stringify({
+-            message: options.message,
+-            ...(options.priority ? { priority: options.priority } : {}),
+-          }),
+-        })) as Contracts.MessageReceipt
+-      },
+-      async sideQuestion(id, options) {
+-        return (await control(`subagents/${id}/side_question`, {
+-          method: 'POST',
+-          body: JSON.stringify({ question: options.question }),
+-          ...(options.signal ? { signal: options.signal } : {}),
+-        })) as Contracts.SideAnswer
+-      },
++      ...childControls(control),
+     },
+     restore(saved) {
+       state = saved && typeof saved === 'object' ? { ...(saved as Session) } : {}
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index a211cddde7ab38e882cd814590f748df2401606e..396566943d9e6d30084c2d3c674aa067d66511c9 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -6233,20 +6233,20 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     if (request.method !== 'POST' || id === undefined || action === undefined)
+       return json({ error: 'method not allowed' }, 405)
+     if (descriptor.read_only) return json({ error: 'session access is read-only' }, 403)
+-    const body =
+-      action === 'messages' || action === 'side_question' || action === 'budget'
+-        ? await bodyText(request, valueLimit)
+-        : '{}'
++    const body = await bodyText(request, valueLimit)
+     if (body === undefined) return json({ error: tooLarge }, 413)
+     const input = (() => {
+       try {
+-        return JSON.parse(body) as Record<string, unknown>
++        return JSON.parse(body || '{}') as Record<string, unknown>
+       } catch {
+         return null
+       }
+     })()
+     if (input === null || typeof input !== 'object' || Array.isArray(input))
+       return json({ error: 'the body must be a JSON object' }, 400)
++    if (input.session_id !== undefined && typeof input.session_id !== 'string')
++      return json({ error: 'session_id must be a string' }, 400)
++    const target = { session_id: input.session_id as string | undefined }
+ 
+     const acquired = await acquireSession({
+       descriptor,
+@@ -6262,6 +6262,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     try {
+       if (action === 'messages') {
+         const receipt = await session.runtime.subagents.sendUserMessage(id, {
++          ...target,
+           message: input.message as string,
+           priority: input.priority as Contracts.MessagePriority | undefined,
+         })
+@@ -6290,6 +6291,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       if (action === 'side_question')
+         return json(
+           await session.runtime.subagents.sideQuestion(id, {
++            ...target,
+             question: input.question as string,
+           }),
+         )
+@@ -6299,14 +6301,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         })
+       const agents =
+         action === 'interrupt'
+-          ? await session.runtime.subagents.interrupt(id)
+-          : await session.runtime.subagents.close(id)
++          ? await session.runtime.subagents.interrupt(id, target)
++          : await session.runtime.subagents.close(id, target)
+       return json({ agents })
+     } catch (error) {
+       const message = error instanceof Error ? error.message : String(error)
+       return json(
+         { error: message },
+-        /unknown agent_id|no subagents|not a root session/.test(message) ? 404 : 409,
++        /unknown agent_id|no subagents|not a root session|names child session/.test(message)
++          ? 404
++          : 409,
+       )
+     } finally {
+       if (!evictInBackground && keepsCrossRequestIo(session)) await evict(key, session)
+diff --git a/src/vercel/App.ts b/src/vercel/App.ts
+index 56f1597af7387c3a33bd527a22d482435fb41848..9ae9e873067fcd8e6875c19aae7b8b4288bd912e 100644
+--- a/src/vercel/App.ts
++++ b/src/vercel/App.ts
+@@ -96,6 +96,7 @@ function served(options: select.Options): Selection | undefined {
+ type Body = {
+   action?: unknown
+   agent_id?: unknown
++  session_id?: unknown
+   attachments?: unknown
+   effort?: unknown
+   hand?: unknown
+@@ -112,14 +113,17 @@ type Body = {
+ }
+ 
+ function command(body: Body): Harness.SubagentCommand | string {
++  if (body.session_id !== undefined && typeof body.session_id !== 'string')
++    return 'session_id must be a string'
++  const session_id = body.session_id
+   const id = body.agent_id
+   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)
+     return 'agent_id must be a positive integer'
+   if (body.action === 'close' || body.action === 'interrupt')
+-    return { action: body.action, agent_id: id }
++    return { action: body.action, session_id, agent_id: id }
+   if (body.action === 'side_question')
+     return typeof body.question === 'string' && body.question.trim()
+-      ? { action: 'side_question', agent_id: id, question: body.question }
++      ? { action: 'side_question', session_id, agent_id: id, question: body.question }
+       : 'question must be a nonempty string'
+   if (body.action !== 'send_user_message')
+     return 'action must be close, interrupt, send_user_message or side_question'
+@@ -129,7 +133,7 @@ function command(body: Body): Harness.SubagentCommand | string {
+     return 'priority must be urgent or deferred'
+   return {
+     action: 'send_user_message',
+-    agent_id: id,
++    session_id, agent_id: id,
+     message: body.message,
+     ...(body.priority ? { priority: body.priority } : {}),
+   }
+diff --git a/src/vercel/Harness.ts b/src/vercel/Harness.ts
+index 9fbbe90a159a57f803ec64ea87211b59dccb63c3..3559c1c46c713982dffb7493d6f2ef18ebc84c1b 100644
+--- a/src/vercel/Harness.ts
++++ b/src/vercel/Harness.ts
+@@ -310,7 +310,7 @@ export type ModelCall = {
+ 
+ export type ServiceTier = Contracts.ServiceTier
+ 
+-export type SubagentCommand =
++export type SubagentCommand = { session_id?: string | undefined } & (
+   | { action: 'close' | 'interrupt'; agent_id: number }
+   | {
+       action: 'send_user_message'
+@@ -319,6 +319,7 @@ export type SubagentCommand =
+       priority?: Contracts.MessagePriority | undefined
+     }
+   | { action: 'side_question'; agent_id: number; question: string }
++)
+ 
+ export type SubagentOutcome = { error: string } | { ok: unknown }
+ 
+@@ -1863,11 +1864,12 @@ async function control(
+     async (): Promise<SubagentOutcome> => {
+       try {
+         if (command.action === 'close')
+-          return { ok: { agents: await runtime.subagents.close(command.agent_id) } }
++          return { ok: { agents: await runtime.subagents.close(command.agent_id, { session_id: command.session_id }) } }
+         if (command.action === 'interrupt')
+-          return { ok: { agents: await runtime.subagents.interrupt(command.agent_id) } }
++          return { ok: { agents: await runtime.subagents.interrupt(command.agent_id, { session_id: command.session_id }) } }
+         if (command.action === 'send_user_message') {
+           const receipt = await runtime.subagents.sendUserMessage(command.agent_id, {
++              session_id: command.session_id,
+             message: command.message,
+             priority: command.priority,
+           })
+@@ -1877,6 +1879,7 @@ async function control(
+         if (command.action === 'side_question')
+           return {
+             ok: await runtime.subagents.sideQuestion(command.agent_id, {
++              session_id: command.session_id,
+               question: command.question,
+             }),
+           }
+diff --git a/src/vercel/Transport.ts b/src/vercel/Transport.ts
+index ef5dbe69eaf1e089400e32d35f6f36d3a378d999..668e5fd88837405e2daa8c68410aa0afc31a9746 100644
+--- a/src/vercel/Transport.ts
++++ b/src/vercel/Transport.ts
+@@ -360,16 +360,16 @@ export function create(options: create.Options): Transport {
+         if (!response.ok) throw new Error(`${response.status} ${await response.text()}`)
+         return ((await response.json()) as { agents: Contracts.AgentDirectoryEntry[] }).agents
+       },
+-      async close(id) {
++      async close(id, options = {}) {
+         return (
+-          (await control({ action: 'close', agent_id: id })) as {
++          (await control({ action: 'close', agent_id: id, session_id: options.session_id })) as {
+             agents: Contracts.AgentSummary[]
+           }
+         ).agents
+       },
+-      async interrupt(id) {
++      async interrupt(id, options = {}) {
+         return (
+-          (await control({ action: 'interrupt', agent_id: id })) as {
++          (await control({ action: 'interrupt', agent_id: id, session_id: options.session_id })) as {
+             agents: Contracts.AgentSummary[]
+           }
+         ).agents
+@@ -377,6 +377,7 @@ export function create(options: create.Options): Transport {
+       async sendUserMessage(id, options) {
+         return (await control({
+           action: 'send_user_message',
++          session_id: options.session_id,
+           agent_id: id,
+           message: options.message,
+           ...(options.priority ? { priority: options.priority } : {}),
+@@ -384,7 +385,7 @@ export function create(options: create.Options): Transport {
+       },
+       async sideQuestion(id, options) {
+         return (await control(
+-          { action: 'side_question', agent_id: id, question: options.question },
++          { action: 'side_question', agent_id: id, session_id: options.session_id, question: options.question },
+           options.signal,
+         )) as Contracts.SideAnswer
+       },
+diff --git a/src/wasm.rs b/src/wasm.rs
+index 53ad6218a0bb02f76ae338c354cfbf63ffa03c14..c11f2cecbe1dd24f9b58f075a3084e0abdb69208 100644
+--- a/src/wasm.rs
++++ b/src/wasm.rs
+@@ -1048,6 +1048,28 @@ fn current() -> Option<Rc<Session>> {
+     })
+ }
+ 
++#[cfg(not(nanocode_gates_only))]
++async fn same_child(
++    session: &Session,
++    agent_id: u64,
++    expected: Option<&str>,
++) -> Result<(), String> {
++    let Some(expected) = expected else {
++        return Ok(());
++    };
++    let found = session
++        .subagents()?
++        .session_id(session.inbox.session_id(), AgentId::new(agent_id))
++        .await
++        .map_err(text)?;
++    match found == expected {
++        true => Ok(()),
++        false => Err(format!(
++            "agent_id {agent_id} names child session {found}, not {expected}"
++        )),
++    }
++}
++
+ fn ready() -> Result<Rc<Session>, String> {
+     current().ok_or_else(|| "agent runtime is not ready".into())
+ }
+@@ -3381,20 +3403,28 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             message: String,
+             #[serde(default)]
+             priority: nanocode::subagents::MessagePriority,
++            #[serde(default)]
++            session_id: Option<String>,
+         },
+         #[cfg(not(nanocode_gates_only))]
+         Interrupt {
+             agent_id: u64,
++            #[serde(default)]
++            session_id: Option<String>,
+         },
+         #[cfg(not(nanocode_gates_only))]
+         Close {
+             agent_id: u64,
++            #[serde(default)]
++            session_id: Option<String>,
+         },
+         #[cfg(not(nanocode_gates_only))]
+         SideQuestion {
+             #[serde(default)]
+             agent_id: Option<u64>,
+             question: String,
++            #[serde(default)]
++            session_id: Option<String>,
+         },
+         #[cfg(not(nanocode_gates_only))]
+         SetBudget {
+@@ -3653,8 +3683,10 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             agent_id,
+             message,
+             priority,
++            session_id,
+         } => pending_raw(async move {
+             let session = ready()?;
++            same_child(&session, agent_id, session_id.as_deref()).await?;
+             let sent = session
+                 .subagents()?
+                 .send_user_message(
+@@ -3668,8 +3700,12 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             raw(&sent)
+         }),
+         #[cfg(not(nanocode_gates_only))]
+-        Cold::Interrupt { agent_id } => pending_raw(async move {
++        Cold::Interrupt {
++            agent_id,
++            session_id,
++        } => pending_raw(async move {
+             let session = ready()?;
++            same_child(&session, agent_id, session_id.as_deref()).await?;
+             let interrupted = session
+                 .subagents()?
+                 .interrupt(session.inbox.session_id(), AgentId::new(agent_id))
+@@ -3678,8 +3714,12 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             raw(&interrupted)
+         }),
+         #[cfg(not(nanocode_gates_only))]
+-        Cold::Close { agent_id } => pending_raw(async move {
++        Cold::Close {
++            agent_id,
++            session_id,
++        } => pending_raw(async move {
+             let session = ready()?;
++            same_child(&session, agent_id, session_id.as_deref()).await?;
+             let closed = session
+                 .subagents()?
+                 .close(session.inbox.session_id(), AgentId::new(agent_id))
+@@ -3688,14 +3728,25 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             raw(&closed)
+         }),
+         #[cfg(not(nanocode_gates_only))]
+-        Cold::SideQuestion { agent_id, question } => pending_value(async move {
++        Cold::SideQuestion {
++            agent_id,
++            question,
++            session_id,
++        } => pending_value(async move {
+             let session = ready()?;
+             let answer = match agent_id {
+-                Some(agent_id) => session
+-                    .subagents()?
+-                    .side_question(session.inbox.session_id(), AgentId::new(agent_id), question)
+-                    .await
+-                    .map_err(text)?,
++                Some(agent_id) => {
++                    same_child(&session, agent_id, session_id.as_deref()).await?;
++                    session
++                        .subagents()?
++                        .side_question(
++                            session.inbox.session_id(),
++                            AgentId::new(agent_id),
++                            question,
++                        )
++                        .await
++                        .map_err(text)?
++                }
+                 None => session
+                     .inbox
+                     .agent()
+diff --git a/src/wasm/host_cells.rs b/src/wasm/host_cells.rs
+index 2daff0b80bebf09207dcc962f660f73a141f16a2..5589b21b9b823fc558f835e8d9d74854b897a362 100644
+--- a/src/wasm/host_cells.rs
++++ b/src/wasm/host_cells.rs
+@@ -557,7 +557,11 @@ async fn dispatch(work: Dispatch) {
+                 base.with_structured_result(value)
+             }
+             JournaledCallState::Running => {
+-                let context = work.context.as_context();
++                let context = work
++                    .context
++                    .as_context()
++                    .with_call_id(&call_id)
++                    .with_deferred_output();
+                 let recovered = match work.host {
+                     true => None,
+                     false => {
+@@ -643,10 +647,22 @@ async fn execute_and_journal(work: &Dispatch, call_id: &str) -> ToolOutput {
+         }
+     }
+ 
+-    let context = work.context.as_context();
++    let context = work
++        .context
++        .as_context()
++        .with_call_id(call_id)
++        .with_deferred_output();
+     let output = match work.host {
+-        true => work.tools.host(&work.name, work.input.clone(), context).await,
+-        false => work.tools.nested(&work.name, work.input.clone(), context).await,
++        true => {
++            work.tools
++                .host(&work.name, work.input.clone(), context)
++                .await
++        }
++        false => {
++            work.tools
++                .nested(&work.name, work.input.clone(), context)
++                .await
++        }
+     };
+ 
+     if let Some(tracker) = &work.journal {
+@@ -950,7 +966,8 @@ impl CodeModeHost for HostCells {
+                 .load_unfinished(&context.session_id, &context.call_id)
+                 .await?
+                 .map(|(cell_id, _, calls)| (cell_id, calls));
+-            self.run_cell(source, context, tools, observer, replay).await
++            self.run_cell(source, context, tools, observer, replay)
++                .await
+         })
+     }
+ 
+@@ -1000,7 +1017,9 @@ impl CodeModeHost for HostCells {
+                     live.get_mut(&cell)
+                         .map(|entry| (entry.origin.clone(), entry.receiver.take()))
+                 })
+-                .ok_or_else(|| CodeModeHostError::new(format!("exec cell {cell} is not running")))?;
++                .ok_or_else(|| {
++                    CodeModeHostError::new(format!("exec cell {cell} is not running"))
++                })?;
+             let receiver = receiver.ok_or_else(|| {
+                 CodeModeHostError::new(format!("another wait already reads exec cell {cell}"))
+             })?;
+diff --git a/test/subagent-identity.test.ts b/test/subagent-identity.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad5b19cfb04afd7b6c3a1adf317542bacd1c031c
+--- /dev/null
++++ b/test/subagent-identity.test.ts
+@@ -0,0 +1,84 @@
++import * as assert from 'node:assert/strict'
++import { afterEach, test } from 'node:test'
++import * as Subagents from '../src/client/Subagents.ts'
++import * as Transport from '../src/cloudflare/Transport.ts'
++
++const real = globalThis.fetch
++
++afterEach(() => {
++  globalThis.fetch = real
++})
++
++function client() {
++  const calls: { path: string; body: unknown }[] = []
++  globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
++    const url = new URL(String(input))
++    calls.push({
++      path: url.pathname,
++      body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body,
++    })
++    if (url.pathname.endsWith('/close') || url.pathname.endsWith('/interrupt'))
++      return Response.json({ agents: [] })
++    if (url.pathname.endsWith('/side_question')) return Response.json({ text: 'ok', usage: null })
++    return Response.json({ disposition: 'queued' })
++  }) as typeof fetch
++  const session = Transport.create({
++    model: () => ({ model: 'model', provider: 'claude' }),
++    url: 'http://nanocode.test/',
++  })
++  session.restore({ id: 'root' })
++  return { calls, session }
++}
++
++test('controls name the child session beside its agent ID', async () => {
++  const { calls, session } = client()
++  const session_id = '019b-child'
++  await session.subagents.sideQuestion(1, { question: 'status?', session_id })
++  await session.subagents.sendUserMessage(1, { message: 'stop', session_id })
++  await session.subagents.interrupt(1, { session_id })
++  await session.subagents.close(1, { session_id })
++  assert.deepEqual(calls, [
++    {
++      path: '/sessions/root/subagents/1/side_question',
++      body: { question: 'status?', session_id },
++    },
++    { path: '/sessions/root/subagents/1/messages', body: { message: 'stop', session_id } },
++    { path: '/sessions/root/subagents/1/interrupt', body: { session_id } },
++    { path: '/sessions/root/subagents/1/close', body: { session_id } },
++  ])
++})
++
++test('controls without a session send what older runners accept', async () => {
++  const { calls, session } = client()
++  await session.subagents.sideQuestion(2, { question: 'status?' })
++  await session.subagents.interrupt(2)
++  await session.subagents.close(2)
++  assert.deepEqual(calls, [
++    { path: '/sessions/root/subagents/2/side_question', body: { question: 'status?' } },
++    { path: '/sessions/root/subagents/2/interrupt', body: undefined },
++    { path: '/sessions/root/subagents/2/close', body: undefined },
++  ])
++})
++
++test('the logged directory keeps each child session when an agent ID is reused', () => {
++  const added = (id: number, session_id: string) => ({
++    type: 'added',
++    agent: { id, parent: null, role: 'worker', session_id, task: 'task' },
++  })
++  const first = Subagents.entries([added(1, 'first')])
++  const second = Subagents.entries([
++    added(1, 'first'),
++    { type: 'status', id: 1, status: { state: 'closed' } },
++    added(1, 'second'),
++  ])
++  assert.equal(second[0]?.status.state, 'running')
++  assert.equal(first[0]?.session_id, 'first')
++  assert.equal(second.length, 1)
++  assert.equal(second[0]?.session_id, 'second')
++})
++
++test('the logged directory leaves session_id out for entries logged without one', () => {
++  const [entry] = Subagents.entries([{ type: 'added', agent: { id: 3, parent: null } }])
++  assert.equal(entry?.agent_id, 3)
++  assert.equal('session_id' in entry!, false)
++})

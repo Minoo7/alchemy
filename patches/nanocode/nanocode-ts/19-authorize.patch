@@ -1,0 +1,587 @@
+diff --git a/src/AgentRuntime.ts b/src/AgentRuntime.ts
+index 05dafe63a17f6ab629c5d51f9697cdfb0caba3a4..43b831cf5434b5f0f4178876a5c03df2c5131536 100644
+--- a/src/AgentRuntime.ts
++++ b/src/AgentRuntime.ts
+@@ -1,5 +1,6 @@
+ import * as Contracts from './Contracts.ts'
+ import * as Mcp from './Mcp.ts'
++import * as Authorize from './internal/Authorize.ts'
+ import * as InstructionsCache from './internal/InstructionsCache.ts'
+ import * as Remote from './Remote.ts'
+ import * as Published from './internal/Published.ts'
+@@ -2376,6 +2377,19 @@ async function create(
+         (state.stopped || (request.op !== 'tool_call' && request.op !== 'tool_recover'))
+       )
+         return null
++      const authorization = state.options.authorize && Authorize.request(request)
++      if (authorization) {
++        const controller = new AbortController()
++        internal.onCancel(id, () => controller.abort())
++        const reason = await Authorize.check(
++          state.options.authorize!,
++          authorization,
++          controller.signal,
++        )
++        if (reason !== undefined) throw Authorize.denied(reason)
++        // An approval can outlast its call: never run an effect cancelled meanwhile.
++        if (!internal.live(id) && (state.stopped || request.op !== 'tool_call')) return null
++      }
+       if (request.op.startsWith('remote_')) {
+         if (!state.options.remote) throw new Error('remote executor is not configured')
+         internal.onCancel(id, () => state.options.remote!.cancel(id))
+@@ -4059,7 +4073,11 @@ async function create(
+       state.options = {
+         ...options,
+         ...journaled,
+-        dispatch: Mcp.defer(dispatch, config.mcp_servers, options.mcp),
++        dispatch: Authorize.mcp(
++          Mcp.defer(dispatch, config.mcp_servers, options.mcp),
++          config.mcp_servers,
++          options.authorize,
++        ),
+         published: state.options.published,
+         live: state.options.live,
+         wake: state.options.wake,
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index 966635ef91de6e61685bfbb0ed7188d5a9c40afd..b393360688231caa0679fd6e4c2535d494adf6f7 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -274,6 +274,31 @@ export type ToolCallContext = {
+   subagent: Subagent | null
+ }
+ 
++/**
++ * One effect the runtime asks the host to allow before it runs it: a built-in
++ * workspace read, write or removal, a shell command, a host tool or an MCP
++ * `tools/call`. Subagent and code-mode calls arrive here too. Inputs carry no
++ * credentials: MCP headers and bearer tokens stay out.
++ */
++export type ToolAuthorization =
++  | { kind: 'read'; path: string; cwd: string | null }
++  | { kind: 'write'; path: string; cwd: string | null; preview: string | null; bytes: number }
++  | { kind: 'remove'; path: string }
++  | { kind: 'shell'; command: string; cwd: string | null }
++  | { kind: 'tool'; name: string; input: unknown; context: ToolCallContext }
++  | {
++      kind: 'mcp'
++      server: string
++      name: string
++      input: unknown
++      call_id: string | null
++      /** The runtime is resending a call it already sent once. */
++      resume: boolean
++    }
++
++/** A denial reaches the model as the tool's error, never as its output. */
++export type ToolDecision = { allow: true } | { allow: false; reason: string }
++
+ /** An external tool call a host journaled before running it. */
+ export type JournaledCall = {
+   name: string
+@@ -812,6 +837,11 @@ export type RuntimeOptions = {
+     /** Journal calls to tools whose `effect` is `external`. Needs `recover`. */
+     journal?: ToolJournal
+   }
++  /**
++   * Called before every effect `ToolAuthorization` lists. Unset, everything runs
++   * as before. A rejection or a malformed answer denies the call.
++   */
++  authorize?(request: ToolAuthorization, signal: AbortSignal): Promise<ToolDecision>
+   workspace?: WorkspaceHost
+   fetch?(input: string, init: RequestInit, subagent: Subagent | null): Promise<Response>
+   cells?: {
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index e3d5be90ece6912afeda8c4cc0314e3652ab07e4..ba8273d3af7556c1c665ca41be8d91b7b0615505 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -200,6 +200,12 @@ export type HostToolCall = {
+   name: string
+ }
+ 
++export type ToolAuthorizationCall = {
++  authority: SessionAuthority
++  grant?: unknown
++  request: Contracts.ToolAuthorization
++}
++
+ export type Principal = {
+   account: string
+   expires_at?: number | null
+@@ -3835,6 +3841,15 @@ export declare namespace create {
+   type Options<E extends Env> = {
+     active?(account: string, grant: unknown, env: E): Promise<boolean> | boolean
+     activeCacheMs?: number
++    /**
++     * Asked before every workspace read or write, shell command, host tool and
++     * MCP `tools/call`, subagents' included. Unset, every call runs. A rejection denies.
++     */
++    authorize?(
++      call: ToolAuthorizationCall,
++      env: E,
++      signal: AbortSignal,
++    ): Promise<Contracts.ToolDecision>
+     authenticate(
+       request: Request,
+       env: E,
+diff --git a/src/cloudflare/internal/SessionOptions.ts b/src/cloudflare/internal/SessionOptions.ts
+index 438d3e45b724b8815805d29cc1d00581adbb218c..a057aacffdcbd1e256cc5eba30259026b8caa86d 100644
+--- a/src/cloudflare/internal/SessionOptions.ts
++++ b/src/cloudflare/internal/SessionOptions.ts
+@@ -417,6 +417,29 @@ export function runtime<E extends App.Env>(
+       : {}),
+     fetch: (input, init, subagent) =>
+       subagent ? options.fetch.guarded(subagent)(input, init) : options.fetch.cell(input, init),
++    ...(app.authorize
++      ? {
++          authorize: async (request: Contracts.ToolAuthorization, signal: AbortSignal) => {
++            if (host.blocked()) throw new Error('request authority stopped')
++            const combined = combineSignals(signal, host.signal?.())
++            const decision = await app.authorize!(
++              {
++                authority: {
++                  account_id: authority.account_id,
++                  session_id: authority.session_id,
++                  session_name: authority.session_name,
++                },
++                grant: host.grant(),
++                request,
++              },
++              env,
++              combined,
++            )
++            if (combined.aborted || host.blocked()) throw new Error('request authority stopped')
++            return decision
++          },
++        }
++      : {}),
+     ...(app.remoteSubagents && !child
+       ? {
+           children: {
+diff --git a/src/internal/Authorize.ts b/src/internal/Authorize.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..afb13ad641f592ff6aafeb8e8ec82c5121fe1298
+--- /dev/null
++++ b/src/internal/Authorize.ts
+@@ -0,0 +1,155 @@
++import type * as Contracts from '../Contracts.ts'
++
++type Authorize = NonNullable<Contracts.RuntimeOptions['authorize']>
++
++type Request = {
++  provider: unknown
++  endpoint: string
++  method: string
++  body: Uint8Array | ReadableStream<Uint8Array>
++}
++
++type Send<R extends Request, A extends unknown[]> = (
++  request: R,
++  signal: AbortSignal,
++  ...rest: A
++) => Promise<Response>
++
++type Call = {
++  jsonrpc?: string
++  id?: unknown
++  method?: unknown
++  params?: { name?: unknown; arguments?: unknown; _meta?: Record<string, unknown> }
++}
++
++const previewChars = 4096
++
++const encoder = new TextEncoder()
++
++function preview(contents: unknown): { preview: string | null; bytes: number } {
++  if (typeof contents === 'string')
++    return { preview: contents.slice(0, previewChars), bytes: encoder.encode(contents).byteLength }
++  if (!(contents instanceof Uint8Array)) return { preview: null, bytes: 0 }
++  try {
++    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(
++      contents.subarray(0, previewChars * 4),
++      { stream: true },
++    )
++    return { preview: text.slice(0, previewChars), bytes: contents.byteLength }
++  } catch {
++    return { preview: null, bytes: contents.byteLength }
++  }
++}
++
++/**
++ * The authorization an `execute` op needs before it runs, or `undefined` for
++ * ops with no tool effect. `tool_recover` reads a receipt and `child_tool`
++ * runs again as the parent's `tool_call`, so neither asks.
++ */
++export function request(op: any): Contracts.ToolAuthorization | undefined {
++  switch (op.op) {
++    case 'file_exists':
++    case 'file_read':
++    case 'pdf_read':
++      return { kind: 'read', path: op.path, cwd: null }
++    case 'cell_read':
++      return { kind: 'read', path: op.path, cwd: op.cwd ?? null }
++    case 'file_write':
++      return { kind: 'write', path: op.path, cwd: null, ...preview(op.contents) }
++    case 'cell_write':
++      return { kind: 'write', path: op.path, cwd: op.cwd ?? null, ...preview(op.body) }
++    case 'file_remove':
++      return { kind: 'remove', path: op.path }
++    case 'shell_run':
++      return { kind: 'shell', command: op.command, cwd: op.cwd ?? null }
++    case 'cell_wasm':
++      return { kind: 'shell', command: 'wasm', cwd: op.request?.cwd ?? null }
++    case 'tool_call':
++      return { kind: 'tool', name: op.name, input: op.input, context: op.context }
++    default:
++      return undefined
++  }
++}
++
++/** The denial reason, or `undefined` when allowed. Errors and bad answers deny. */
++export async function check(
++  authorize: Authorize,
++  request: Contracts.ToolAuthorization,
++  signal: AbortSignal,
++): Promise<string | undefined> {
++  let decision: unknown
++  try {
++    decision = await authorize(request, signal)
++  } catch {
++    return 'authorization failed'
++  }
++  if (signal.aborted) return 'cancelled'
++  const answer = decision as Partial<{ allow: unknown; reason: unknown }> | null | undefined
++  if (answer?.allow === true) return undefined
++  return answer?.allow === false && typeof answer.reason === 'string' && answer.reason.trim()
++    ? answer.reason
++    : 'not authorized'
++}
++
++export function denied(reason: string): Error {
++  return new Error(`Permission denied: ${reason}`)
++}
++
++function key(endpoint: string) {
++  const url = new URL(endpoint)
++  return url.origin + url.pathname
++}
++
++function refuse(id: unknown, reason: string) {
++  return Response.json({
++    jsonrpc: '2.0',
++    id: id ?? null,
++    result: { isError: true, content: [{ type: 'text', text: denied(reason).message }] },
++  })
++}
++
++/** Ask `authorize` before any MCP `tools/call` reaches a configured server. */
++export function mcp<R extends Request, A extends unknown[]>(
++  send: Send<R, A>,
++  servers: readonly Contracts.McpServer[] | undefined,
++  authorize: Authorize | undefined,
++): Send<R, A> {
++  if (!authorize || !servers?.length) return send
++  const names = new Map(servers.map((server) => [key(server.url), server.name]))
++  return async (request, signal, ...rest) => {
++    const server =
++      request.provider == null && request.method === 'POST' && URL.canParse(request.endpoint)
++        ? names.get(key(request.endpoint))
++        : undefined
++    if (server === undefined) return send(request, signal, ...rest)
++    if (!(request.body instanceof Uint8Array))
++      throw new Error('an MCP request body must arrive whole to be authorized')
++    let parsed: Call | Call[]
++    try {
++      parsed = JSON.parse(new TextDecoder().decode(request.body))
++    } catch {
++      return refuse(null, 'invalid MCP request')
++    }
++    if (Array.isArray(parsed)) {
++      return parsed.some((call) => call?.method === 'tools/call')
++        ? refuse(null, 'a batched tools/call cannot be authorized')
++        : send(request, signal, ...rest)
++    }
++    if (parsed?.method !== 'tools/call') return send(request, signal, ...rest)
++    const meta = parsed.params?._meta
++    const turn = meta?.['x-codex-turn-metadata'] as { call_id?: unknown } | undefined
++    const reason = await check(
++      authorize,
++      {
++        kind: 'mcp',
++        server,
++        name: typeof parsed.params?.name === 'string' ? parsed.params.name : '',
++        input: parsed.params?.arguments ?? {},
++        call_id: typeof turn?.call_id === 'string' ? turn.call_id : null,
++        resume: meta?.['io.nanocode/resume'] === true,
++      },
++      signal,
++    )
++    return reason === undefined ? send(request, signal, ...rest) : refuse(parsed.id, reason)
++  }
++}
+diff --git a/test/tool-authorization.test.ts b/test/tool-authorization.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e621d1ade1273393a5ef79ae757a859635e4f96d
+--- /dev/null
++++ b/test/tool-authorization.test.ts
+@@ -0,0 +1,261 @@
++import * as Assert from 'node:assert/strict'
++import { describe, test } from 'node:test'
++import type * as Contracts from '../src/Contracts.ts'
++import * as Authorize from '../src/internal/Authorize.ts'
++import * as SessionOptions from '../src/cloudflare/internal/SessionOptions.ts'
++
++const server = { name: 'executor', url: 'https://mcp.example/mcp', bearer_token: 'secret-token' }
++const encoder = new TextEncoder()
++
++function rpc(method: string, params: Record<string, unknown> = {}) {
++  const body = encoder.encode(JSON.stringify({ jsonrpc: '2.0', id: 7, method, params }))
++  return {
++    body,
++    endpoint: server.url,
++    headers: [['authorization', 'Bearer secret-token']] as [string, string][],
++    length: body.byteLength,
++    method: 'POST',
++    provider: null,
++    origin: null,
++    subagent: null,
++  }
++}
++
++function recorder(answer: (request: Contracts.ToolAuthorization) => unknown) {
++  const asked: Contracts.ToolAuthorization[] = []
++  const authorize = async (request: Contracts.ToolAuthorization) => {
++    asked.push(request)
++    return answer(request) as Contracts.ToolDecision
++  }
++  return { asked, authorize }
++}
++
++function upstream() {
++  const sent: unknown[] = []
++  const send = async (request: unknown) => {
++    sent.push(request)
++    return Response.json({ jsonrpc: '2.0', id: 7, result: { content: [] } })
++  }
++  return { send, sent }
++}
++
++const signal = new AbortController().signal
++
++describe('MCP tools/call authorization', () => {
++  test('without an authorizer the dispatch is unchanged', () => {
++    const { send } = upstream()
++    Assert.equal(Authorize.mcp(send, [server], undefined), send)
++  })
++
++  test('a denied call never reaches the server and returns a tool error', async () => {
++    const { asked, authorize } = recorder(() => ({ allow: false, reason: 'needs approval' }))
++    const { send, sent } = upstream()
++    const guarded = Authorize.mcp(send, [server], authorize)
++    const response = await guarded(
++      rpc('tools/call', {
++        name: 'run',
++        arguments: { code: 'x' },
++        _meta: { 'x-codex-turn-metadata': { call_id: 'call-1' }, 'io.nanocode/resume': true },
++      }),
++      signal,
++    )
++    Assert.equal(sent.length, 0)
++    Assert.deepEqual(asked, [
++      {
++        kind: 'mcp',
++        server: 'executor',
++        name: 'run',
++        input: { code: 'x' },
++        call_id: 'call-1',
++        resume: true,
++      },
++    ])
++    Assert.ok(!JSON.stringify(asked).includes('secret-token'))
++    Assert.deepEqual(await response.json(), {
++      jsonrpc: '2.0',
++      id: 7,
++      result: {
++        isError: true,
++        content: [{ type: 'text', text: 'Permission denied: needs approval' }],
++      },
++    })
++  })
++
++  test('an allowed call is sent once', async () => {
++    const { authorize } = recorder(() => ({ allow: true }))
++    const { send, sent } = upstream()
++    const response = await Authorize.mcp(send, [server], authorize)(
++      rpc('tools/call', { name: 'run' }),
++      signal,
++    )
++    Assert.equal(sent.length, 1)
++    Assert.equal(response.status, 200)
++  })
++
++  test('a failing or malformed authorizer denies', async () => {
++    for (const answer of [
++      () => {
++        throw new Error('binding down: secret-token')
++      },
++      () => undefined,
++      () => ({ allow: 'yes' }),
++    ]) {
++      const { authorize } = recorder(answer)
++      const { send, sent } = upstream()
++      const response = await Authorize.mcp(send, [server], authorize)(
++        rpc('tools/call', { name: 'run' }),
++        signal,
++      )
++      const text = JSON.stringify(await response.json())
++      Assert.equal(sent.length, 0)
++      Assert.match(text, /Permission denied/)
++      Assert.ok(!text.includes('secret-token'))
++    }
++  })
++
++  test('listing, initialize and model requests pass without asking', async () => {
++    const { asked, authorize } = recorder(() => ({ allow: false, reason: 'no' }))
++    const { send, sent } = upstream()
++    const guarded = Authorize.mcp(send, [server], authorize)
++    await guarded(rpc('initialize'), signal)
++    await guarded(rpc('tools/list'), signal)
++    await guarded({ ...rpc('tools/call', { name: 'run' }), provider: 'claude' }, signal)
++    await guarded(
++      { ...rpc('tools/call', { name: 'run' }), endpoint: 'https://other.example/mcp' },
++      signal,
++    )
++    Assert.equal(asked.length, 0)
++    Assert.equal(sent.length, 4)
++  })
++
++  test('a batch carrying tools/call is refused', async () => {
++    const { authorize } = recorder(() => ({ allow: true }))
++    const { send, sent } = upstream()
++    const body = encoder.encode(
++      JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'run' } }]),
++    )
++    const response = await Authorize.mcp(send, [server], authorize)(
++      { ...rpc('tools/call'), body, length: body.byteLength },
++      signal,
++    )
++    Assert.equal(sent.length, 0)
++    Assert.match(JSON.stringify(await response.json()), /Permission denied/)
++  })
++})
++
++describe('built-in effects the runtime asks about', () => {
++  const context = {
++    session_id: 's',
++    call_id: 'c',
++    turn_id: null,
++    model: 'm',
++    instruction_revision: null,
++    origin: null,
++    subagent: { id: 'child', name: 'reviewer' },
++  } as unknown as Contracts.ToolCallContext
++
++  test('workspace reads, writes, removals, commands and host tools each ask once', () => {
++    Assert.deepEqual(Authorize.request({ op: 'file_exists', path: 'a.txt' }), {
++      kind: 'read', path: 'a.txt', cwd: null,
++    })
++    const binary = new Uint8Array([0xff, 0xfe, 0x00])
++    Assert.deepEqual(
++      [
++        { op: 'file_read', path: 'a.txt' },
++        { op: 'cell_read', path: 'b.txt', cwd: '/w' },
++        { op: 'pdf_read', path: 'c.pdf' },
++        { op: 'file_write', path: 'a.txt', contents: 'héllo' },
++        { op: 'cell_write', path: 'b.bin', cwd: '/w', body: binary },
++        { op: 'file_remove', path: 'a.txt' },
++        { op: 'shell_run', command: 'ls', cwd: '/w' },
++        { op: 'cell_wasm', request: { cwd: '/w' } },
++        { op: 'tool_call', name: 'write_case_file', input: { path: 'x' }, context },
++      ].map(Authorize.request),
++      [
++        { kind: 'read', path: 'a.txt', cwd: null },
++        { kind: 'read', path: 'b.txt', cwd: '/w' },
++        { kind: 'read', path: 'c.pdf', cwd: null },
++        { kind: 'write', path: 'a.txt', cwd: null, preview: 'héllo', bytes: 6 },
++        { kind: 'write', path: 'b.bin', cwd: '/w', preview: null, bytes: 3 },
++        { kind: 'remove', path: 'a.txt' },
++        { kind: 'shell', command: 'ls', cwd: '/w' },
++        { kind: 'shell', command: 'wasm', cwd: '/w' },
++        { kind: 'tool', name: 'write_case_file', input: { path: 'x' }, context },
++      ],
++    )
++  })
++
++  test('recovery, a child forwarding to its parent, and non-tool ops never ask', () => {
++    const ops = ['tool_recover', 'child_tool', 'http_start', 'sleep', 'remote_send']
++    for (const op of ops) Assert.equal(Authorize.request({ op }), undefined)
++  })
++
++  test('a long write previews only its head and reports its full size', () => {
++    const contents = 'x'.repeat(10_000)
++    const request = Authorize.request({ op: 'file_write', path: 'big', contents })
++    Assert.equal(request?.kind === 'write' && request.preview?.length, 4096)
++    Assert.equal(request?.kind === 'write' && request.bytes, 10_000)
++  })
++})
++
++describe('Cloudflare App authorize option', () => {
++  function options(
++    authorize?: (...args: unknown[]) => Promise<Contracts.ToolDecision>,
++    blocked = false,
++  ) {
++    const controller = new AbortController()
++    return {
++      controller,
++      runtime: SessionOptions.runtime({} as never, {
++        app: { ...(authorize ? { authorize } : {}), cells: () => undefined } as never,
++        authority: { account_id: 'acct', session_id: 'sid', session_name: 'scope.thread' },
++        child: undefined,
++        codexEndpoint: '',
++        env: { ENV: true } as never,
++        fetch: { cell: fetch, guarded: () => fetch },
++        host: {
++          blocked: () => blocked,
++          grant: () => 'grant-1',
++          signal: () => controller.signal,
++        } as never,
++        mcp: { fetch: () => fetch, servers: [], session: fetch, store: undefined },
++        outbound: { cancel() {}, connecting: undefined, failed: () => false },
++        shell: undefined,
++        valueLimit: 0,
++      }),
++    }
++  }
++
++  test('unset, the runtime gets no authorizer', () => {
++    Assert.equal(options().runtime.authorize, undefined)
++  })
++
++  test('set, each request carries the session authority, grant and env', async () => {
++    const calls: unknown[][] = []
++    const { runtime } = options(async (...args) => {
++      calls.push(args)
++      return { allow: true }
++    })
++    const request: Contracts.ToolAuthorization = { kind: 'shell', command: 'ls', cwd: null }
++    Assert.deepEqual(await runtime.authorize!(request, signal), { allow: true })
++    Assert.deepEqual(calls[0]!.slice(0, 2), [
++      {
++        authority: { account_id: 'acct', session_id: 'sid', session_name: 'scope.thread' },
++        grant: 'grant-1',
++        request,
++      },
++      { ENV: true },
++    ])
++  })
++
++  test('a stopped request authority denies before asking', async () => {
++    const calls: unknown[] = []
++    const { runtime } = options(async () => {
++      calls.push(1)
++      return { allow: true }
++    }, true)
++    const reason = await Authorize.check(runtime.authorize!, { kind: 'remove', path: 'a' }, signal)
++    Assert.equal(reason, 'authorization failed')
++    Assert.equal(calls.length, 0)
++  })
++})

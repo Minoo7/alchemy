@@ -1,0 +1,260 @@
+diff --git a/crates/backends/claude/src/agent.rs b/crates/backends/claude/src/agent.rs
+index cbcb9f9c624bb8d56b72b345b14401b83337f91f..76a15da873caa2f2b374d84f183c8bc18aed9781 100644
+--- a/crates/backends/claude/src/agent.rs
++++ b/crates/backends/claude/src/agent.rs
+@@ -4250,7 +4250,7 @@ struct State {
+ 
+     conversation_id: String,
+     client: ClaudeClient,
+-    model: String,
++    model: Atom<String>,
+     max_tokens: Option<u32>,
+     effort: Atom<Option<crate::Effort>>,
+     automatic_cache: bool,
+@@ -4286,8 +4286,9 @@ struct State {
+     system_resolver: Option<WorkspaceResolver>,
+     host_context: Option<Arc<str>>,
+     system: String,
+-    system_blocks: Option<Arc<Vec<Value>>>,
+-    system_value: std::sync::OnceLock<Option<Arc<Value>>>,
++    system_blocks: Atom<Option<Arc<Vec<Value>>>>,
++    default_system: bool,
++    system_value: Atom<Option<Option<Arc<Value>>>>,
+     tools: Vec<ToolDefinition>,
+     dynamic_tools: Vec<DynamicToolsFactory>,
+     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+@@ -5072,6 +5073,7 @@ const CLAUDE_CAPABILITIES: Capabilities = {
+     capabilities.identified_steering = true;
+     capabilities.developer_messages = true;
+     capabilities.compaction = true;
++    capabilities.model = Mutability::BetweenTurns;
+     capabilities.thinking = Mutability::Anytime;
+     capabilities.service_tier = Mutability::Anytime;
+     capabilities
+@@ -6027,7 +6029,8 @@ impl State {
+             sections.push(context.fresh.as_deref().unwrap_or_default());
+         }
+         let kept = self.kept_prefix.get();
+-        if let (Some(kept), Some(blocks)) = (kept.as_ref(), &self.system_blocks)
++        let system_blocks = self.system_blocks.get();
++        if let (Some(kept), Some(blocks)) = (kept.as_ref(), Option::as_ref(&*system_blocks))
+             && let Some(Value::Array(sent)) = kept.system.as_deref()
+         {
+             sections.extend(
+@@ -6181,31 +6184,35 @@ impl State {
+     fn current_system(&self) -> Option<Arc<Value>> {
+         static LAST: std::sync::LazyLock<Atom<Option<Arc<Value>>>> =
+             std::sync::LazyLock::new(Atom::default);
+-        self.system_value
+-            .get_or_init(|| {
+-                self.system_context();
+-                if let Some(system) = self
+-                    .kept_prefix
+-                    .read(|kept| kept.as_ref().and_then(|kept| kept.system.clone()))
+-                {
+-                    return Some(system);
+-                }
+-                let system = self.build_system()?;
+-                if let Some(last) = LAST.read(Clone::clone).filter(|last| **last == system) {
+-                    return Some(last);
+-                }
+-                let system = Arc::new(system);
+-                LAST.update(|last| *last = Some(Arc::clone(&system)));
+-                Some(system)
+-            })
+-            .clone()
++        if let Some(system) = Option::clone(&self.system_value.get()) {
++            return system;
++        }
++        let system = (|| {
++            self.system_context();
++            if let Some(system) = self
++                .kept_prefix
++                .read(|kept| kept.as_ref().and_then(|kept| kept.system.clone()))
++            {
++                return Some(system);
++            }
++            let system = self.build_system()?;
++            if let Some(last) = LAST.read(Clone::clone).filter(|last| **last == system) {
++                return Some(last);
++            }
++            let system = Arc::new(system);
++            LAST.update(|last| *last = Some(Arc::clone(&system)));
++            Some(system)
++        })();
++        self.system_value.set(Some(system.clone()));
++        system
+     }
+     fn build_system(&self) -> Option<Value> {
+         let (environment, instructions) = self.system_context();
+         self.build_system_from(environment, instructions)
+     }
+     fn build_system_from(&self, environment: &str, instructions: Option<&str>) -> Option<Value> {
+-        if let Some(blocks) = &self.system_blocks
++        let system_blocks = self.system_blocks.get();
++        if let Some(blocks) = Option::as_ref(&*system_blocks)
+             && self.system_resolver.is_none()
+         {
+             let mut blocks = Vec::clone(blocks);
+@@ -6351,7 +6358,25 @@ impl State {
+         let _ = events.publish_next(kind, payload);
+     }
+     fn model(&self) -> String {
+-        self.model.clone()
++        String::clone(&self.model.get())
++    }
++    fn switch_model(&self, model: String) {
++        if self.default_system {
++            let blocks = crate::instructions::default_system_blocks(
++                self.code_only,
++                &model,
++                self.codesign,
++                self.upstream_context,
++                self.headless,
++            );
++            if Option::as_ref(&*self.system_blocks.get()) != Some(&blocks) {
++                self.system_blocks.set(Some(blocks));
++                self.kept_prefix.set(None);
++                self.sent_prefix.update(SentPrefix::clear);
++                self.system_value.set(None);
++            }
++        }
++        self.model.set(model);
+     }
+     fn finish_checks(&self) -> nanocode_tool_host::deadline::FinishChecks {
+         nanocode_tool_host::deadline::FinishChecks {
+@@ -6511,12 +6536,13 @@ impl State {
+     }
+     fn emit_run_started(&self, request: &BackendPrompt) -> (&'static str, String) {
+         let (reasoning_mode, effort) = self.run_labels();
++        let model = self.model();
+         self.emit(
+             &request.events,
+             AgentEventKind::RunStarted,
+             event::RunStarted {
+                 mode: "claude",
+-                model: &self.model,
++                model: &model,
+                 reasoning_mode,
+                 effort: &effort,
+                 transport: "messages_sse",
+@@ -6584,7 +6610,7 @@ impl State {
+             kind,
+             event::RunFinished {
+                 status,
+-                model: &self.model,
++                model: &self.model(),
+                 reasoning_mode,
+                 effort,
+                 transport: "messages_sse",
+@@ -8337,12 +8363,24 @@ impl LifecycleBackend for Driver {
+                     if model.family() != HarnessFamily::Claude {
+                         return Err(unsupported("model belongs to another harness family"));
+                     }
+-
+-                    if model.as_str() != state.model {
++                    let next = model.as_str().to_owned();
++                    if next == state.model() {
++                        return Ok(());
++                    }
++                    if state.max_tokens.is_none() && model_max_tokens(&next).is_none() {
++                        return Err(unsupported(
++                            "Unknown Claude model: configure max_tokens explicitly",
++                        ));
++                    }
++                    if state.context_window_tokens > default_context_window_tokens(&next) {
+                         return Err(unsupported(
+-                            "the model is fixed for this thread; start a new thread to use another model",
++                            "the thread's context window is larger than this model's",
+                         ));
+                     }
++                    let capabilities = model.capabilities(ModelTransport::Native);
++                    capabilities.check_thinking(state.selected_thinking(&model))?;
++                    capabilities.check_fast_mode(state.fast_mode.load(Ordering::SeqCst))?;
++                    state.switch_model(next);
+                     Ok(())
+                 })
+                 .await?
+diff --git a/crates/backends/claude/src/agent/assemble.rs b/crates/backends/claude/src/agent/assemble.rs
+index 98c07a9d80472099e3f3723c692a2f327784e50b..c298f98ba6a5ddb6eeab9471e65d66ae4bcd0623 100644
+--- a/crates/backends/claude/src/agent/assemble.rs
++++ b/crates/backends/claude/src/agent/assemble.rs
+@@ -545,6 +545,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
+     let (runtime, events) = BackendRuntime::new(session_id.clone());
+     let runtime = runtime.with_lineage(lineage.clone());
+     let session_events = runtime.events();
++    let default_system = builder.system_blocks.is_none() && builder.system.is_empty();
+     let system_blocks = builder.system_blocks.map(Arc::new).or_else(|| {
+         builder.system.is_empty().then(|| {
+             crate::instructions::default_system_blocks(
+@@ -603,7 +604,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
+                 .bind_subscription_session(&session_id)
+                 .with_prompt_cache_key(cache_key)
+         },
+-        model: builder.claude.model,
++        model: Atom::new(builder.claude.model),
+         max_tokens: builder.max_tokens,
+         effort: Atom::new(builder.effort),
+         automatic_cache: builder.automatic_cache,
+@@ -710,8 +711,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
+         system_resolver: builder.system_resolver,
+         host_context: builder.host_context,
+         system: builder.system,
+-        system_blocks,
+-        system_value: std::sync::OnceLock::new(),
++        system_blocks: Atom::new(system_blocks),
++        default_system,
++        system_value: Atom::new(None),
+         tools: definitions,
+         adapter_cleanup,
+         adapter_shutdown,
+diff --git a/crates/runtime/agent/src/turn_inbox.rs b/crates/runtime/agent/src/turn_inbox.rs
+index 424f00e453e03399546ada0adeeb3f77746eaf05..55cf4d6c07b0fa0ff4100afebf76773a10881ac1 100644
+--- a/crates/runtime/agent/src/turn_inbox.rs
++++ b/crates/runtime/agent/src/turn_inbox.rs
+@@ -1184,7 +1184,7 @@ pub struct TurnInbox<L: ?Sized> {
+     runtime: AgentRuntime,
+     agent: Agent,
+     events: SessionEvents,
+-    model: String,
++    model: Atom<String>,
+     busy: AtomicBool,
+     admissions: Arc<Admissions>,
+ }
+@@ -1225,7 +1225,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
+                 runtime,
+                 agent,
+                 events,
+-                model,
++                model: Atom::new(model),
+                 busy: AtomicBool::new(false),
+                 admissions: Arc::default(),
+             },
+@@ -1249,8 +1249,16 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
+     }
+ 
+     #[must_use]
+-    pub fn model(&self) -> &str {
+-        &self.model
++    pub fn model(&self) -> String {
++        String::clone(&self.model.get())
++    }
++
++    /// Switches the model the next turn runs on, within the session's harness family.
++    pub async fn set_model(&self, model: crate::ModelSelection) -> Result<(), NanocodeError> {
++        let name = model.as_str().to_owned();
++        self.agent.set_harness_model(model).await?;
++        self.model.set(name);
++        Ok(())
+     }
+ 
+     pub async fn deliver_completions(&self) {
+@@ -1866,7 +1874,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
+             DurableOutcome::Completed(message) => {
+                 let mut ok = serde_json::json!({"ok": {
+                     "session_id": self.session_id(),
+-                    "model": self.model,
++                    "model": self.model(),
+                     "message": message,
+                 }});
+                 if let Some(usage) = self.shared.state.read(|state| state.usage.get(id).cloned()) {

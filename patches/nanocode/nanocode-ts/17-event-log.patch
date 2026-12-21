@@ -1,0 +1,371 @@
+diff --git a/src/client/EventLog.ts b/src/client/EventLog.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0150797ff393d0eb8871bd8a5fb48e505eaeee64
+--- /dev/null
++++ b/src/client/EventLog.ts
+@@ -0,0 +1,92 @@
++import * as Contracts from '../Contracts.ts'
++import * as ServerEvents from './ServerEvents.ts'
++
++/** Reads one page of a session's log after a cursor, as `GET /events?after=` returns it. */
++export type Page = (after: number) => Promise<Contracts.LogPage>
++
++/** A session's own events in order, and the cursor to resume from. */
++export type Read = { events: Contracts.LoggedEvent[]; cursor: number }
++
++/** A turn's place in the log. */
++export type Turn = Read & {
++  /** The turn's own events. `events` also holds other requests', such as steers run as turns. */
++  own: Contracts.LoggedEvent[]
++  /** The log holds the turn's `run.started`. */
++  started: boolean
++  /** The log holds the turn's `run.completed` or `run.failed`. */
++  ended: boolean
++}
++
++const agentType = (row: Contracts.LoggedEvent) => {
++  const body = row.event as { source?: string; event?: { type?: unknown } } | null
++  return body?.source === 'agent' ? body.event?.type : undefined
++}
++
++/**
++ * Reads a session's own events after `after`, stopping where its children's
++ * begin. Pages until the log has no more, and fails if a page does not move
++ * the cursor forward.
++ */
++export async function* rows(page: Page, after = 0): AsyncGenerator<Contracts.LoggedEvent> {
++  if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid event cursor')
++  let cursor = after
++  for (;;) {
++    const before = cursor
++    const next = await page(cursor)
++    for (const row of next.events) {
++      if (Contracts.isChildSeq(row.seq)) return
++      if (row.seq <= cursor) continue
++      yield row
++      cursor = row.seq
++    }
++    if (!next.has_more || Contracts.isChildSeq(next.next_cursor)) return
++    cursor = Math.max(cursor, next.next_cursor)
++    if (!Number.isSafeInteger(cursor) || cursor <= before) throw new Error('Nanocode log cursor did not advance')
++  }
++}
++
++/** Collects the session's own rows and the last sequence delivered. */
++export async function read(page: Page, after = 0): Promise<Read> {
++  const events: Contracts.LoggedEvent[] = []
++  for await (const row of rows(page, after)) events.push(row)
++  return { events, cursor: events.at(-1)?.seq ?? after }
++}
++
++/**
++ * Reads one turn from the log. `after` is a cursor taken before the turn
++ * started, such as the previous turn's `cursor`. A runner that lost its warm
++ * state can reuse sequence numbers, so when the turn's start is not after
++ * `after` the log is read again from the beginning, never replaying more
++ * than the session's own events.
++ */
++export async function turn(page: Page, requestId: string, after = 0): Promise<Turn> {
++  const found = await read(page, after)
++  const own = found.events.filter((row) => row.request_id === requestId)
++  const started = own.some((row) => agentType(row) === 'run.started')
++  if (!started && after > 0) return turn(page, requestId, 0)
++  return {
++    ...found,
++    own,
++    started,
++    ended: own.some((row) => {
++      const type = agentType(row)
++      return type === 'run.completed' || type === 'run.failed'
++    }),
++  }
++}
++
++/**
++ * Parses a `live=1` event stream into logged events, ending at an error frame.
++ * The body is cancelled when the caller stops reading.
++ */
++export async function* live(body: ReadableStream<Uint8Array>): AsyncGenerator<Contracts.LoggedEvent> {
++  try {
++    for await (const frame of ServerEvents.parse(body)) {
++      if (frame.event === 'error') return
++      if (!frame.data) continue
++      yield JSON.parse(frame.data) as Contracts.LoggedEvent
++    }
++  } finally {
++    await body.cancel().catch(() => undefined)
++  }
++}
+diff --git a/src/client/index.ts b/src/client/index.ts
+index 1660027be06054a0a4fb185e5233bcdd72dcd536..4fc33f4e0d5961ac021d8d6d83b5f28e857ebb7b 100644
+--- a/src/client/index.ts
++++ b/src/client/index.ts
+@@ -2,6 +2,7 @@ export * as Capabilities from './Capabilities.ts'
+ export * as CodeEdit from './CodeEdit.ts'
+ export * as Config from './Config.ts'
+ export * as Diff from './Diff.ts'
++export * as EventLog from './EventLog.ts'
+ export * as LiveEvent from './LiveEvent.ts'
+ export * as Markdown from './Markdown.ts'
+ export * as Pickers from './Pickers.ts'
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 8ae9c0be496db440f82df547f9f9123054a9e155..a211cddde7ab38e882cd814590f748df2401606e 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -5668,6 +5668,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const maxBytes = Math.min(requestedMaxBytes, eventPageMaxBytes)
+ 
+     const live = url.searchParams.get('live') === '1'
++    // For settlement, read the committed gates even when the live tail is still catching up.
++    const durable = url.searchParams.get('durable') === '1'
++    if (durable && live) return json({ error: 'choose durable or live events' }, 400)
+     const wantsStream = request.headers.get('accept')?.includes('text/event-stream') ?? false
+     if (wantsStream && live) return params.stub.fetch(request)
+ 
+@@ -5701,7 +5704,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       }
+     } else {
+       let warmPage: Contracts.LogPage | undefined
+-      if (!driving.has(key) && held && held.runtime.reusable) {
++      if (!durable && !driving.has(key) && held && held.runtime.reusable) {
+         held.ref.env = env
+         held.ref.stub = stub
+         runConfig = held.metadata.run_config
+@@ -5737,7 +5740,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         page = warmPage
+       } else {
+         const meta = Lease.alive(
+-          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
++          await stub.readOpen(durable ? { scope } : { events: { after, limit, max_bytes: maxBytes }, scope }),
+         )
+         runConfig = meta.metadata.run_config
+         codexCalls = meta.metadata.codex_calls
+@@ -5773,7 +5776,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       if (runConfig && page.events.length > 0) {
+         page = { ...page, events: enrichRunStarted(page.events, runConfig) }
+       }
+-      if (!page.has_more && hasSubagentEvents && stub.readSubagentEvents) {
++      if (!durable && !page.has_more && hasSubagentEvents && stub.readSubagentEvents) {
+         const remaining = limit - page.events.length
+         if (remaining > 0) {
+           const sub = Lease.alive(
+diff --git a/src/internal/Recovery.ts b/src/internal/Recovery.ts
+index 7af976e67e53005070703df5e1ea1aa450f8ada5..07ab75b3a5f7ff3a5c2de4338a16a924c30ded6c 100644
+--- a/src/internal/Recovery.ts
++++ b/src/internal/Recovery.ts
+@@ -1,4 +1,5 @@
+ import * as Contracts from '../Contracts.ts'
++import * as EventLog from '../client/EventLog.ts'
+ 
+ type Tools = NonNullable<Contracts.RuntimeOptions['tools']>
+ type Dispatch = Contracts.RuntimeOptions['dispatch']
+@@ -27,34 +28,27 @@ export async function sessionLog(
+   page: (after: number) => Promise<Contracts.LogPage>,
+ ): Promise<Logged> {
+   const logged: Logged = { calls: [], failed: new Set() }
+-  let cursor = 0
+-  while (true) {
+-    const next = await page(cursor)
+-    for (const { seq, event } of next.events) {
+-      if (Contracts.isChildSeq(seq)) return logged
+-      const envelope = event as {
+-        source?: string
+-        event?: { type?: string; payload?: Record<string, unknown> }
+-      } | null
+-      const agent = envelope?.source === 'agent' ? envelope.event : undefined
+-      if (!agent?.payload) continue
+-      const payload = agent.payload
+-      if (agent.type === 'tool.call')
+-        logged.calls.push({
+-          id: String(payload.call_id),
+-          name: String(payload.tool),
+-          input: payload.arguments,
+-        })
+-      else if (agent.type === 'tool.result') {
+-        const result = payload.result as { success?: boolean } | null
+-        if (result?.success === undefined ? payload.status !== 'completed' : !result.success)
+-          logged.failed.add(String(payload.call_id))
+-      }
++  for await (const { event } of EventLog.rows(page)) {
++    const envelope = event as {
++      source?: string
++      event?: { type?: string; payload?: Record<string, unknown> }
++    } | null
++    const agent = envelope?.source === 'agent' ? envelope.event : undefined
++    if (!agent?.payload) continue
++    const payload = agent.payload
++    if (agent.type === 'tool.call')
++      logged.calls.push({
++        id: String(payload.call_id),
++        name: String(payload.tool),
++        input: payload.arguments,
++      })
++    else if (agent.type === 'tool.result') {
++      const result = payload.result as { success?: boolean } | null
++      if (result?.success === undefined ? payload.status !== 'completed' : !result.success)
++        logged.failed.add(String(payload.call_id))
+     }
+-    if (!next.has_more || Contracts.isChildSeq(next.next_cursor)) return logged
+-    if (next.next_cursor <= cursor) throw new Error('Nanocode log cursor did not advance')
+-    cursor = next.next_cursor
+   }
++  return logged
+ }
+ 
+ const stable = (value: unknown): unknown =>
+diff --git a/test/cloudflare-mcp-warm.test.ts b/test/cloudflare-mcp-warm.test.ts
+index 9dd8217327fc9693c33a211d0cfd504da28cf044..52765761156f03034b07d912118772686945f313 100644
+--- a/test/cloudflare-mcp-warm.test.ts
++++ b/test/cloudflare-mcp-warm.test.ts
+@@ -268,3 +268,33 @@ describe('Cloudflare warm turn reports', () => {
+     }
+   })
+ })
++
++describe('Committed event pages', () => {
++  it('bypasses the warm runtime and the recent tail without driving a turn', async () => {
++    runtimeRegistry.reset()
++    const { app, driven, env, turn } = harness()
++    try {
++      assert.equal((await turn('settle', 'req-1')).status, 202)
++      const warm = latest()
++      let hits = 0
++      runtimeRegistry.faults.onPage = ({ id }) => {
++        assert.notEqual(id, warm.id)
++        hits++
++      }
++      const get = (query: string) => app.fetch(
++        new Request('https://test.local/sessions/settle/events?durable=1' + query),
++        env as unknown as AppTypes.Env,
++      )
++      const response = await get('')
++      assert.equal(response.status, 200)
++      assert.deepEqual(completed(await response.json() as Contracts.LogPage), ['req-1'])
++      assert.equal(hits, 1)
++      assert.equal(warm.disposed, false)
++      assert.equal((await get('&live=1')).status, 400)
++      assert.deepEqual(driven, ['req-1'])
++    } finally {
++      runtimeRegistry.faults.onPage = undefined
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})
+diff --git a/test/event-log.test.ts b/test/event-log.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d1ccf03faf7781b82aa9db79a47fb2a0097fb2b
+--- /dev/null
++++ b/test/event-log.test.ts
+@@ -0,0 +1,112 @@
++import * as Assert from 'node:assert/strict'
++import { describe, test } from 'node:test'
++import * as Contracts from '../src/Contracts.ts'
++import * as EventLog from '../src/client/EventLog.ts'
++
++const row = (seq: number, request_id: string | null, type: string): Contracts.LoggedEvent => ({
++  seq,
++  request_id,
++  created_at: seq,
++  event: { source: 'agent', event: { type, payload: {} } },
++})
++
++// Serves a log the way /events does: pages of `size`, children appended after the parent.
++function server(log: Contracts.LoggedEvent[], size = 2) {
++  const calls: number[] = []
++  const page: EventLog.Page = async (after) => {
++    calls.push(after)
++    const newer = log.filter((r) => r.seq > after)
++    const events = newer.slice(0, size)
++    return {
++      events,
++      has_more: newer.length > size,
++      next_cursor: events.at(-1)?.seq ?? after,
++    }
++  }
++  return { page, calls }
++}
++
++describe('EventLog.read', () => {
++  test('pages a bounded parent log and stops at child events', async () => {
++    const child = Contracts.childSeqBase + 1
++    const { page } = server([row(1, 'a', 'run.started'), row(4, 'a', 'x'), row(9, 'a', 'y'), row(child, 'a', 'z')])
++    const found = await EventLog.read(page)
++    Assert.deepEqual(found.events.map((r) => r.seq), [1, 4, 9])
++    Assert.equal(found.cursor, 9)
++  })
++
++  test('resumes after a cursor without replaying earlier events', async () => {
++    const { page } = server([row(1, 'a', 'x'), row(2, 'a', 'y'), row(3, 'a', 'z')])
++    const found = await EventLog.read(page, 2)
++    Assert.deepEqual(found.events.map((r) => r.seq), [3])
++    Assert.equal((await EventLog.read(page, found.cursor)).events.length, 0)
++  })
++
++  test('fails when the server does not move the cursor', async () => {
++    const stuck: EventLog.Page = async (after) => ({ events: [], has_more: true, next_cursor: after })
++    await Assert.rejects(EventLog.read(stuck, 5), /did not advance/)
++  })
++})
++
++describe('EventLog.turn', () => {
++  test('reconciles the terminal event that lands after an earlier read', async () => {
++    const log = [row(1, 'a', 'run.started'), row(2, 'a', 'run.completed'), row(3, 'b', 'run.started')]
++    const { page } = server(log)
++    const first = await EventLog.turn(page, 'b', 2)
++    Assert.equal(first.started, true)
++    Assert.equal(first.ended, false)
++    log.push(row(4, 'b', 'assistant.message'), row(5, 'b', 'run.completed'))
++    const second = await EventLog.turn(page, 'b', 2)
++    Assert.equal(second.ended, true)
++    Assert.deepEqual(second.own.map((r) => r.seq), [3, 4, 5])
++    Assert.equal(second.cursor, 5)
++  })
++
++  test('reads from the start when a cold runner reused sequence numbers', async () => {
++    // The previous turn ended at 40 on a warm runner; the cold one restarted at 1.
++    const { page, calls } = server([row(1, 'b', 'run.started'), row(2, 'b', 'run.failed')])
++    const found = await EventLog.turn(page, 'b', 40)
++    Assert.equal(calls[0], 40)
++    Assert.equal(found.started, true)
++    Assert.equal(found.ended, true)
++    Assert.deepEqual(found.own.map((r) => r.seq), [1, 2])
++  })
++
++  test('reports a turn missing from the log without looping', async () => {
++    const { page, calls } = server([row(1, 'a', 'run.started')])
++    const found = await EventLog.turn(page, 'b', 1)
++    Assert.equal(found.started, false)
++    Assert.equal(found.ended, false)
++    Assert.deepEqual(calls, [1, 0])
++  })
++
++  test('keeps other requests for steer reconciliation', async () => {
++    const { page } = server([row(1, 'a', 'run.started'), row(2, 's', 'run.started'), row(3, 'a', 'run.completed')])
++    const found = await EventLog.turn(page, 'a')
++    Assert.deepEqual(found.events.map((r) => r.request_id), ['a', 's', 'a'])
++    Assert.deepEqual(found.own.map((r) => r.seq), [1, 3])
++  })
++})
++
++describe('EventLog.live', () => {
++  test('yields logged rows until an error frame and cancels the body', async () => {
++    let cancelled = false
++    const text =
++      'id: 1\ndata: ' + JSON.stringify(row(1, 'a', 'run.started')) + '\n\n' +
++      'id: 2\ndata: ' + JSON.stringify(row(2, 'a', 'x')) + '\n\n' +
++      'event: error\ndata: {}\n\n' +
++      'id: 3\ndata: ' + JSON.stringify(row(3, 'a', 'y')) + '\n\n'
++    const body = new ReadableStream<Uint8Array>({
++      start(controller) {
++        controller.enqueue(new TextEncoder().encode(text))
++      },
++      cancel() {
++        cancelled = true
++      },
++    })
++    const seen: number[] = []
++    for await (const event of EventLog.live(body)) seen.push(event.seq)
++    Assert.deepEqual(seen, [1, 2])
++    Assert.equal(cancelled, true)
++  })
++})

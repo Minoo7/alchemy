@@ -1,0 +1,296 @@
+diff --git a/crates/backends/claude/src/agent/history.rs b/crates/backends/claude/src/agent/history.rs
+index 57898cbc846654ad5743368502d232212838463a..c60c1bb7eec424cce4eaa492d3b24cbedec09867 100644
+--- a/crates/backends/claude/src/agent/history.rs
++++ b/crates/backends/claude/src/agent/history.rs
+@@ -2076,7 +2076,7 @@ impl HistoryMessage {
+                             }
+                         }
+                     }
+-                    if f & IMAGES_MASK == 0 && !json.contains("\"image\"") {
++                    if f & IMAGES_MASK == 0 && !json.contains("\"image\"") && !json.contains("\"document\"") {
+                         self.0.record_images_meta(0);
+                     }
+                     if f & TURN_START_KNOWN == 0
+@@ -3202,7 +3202,7 @@ impl WireMessage for HistoryMessage {
+                     }
+                 }
+             }
+-            if f & IMAGES_MASK == 0 && !json.contains("\"image\"") {
++            if f & IMAGES_MASK == 0 && !json.contains("\"image\"") && !json.contains("\"document\"") {
+                 self.0.record_images_meta(0);
+             }
+             if f & TURN_START_KNOWN == 0
+diff --git a/crates/backends/claude/src/agent/images.rs b/crates/backends/claude/src/agent/images.rs
+index caf69ebffeb8aa61b355114ac83d4855ae8d9722..73b7a116a52f146bae6693ed5042de1ca7540021 100644
+--- a/crates/backends/claude/src/agent/images.rs
++++ b/crates/backends/claude/src/agent/images.rs
+@@ -103,19 +103,19 @@ fn reference(source: &Value) -> String {
+ }
+ 
+ pub(super) fn message_images(message: &crate::Message) -> usize {
+-    image_sources(message).count()
++    media_sources(message).count()
+ }
+ 
+ fn image_total(message: &HistoryMessage) -> usize {
+-    if !message.mentions("image") {
++    if !message.mentions("image") && !message.mentions("document") {
+         return 0;
+     }
+-    image_sources(&message.view()).count()
++    media_sources(&message.view()).count()
+ }
+ 
+ fn image_source_bytes(source: &Value, blob_sizes: Option<&HashMap<String, usize>>) -> usize {
+     match source["type"].as_str() {
+-        Some("base64") => source["data"].as_str().map_or(0, str::len),
++        Some("base64" | "text") => source["data"].as_str().map_or(0, str::len),
+         Some("url") => {
+             let url = source["url"].as_str().unwrap_or_default();
+             if !crate::sim::mutated(crate::sim::Mutation::BlobImageSizeUsesUrlLen)
+@@ -134,8 +134,8 @@ fn message_image_sizes(
+     message: &HistoryMessage,
+     blob_sizes: Option<&HashMap<String, usize>>,
+ ) -> Vec<usize> {
+-    image_sources(&message.view())
+-        .map(|source| image_source_bytes(source, blob_sizes))
++    media_sources(&message.view())
++        .map(|(_, source)| image_source_bytes(source, blob_sizes))
+         .collect()
+ }
+ 
+@@ -188,30 +188,53 @@ pub(super) async fn hydrate_blob_sizes(
+     Ok(())
+ }
+ 
+-fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
++#[derive(Clone, Copy, PartialEq)]
++enum Media {
++    Image,
++    Document,
++}
++
++fn media_kind(block: &Value) -> Option<Media> {
++    match block["type"].as_str()? {
++        "image" => Some(Media::Image),
++        "document" => Some(Media::Document),
++        _ => None,
++    }
++}
++
++fn media_sources(message: &crate::Message) -> impl Iterator<Item = (Media, &Value)> {
+     message.content.iter().flat_map(|block| match block {
+-        ContentBlock::Image { source, .. } => vec![source],
++        ContentBlock::Image { source, .. } => vec![(Media::Image, source)],
++        ContentBlock::Document { source, .. } => vec![(Media::Document, source)],
+         ContentBlock::ToolResult {
+             content: ToolResultContent::Blocks(blocks),
+             ..
+         } => blocks
+             .iter()
+-            .filter(|block| block["type"] == "image")
+-            .map(|block| &block["source"])
++            .filter_map(|block| Some((media_kind(block)?, &block["source"])))
+             .collect(),
+         _ => Vec::new(),
+     })
+ }
+ 
++fn image_sources(message: &crate::Message) -> impl Iterator<Item = &Value> {
++    media_sources(message).filter_map(|(kind, source)| (kind == Media::Image).then_some(source))
++}
++
+ #[derive(Clone)]
+ enum Rewrite {
+     Omit(String),
+     Inline(Value),
+ }
+ 
+-fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Option<Rewrite>) {
++fn rewrite(
++    message: &mut HistoryMessage,
++    mut replace: impl FnMut(Media, &Value) -> Option<Rewrite>,
++) {
+     let view = message.view();
+-    let replacements: Vec<_> = image_sources(&view).map(&mut replace).collect();
++    let replacements: Vec<_> = media_sources(&view)
++        .map(|(kind, source)| replace(kind, source))
++        .collect();
+     drop(view);
+     if replacements.iter().all(Option::is_none) {
+         return;
+@@ -219,21 +242,27 @@ fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Opti
+     let mut replacements = replacements.into_iter();
+     for block in &mut message.make_mut().content {
+         match block {
+-            ContentBlock::Image { source, extra } => match replacements.next().flatten() {
+-                Some(Rewrite::Omit(text)) => {
+-                    *block = ContentBlock::Text {
+-                        text,
+-                        extra: std::mem::take(extra),
+-                    };
++            ContentBlock::Image { source, extra } | ContentBlock::Document { source, extra } => {
++                match replacements.next().flatten() {
++                    Some(Rewrite::Omit(text)) => {
++                        extra.retain(|key, _| key == "cache_control");
++                        *block = ContentBlock::Text {
++                            text,
++                            extra: std::mem::take(extra),
++                        };
++                    }
++                    Some(Rewrite::Inline(inline)) => *source = inline,
++                    None => {}
+                 }
+-                Some(Rewrite::Inline(inline)) => *source = inline,
+-                None => {}
+-            },
++            }
+             ContentBlock::ToolResult {
+                 content: ToolResultContent::Blocks(blocks),
+                 ..
+             } => {
+-                for block in blocks.iter_mut().filter(|block| block["type"] == "image") {
++                for block in blocks
++                    .iter_mut()
++                    .filter(|block| media_kind(block).is_some())
++                {
+                     match replacements.next().flatten() {
+                         Some(Rewrite::Omit(text)) => {
+                             let mut text = json!({"type": "text", "text": text});
+@@ -255,7 +284,10 @@ fn rewrite(message: &mut HistoryMessage, mut replace: impl FnMut(&Value) -> Opti
+ pub(super) fn omit_images(messages: &mut [HistoryMessage]) -> bool {
+     let mut omitted = false;
+     for message in messages {
+-        rewrite(message, |_| {
++        rewrite(message, |kind, _| {
++            if kind != Media::Image {
++                return None;
++            }
+             omitted = true;
+             Some(Rewrite::Omit(
+                 "[image omitted after the provider rejected its data]".to_owned(),
+@@ -389,9 +421,12 @@ pub(super) fn evict_images_cached_with(
+             if ordinal >= evicted {
+                 break;
+             }
+-            rewrite(message, |source| {
++            rewrite(message, |kind, source| {
+                 ordinal += 1;
+-                (ordinal <= evicted).then(|| Rewrite::Omit(window.omitted(&reference(source))))
++                (ordinal <= evicted).then(|| Rewrite::Omit(match kind {
++                    Media::Image => window.omitted(&reference(source)),
++                    Media::Document => "[document omitted from this request to fit the media budget; read the file again if needed]".to_owned(),
++                }))
+             });
+         }
+         counted.set_stamp(None);
+@@ -418,6 +453,7 @@ pub(super) async fn inline_images(
+     let sources = views
+         .iter()
+         .flat_map(|message| image_sources(message))
++        .filter(|source| is_blob(source))
+         .cloned()
+         .collect::<Vec<_>>();
+     drop(views);
+@@ -444,7 +480,10 @@ pub(super) async fn inline_images(
+     }
+     let mut messages = messages.to_vec();
+     for message in &mut messages {
+-        rewrite(message, |source| {
++        rewrite(message, |kind, source| {
++            if kind != Media::Image {
++                return None;
++            }
+             source["url"]
+                 .as_str()
+                 .and_then(|url| loaded.get(url))
+@@ -530,6 +569,41 @@ mod tests {
+         assert!(!omit_documents(&mut messages));
+     }
+ 
++    #[test]
++    fn recent_document_replaces_older_media_only_in_the_request() {
++        let mut old = Message::text(Role::User, "original prompt");
++        old.content.push(ContentBlock::Document {
++            source: json!({"type": "base64", "data": "A".repeat(1_000_000)}),
++            extra: [("title".to_owned(), json!("plan.pdf"))].into(),
++        });
++        let mut recent = Message::text(Role::User, "recent");
++        recent.content.push(ContentBlock::ToolResult {
++            tool_use_id: "read".to_owned(),
++            content: ToolResultContent::Blocks(vec![
++                json!({"type":"document","source":{"type":"base64","data":"B".repeat(2_000_000)}}),
++            ]),
++            is_error: None,
++            extra: Default::default(),
++        });
++        let original = HistoryMessage::from(old);
++        let history: History = vec![
++            original.clone(),
++            base64_image_message("page", 100),
++            HistoryMessage::from(recent),
++        ]
++        .into();
++        let (sent, _, count, evicted) = evict_images_cached(ImageWindow::GATEWAY, history, None);
++        assert_eq!((count, evicted), (3, 2));
++        let first = serde_json::to_string(&sent[0]).unwrap();
++        assert!(first.contains("document omitted") && !first.contains("title"));
++        assert!(
++            serde_json::to_string(&original)
++                .unwrap()
++                .contains("plan.pdf")
++        );
++        assert!(serde_json::to_string(&sent[2]).unwrap().contains("BBBB"));
++    }
++
+     fn base64_image_message(label: &str, base64_bytes: usize) -> HistoryMessage {
+         let mut message = Message::text(Role::User, label);
+         message.content.push(ContentBlock::ToolResult {
+diff --git a/crates/core/image/src/window.rs b/crates/core/image/src/window.rs
+index 906b20d7bb5ede70068ba8de14e404e22df7d1fe..39306c77d4767c056e7a6ed0e4bdddc8a5b378c0 100644
+--- a/crates/core/image/src/window.rs
++++ b/crates/core/image/src/window.rs
+@@ -54,10 +54,13 @@ impl ImageWindow {
+         let mut bytes = 0;
+         for (index, size) in sizes.iter().enumerate() {
+             bytes += size;
+-            let budget = self
+-                .bytes
+-                .filter(|budget| bytes > *budget)
+-                .map(|budget| budget / 2);
++            let budget = self.bytes.filter(|budget| bytes > *budget).map(|budget| {
++                if *size <= budget {
++                    (budget / 2).max(*size)
++                } else {
++                    budget / 2
++                }
++            });
+             while evicted < self.evicted(index + 1) || budget.is_some_and(|budget| bytes > budget) {
+                 bytes -= sizes[evicted];
+                 evicted += 1;
+@@ -87,6 +90,13 @@ impl ImageWindow {
+ mod tests {
+     use super::ImageWindow;
+ 
++    #[test]
++    fn newest_document_can_exceed_the_cache_target_but_not_the_byte_ceiling() {
++        let mib = 1024 * 1024;
++        assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&[9 * mib, 13 * mib]), 1);
++        assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&[21 * mib]), 1);
++    }
++
+     #[test]
+     fn claude_windows_do_not_evict_at_or_below_byte_ceiling() {
+         let sizes = vec![1024 * 1024; 20];
+@@ -100,7 +110,10 @@ mod tests {
+         let one_mib = 1024 * 1024;
+         let sizes_21 = vec![one_mib; 21];
+         assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&sizes_21), 11);
+-        assert_eq!(ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes_21), 11);
++        assert_eq!(
++            ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes_21),
++            11
++        );
+ 
+         for count in 22..=31 {
+             let sizes = vec![one_mib; count];

@@ -1,0 +1,652 @@
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index b393360688231caa0679fd6e4c2535d494adf6f7..4369166fca087b109b1f520daedd9d477333b752 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -107,7 +107,12 @@ export type RefusalFallback = 'return_once' | 'session'
+ 
+ export type ReasoningMode = 'standard' | 'pro'
+ 
+-export type RuntimeSettings = { thinking?: Thinking; service_tier?: ServiceTier }
++export type RuntimeSettings = {
++  /** Model the next turn runs on, within the session's provider. */
++  model?: string
++  thinking?: Thinking
++  service_tier?: ServiceTier
++}
+ 
+ export type ProviderEndpoint = {
+   endpoint: string
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 396566943d9e6d30084c2d3c674aa067d66511c9..b8f88bd65948bc2c76b01d3f86ca19a0fb85df89 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -394,6 +394,8 @@ type RunnerRef<E extends App.Env> = {
+   // The turn a drive is running, so cancelling a turn queued behind it does not abort the drive.
+   current?: string | undefined
+   driving?: boolean | undefined
++  // The session's bound model, which a queued turn that names none runs on.
++  defaultModel?: string | undefined
+   descriptor: App.SessionDescriptor
+   env: E
+   epoch: number
+@@ -942,12 +944,10 @@ function isStaleRequestIo(error: unknown): boolean {
+ export function configDigest(
+   descriptor: App.SessionDescriptor,
+   provider: Contracts.ModelProvider,
+-  model: string | undefined,
+   attachedHands: readonly Lease.AttachedHand[],
+ ): string {
+   return JSON.stringify([
+     provider,
+-    model ?? '',
+     descriptor.subscription,
+     descriptor.codex_subscription,
+     descriptor.claude_orchestration ?? 'code_mode',
+@@ -2753,6 +2753,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     driveEntry.release = releaseDrive
+ 
+     let appliedThinking = descriptor.thinking
++    let appliedModel: string | undefined
+     const sliceStartedAt = Date.now()
+     let sliceSteps = 0
+     let consecutiveEmptyModelCalls = 0
+@@ -2849,6 +2850,16 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         if (activeId !== requestId) {
+           remoteSql.commitNext({ clear_pending_turn: activeId })
+         }
++        const wantedModel = (next.metadata as { model?: unknown } | null)?.model
++        if (!ref.child && (descriptor.provider ?? 'claude') === 'claude') {
++          const selected = typeof wantedModel === 'string' && wantedModel
++            ? wantedModel
++            : ref.defaultModel ?? defaultModel(ref.env, 'claude')
++          if (selected !== appliedModel) {
++            await runtime.settings({ model: selected })
++            appliedModel = selected
++          }
++        }
+         const wanted = (next.metadata as { thinking?: unknown } | null)?.thinking
+         if (
+           typeof wanted === 'string' &&
+@@ -3059,6 +3070,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       })()
+       if (typeof parsed.prompt !== 'string' || !parsed.prompt) continue
+       shapeTurn(ref.descriptor, parsed)
++      ref.descriptor.model =
++        typeof parsed.model === 'string' && parsed.model ? parsed.model : ref.defaultModel
++      if (!ref.child && (ref.descriptor.provider ?? 'claude') === 'claude' && ref.descriptor.model)
++        await runtime.settings({ model: ref.descriptor.model })
+       if (
+         typeof parsed.thinking === 'string' &&
+         thinkingLevels.includes(parsed.thinking as Contracts.Thinking)
+@@ -3107,6 +3122,63 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     }
+   }
+ 
++  async function subscriptionError(
++    descriptor: App.SessionDescriptor,
++    input: Record<string, unknown>,
++    env: E,
++  ): Promise<Response | undefined> {
++    const provider = descriptor.provider ?? 'claude'
++    const started = subscribing(descriptor, input, env)
++    await resolveSubscription(
++      descriptor,
++      provider,
++      descriptor.model,
++      descriptor.payer,
++      env,
++      started,
++    )
++    if (!subscribes && Contracts.wireProvider(provider, descriptor.model) === 'codex')
++      descriptor.subscription = descriptor.codex_subscription ?? true
++    descriptor.subscription = served(
++      provider,
++      descriptor.model,
++      descriptor.subscription,
++      descriptor.payer,
++    )
++    if (descriptor.payer === 'plan' && !descriptor.subscription)
++      return json({ error: 'no active subscription for this model' }, 402)
++    return undefined
++  }
++
++  // A turn may name its own model, so the host's model policy is asked per turn, not only
++  // when a runtime opens.
++  async function refusedModel(
++    descriptor: App.SessionDescriptor,
++    env: E,
++    sessionId: string,
++    boundModel?: string,
++  ): Promise<Response | undefined> {
++    if (!app.limits || descriptor.model === undefined) return undefined
++    try {
++      const authority = {
++        account_id: descriptor.account_id,
++        session_id: sessionId,
++        session_name: descriptor.session_name,
++      }
++      const provider = descriptor.provider ?? 'claude'
++      const limits = await app.limits({ authority, model: descriptor.model, provider }, env)
++      if (boundModel && descriptor.model !== boundModel) {
++        const previous = await app.limits({ authority, model: boundModel, provider }, env)
++        if (limits?.max_tokens !== previous?.max_tokens ||
++            limits?.auto_compact_window_tokens !== previous?.auto_compact_window_tokens)
++          return json({ error: 'model limits differ; create a new session' }, 409)
++      }
++      return undefined
++    } catch (error) {
++      return json({ error: error instanceof Error ? error.message : String(error) }, 403)
++    }
++  }
++
+   function validateImmutableBindings(
+     metadata: Record<string, string>,
+     initialized: boolean,
+@@ -3144,10 +3216,17 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     descriptor.provider = provider
+ 
+     const boundModel = metadata.model ?? (initialized ? null : undefined)
+-    if (boundModel !== undefined && input.model !== undefined && input.model !== boundModel)
+-      return json({ error: 'session model is immutable; create a new session' }, 409)
+-    descriptor.model =
++    const model =
+       (input.model as string | undefined) ?? (boundModel === null ? undefined : boundModel)
++    if (
++      boundModel !== undefined &&
++      Contracts.wireProvider(provider, model) !==
++        Contracts.wireProvider(provider, boundModel ?? undefined)
++    )
++      return json({ error: 'a turn model must use the session provider; create a new session' }, 409)
++    if (provider !== 'claude' && boundModel !== undefined && input.model !== undefined && model !== boundModel)
++      return json({ error: 'this harness fixes the model when the session starts' }, 409)
++    descriptor.model = model
+ 
+     const boundPayer = metadata.payer as Contracts.Payer | undefined
+     if (boundPayer !== undefined && input.payer !== undefined && input.payer !== boundPayer)
+@@ -3546,7 +3625,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       existing.runtime.reusable &&
+       runtimeTotalBytes(existing.runtime) <= retireBytes
+     ) {
+-      const boundError = validateImmutableBindings(existing.metadata, true, input, descriptor)
++      const boundError =
++        validateImmutableBindings(existing.metadata, true, input, descriptor) ??
++        (await refusedModel(descriptor, env, existing.sessionId, existing.metadata.model))
+       if (boundError) return { error: boundError }
+       shapeTurn(descriptor, input)
+       if (
+@@ -3571,32 +3652,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       descriptor.project_instructions =
+         (input.project_instructions as string | undefined) || undefined
+       const warmProvider = descriptor.provider ?? 'claude'
+-      const warmModel = descriptor.model ?? defaultModel(env, warmProvider)
+-      if (
+-        existing.configKey ===
+-        configDigest(descriptor, warmProvider, warmModel, existing.attachedHands)
+-      ) {
+-        const warmSub = subscribing(descriptor, input, env)
+-        await resolveSubscription(
+-          descriptor,
+-          warmProvider,
+-          descriptor.model,
+-          descriptor.payer,
+-          env,
+-          warmSub,
+-        )
+-        if (!subscribes && Contracts.wireProvider(warmProvider, descriptor.model) === 'codex')
+-          descriptor.subscription = descriptor.codex_subscription ?? true
+-        descriptor.subscription = served(
+-          warmProvider,
+-          descriptor.model,
+-          descriptor.subscription,
+-          descriptor.payer,
+-        )
+-        if (descriptor.payer === 'plan' && !descriptor.subscription)
+-          return {
+-            error: json({ error: 'no active subscription for this model' }, 402),
+-          }
++      if (existing.configKey === configDigest(descriptor, warmProvider, existing.attachedHands)) {
++        const rejected = await subscriptionError(descriptor, input, env)
++        if (rejected) return { error: rejected }
+         existing.ref.abort = new AbortController()
+         existing.ref.env = env
+         existing.ref.stub = stub
+@@ -3733,7 +3791,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       if (begun.metadata.authority && begun.metadata.authority !== identity)
+         throw new Error('session authority mismatch')
+ 
+-      const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor)
++      const boundError = validateImmutableBindings(begun.metadata, initialized, input, descriptor) ??
++        (initialized && !acquireOptions.child && input.model !== undefined
++          ? await refusedModel(descriptor, env, begun.session_id ?? '', begun.metadata.model)
++          : undefined)
+       if (boundError) return { error: boundError }
+ 
+       shapeTurn(descriptor, effectiveInput)
+@@ -3831,12 +3892,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         existing.runtime.reusable &&
+         runtimeTotalBytes(existing.runtime) <= retireBytes &&
+         existing.configKey ===
+-          configDigest(
+-            descriptor,
+-            descriptor.provider ?? 'claude',
+-            descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+-            attachedHands,
+-          )
++          configDigest(descriptor, descriptor.provider ?? 'claude', attachedHands)
+       ) {
+         existing.attachedHands = attachedHands
+         existing.ref.abort = new AbortController()
+@@ -3908,7 +3964,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         ...(descriptor.max_output_tokens === undefined
+           ? {}
+           : { max_output_tokens: String(descriptor.max_output_tokens) }),
+-        ...(descriptor.model === undefined ? {} : { model: descriptor.model }),
++        ...((begun.metadata.model ?? descriptor.model) === undefined
++          ? {}
++          : { model: begun.metadata.model ?? descriptor.model }),
+         ...(descriptor.payer === undefined ? {} : { payer: descriptor.payer }),
+         ...(descriptor.subagents === undefined ? {} : { subagents: String(descriptor.subagents) }),
+         ...(descriptor.thinking === undefined ? {} : { thinking: descriptor.thinking }),
+@@ -3924,6 +3982,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         childAlarm: false,
+         childNotices: [...(begun.child_notices ?? [])],
+         childSpecs: new Map(),
++        defaultModel: nextMeta.model,
+         descriptor,
+         env,
+         epoch: begun.epoch,
+@@ -4183,12 +4242,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+ 
+       const session: WarmSession<E> = {
+         attachedHands,
+-        configKey: configDigest(
+-          descriptor,
+-          descriptor.provider ?? 'claude',
+-          descriptor.model ?? defaultModel(env, descriptor.provider ?? 'claude'),
+-          attachedHands,
+-        ),
++        configKey: configDigest(descriptor, descriptor.provider ?? 'claude', attachedHands),
+         epoch: begun.epoch,
+         handVersion: ref.handVersion,
+         isolateId,
+@@ -4240,6 +4294,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     const session = warm.get(key)
+     if (!active || !session || active.runtime !== session.runtime || !session.runtime.reusable)
+       return undefined
++    const refusal = validateImmutableBindings(session.metadata, true, input, descriptor) ??
++      (await refusedModel(descriptor, env, session.sessionId, session.metadata.model)) ??
++      (await subscriptionError(descriptor, input, env))
++    if (refusal) return refusal
+     if (input.thinking !== undefined) descriptor.thinking = input.thinking as Contracts.Thinking
+     let prep:
+       | { response: Response; submitted?: undefined }
+@@ -4639,8 +4697,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+               Object.keys(begun.metadata).length > 0,
+               input,
+               descriptor,
+-            )
++            ) ?? (await refusedModel(descriptor, env, begun.session_id ?? '', begun.metadata.model))
+             if (boundError) return boundError
++            const rejected = await subscriptionError(descriptor, input, env)
++            if (rejected) return rejected
+             shapeTurn(descriptor, input)
+             if (
+               typeof input.thinking === 'string' &&
+diff --git a/src/wasm.rs b/src/wasm.rs
+index c11f2cecbe1dd24f9b58f075a3084e0abdb69208..0a4e1639f0031347ca4b271ea55608cbb158e16e 100644
+--- a/src/wasm.rs
++++ b/src/wasm.rs
+@@ -3365,6 +3365,8 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+         Compact {},
+         Preconnect {},
+         Settings {
++            #[serde(default)]
++            model: Option<String>,
+             #[serde(default)]
+             thinking: Option<String>,
+             #[serde(default)]
+@@ -3595,6 +3597,7 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+             Ok(Value::Null)
+         }),
+         Cold::Settings {
++            model,
+             thinking,
+             service_tier,
+             apply,
+@@ -3604,7 +3607,12 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+                 .transpose()
+                 .map_err(text)?;
+             let session = ready()?;
+-            let capabilities = session.model.capabilities(ModelTransport::Native);
++            let family = session.model.family();
++            let model = model.map(|model| ModelSelection::new(family.clone(), model));
++            let target = model
++                .clone()
++                .unwrap_or_else(|| ModelSelection::new(family, session.inbox.model()));
++            let capabilities = target.capabilities(ModelTransport::Native);
+             if let Some(thinking) = thinking {
+                 capabilities.check_thinking(thinking).map_err(text)?;
+             }
+@@ -3614,6 +3622,9 @@ fn dispatch_cold(op: &str, payload: &str) -> Dispatch {
+                     .map_err(text)?;
+             }
+             if apply {
++                if let Some(model) = model {
++                    session.inbox.set_model(model).await.map_err(text)?;
++                }
+                 let agent = session.inbox.agent();
+                 if let Some(thinking) = thinking {
+                     agent.set_thinking(thinking).await.map_err(text)?;
+diff --git a/test/cloudflare-turn-model.test.ts b/test/cloudflare-turn-model.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0030a2d9a3cfdf3cb4f61452c4bf44e34ca3acda
+--- /dev/null
++++ b/test/cloudflare-turn-model.test.ts
+@@ -0,0 +1,170 @@
++import * as assert from 'node:assert/strict'
++import { describe, it } from 'node:test'
++import type * as AppTypes from '../src/cloudflare/internal/AppEntry.ts'
++import { installDstHooks } from './dst/hooks.ts'
++import {
++  SimDurableObjectState,
++  createExecutionContext,
++  runInWorkerActor,
++  runtimeRegistry,
++  wrapDoActor,
++} from './dst/sim.ts'
++
++installDstHooks()
++const App = await import('../src/cloudflare/internal/AppEntry.ts')
++
++const sonnet = 'claude-sonnet-5-5'
++const haiku = 'claude-haiku-5-5'
++const opus = 'claude-opus-5-5'
++
++type Options = Omit<Parameters<typeof App.create>[0], 'authenticate' | 'egress' | 'provider'>
++
++function harness(options: Options = {}) {
++  const app = App.create({
++    authenticate: async () => 'acct-model',
++    egress: () => ({ fetch: () => Promise.resolve(new Response('ok')) }),
++    provider: 'claude',
++    ...options,
++  })
++  const objects = new Map<string, unknown>()
++  const env: Record<string, unknown> = {
++    ANTHROPIC_API_KEY: 'test-key',
++    SESSION_SIGNING_SECRET: 'test-secret',
++  }
++  env.SELF = {
++    fetch(input: RequestInfo | URL, init?: RequestInit) {
++      const request = input instanceof Request ? input : new Request(input, init)
++      return runInWorkerActor(() => app.fetch(request, env as unknown as AppTypes.Env))
++    },
++  }
++  const id = (name: string) => ({ name, toString: () => 'do:' + name })
++  env.SESSIONS = {
++    get(raw: { name?: string; toString(): string }) {
++      const name = raw.name ?? raw.toString().replace(/^do:/, '')
++      if (!objects.has(name)) {
++        const Session = app.AgentSession as unknown as new (
++          ctx: SimDurableObjectState,
++          env: AppTypes.Env,
++        ) => object
++        objects.set(
++          name,
++          wrapDoActor(new Session(new SimDurableObjectState(name), env as unknown as AppTypes.Env)),
++        )
++      }
++      return objects.get(name)
++    },
++    idFromName: id,
++    idFromString: (raw: string) => id(raw.replace(/^do:/, '')),
++  }
++  const driven: string[] = []
++  runtimeRegistry.faults.onDriveStep = async ({ requestId }) => {
++    driven.push(requestId)
++  }
++
++  async function turn(session: string, requestId: string, fields: Record<string, unknown> = {}) {
++    const ctx = createExecutionContext(false)
++    const response = await app.fetch(
++      new Request('https://test.local/sessions/' + session + '/turns', {
++        body: JSON.stringify({ prompt: 'p:' + requestId, request_id: requestId, ...fields }),
++        headers: { 'content-type': 'application/json' },
++        method: 'POST',
++      }),
++      env as unknown as AppTypes.Env,
++      ctx as unknown as ExecutionContext,
++    )
++    await ctx.flush()
++    return response
++  }
++
++  return { driven, turn }
++}
++
++function writers() {
++  return [...runtimeRegistry.instances.values()].filter((inst) => !inst.readOnly)
++}
++
++describe('Cloudflare per-turn model', () => {
++  it('runs each turn on the model it names, falls back to the session default, and keeps the warm runtime', async () => {
++    runtimeRegistry.reset()
++    const { driven, turn } = harness()
++    try {
++      assert.equal((await turn('switch', 'req-1', { model: sonnet })).status, 202)
++      const runtime = writers().at(-1)!
++      assert.equal(runtime.lastConfig?.model, sonnet)
++
++      assert.equal((await turn('switch', 'req-2', { model: haiku })).status, 202)
++      assert.equal((await turn('switch', 'req-3')).status, 202)
++
++      assert.deepEqual(writers(), [runtime], 'a model change reuses the warm runtime')
++      assert.equal(runtime.disposed, false)
++      assert.deepEqual(driven, ['req-1', 'req-2', 'req-3'])
++      assert.deepEqual(
++        [...runtimeRegistry.turnModels.entries()].map(([key, model]) => [key.split(':').at(-1), model]),
++        [
++          ['req-1', sonnet],
++          ['req-2', haiku],
++          ['req-3', sonnet],
++        ],
++        'each turn records its own model; a turn naming none records the session default',
++      )
++      assert.deepEqual(
++        runtimeRegistry.modelSettings.map((entry) => entry.model),
++        [sonnet, haiku, sonnet],
++        'the runtime is switched to each turn’s model before it is driven',
++      )
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++
++  it('refuses a turn model the host’s model policy rejects on a warm session', async () => {
++    runtimeRegistry.reset()
++    const { driven, turn } = harness({
++      limits: ({ model }) => {
++        if (model === opus) throw new Error('Model unavailable on this runner')
++        return undefined
++      },
++    })
++    try {
++      assert.equal((await turn('policy', 'req-1', { model: sonnet })).status, 202)
++      const refused = await turn('policy', 'req-2', { model: opus })
++      assert.equal(refused.status, 403)
++      assert.deepEqual(await refused.json(), { error: 'Model unavailable on this runner' })
++      assert.equal((await turn('policy', 'req-3', { model: haiku })).status, 202)
++      assert.deepEqual(driven, ['req-1', 'req-3'])
++      assert.ok(![...runtimeRegistry.turnModels.keys()].some((key) => key.endsWith(':req-2')))
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++
++  it('refuses a switch that would inherit a different model’s output ceiling', async () => {
++    runtimeRegistry.reset()
++    const { driven, turn } = harness({
++      limits: ({ model }) => ({ max_tokens: model === sonnet ? 8192 : 4096 }),
++    })
++    try {
++      assert.equal((await turn('limit', 'req-1', { model: sonnet })).status, 202)
++      assert.equal((await turn('limit', 'req-2', { model: haiku })).status, 409)
++      assert.deepEqual(driven, ['req-1'])
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++
++  it('refuses a turn model that belongs to another provider than the session’s', async () => {
++    runtimeRegistry.reset()
++    const { driven, turn } = harness()
++    try {
++      assert.equal((await turn('provider', 'req-1', { model: sonnet })).status, 202)
++      const refused = await turn('provider', 'req-2', { model: 'gpt-6.1-sol' })
++      assert.equal(refused.status, 409)
++      assert.deepEqual(await refused.json(), {
++        error: 'a turn model must use the session provider; create a new session',
++      })
++      assert.deepEqual(driven, ['req-1'])
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})
+diff --git a/test/dst/hooks.ts b/test/dst/hooks.ts
+index d4cc2032760becae4b81893c7ef9d3550ec64c86..ae64221788dafae84dfb7d1ed21c1adf87bb844f 100644
+--- a/test/dst/hooks.ts
++++ b/test/dst/hooks.ts
+@@ -282,6 +282,8 @@ export async function instantiate(_wasm, sql, options = {}) {
+         if (existing.prompt !== input.prompt) return { submitted: 'conflict', turn: existing }
+         return { submitted: 'duplicate', turn: existing }
+       }
++      if (typeof input.metadata?.model === 'string')
++        runtimeRegistry.turnModels.set(scope + ':' + input.request_id, input.metadata.model)
+       if (gateStore) {
+         const gs = gateSession(scope)
+         const head = gateHead ?? (await gateStore.claim(gs))
+@@ -342,9 +344,13 @@ export async function instantiate(_wasm, sql, options = {}) {
+           [["SELECT request_id, status FROM dst_turns WHERE scope = ? AND status IN ('queued', 'running', 'waiting') ORDER BY rowid", scope]],
+           'read',
+         )
+-        return (rows ?? []).map((row) => ({
+-          report: { request_id: String(row[0]), status: String(row[1]) },
+-        }))
++        return (rows ?? []).map((row) => {
++          const model = runtimeRegistry.turnModels.get(scope + ':' + String(row[0]))
++          return {
++            report: { request_id: String(row[0]), status: String(row[1]) },
++            ...(model === undefined ? {} : { metadata: { model } }),
++          }
++        })
+       } catch (error) {
+         if (String(error).includes('no such table')) return []
+         throw error
+@@ -516,6 +522,10 @@ export async function instantiate(_wasm, sql, options = {}) {
+     async setThinking(_level) {
+       checkLive()
+     },
++    async settings(settings) {
++      checkLive()
++      if (settings.model !== undefined) runtimeRegistry.modelSettings.push({ id, model: settings.model })
++    },
+     async attach(hand, connection) {
+       checkLive()
+       inst.attachedHands.set(String(connection), String(hand))
+diff --git a/test/dst/sim.ts b/test/dst/sim.ts
+index 6ead55471fc0e60c5c75f79672cd2a28a025bc89..adca705fedd068d988692d3e597427f7a019bade 100644
+--- a/test/dst/sim.ts
++++ b/test/dst/sim.ts
+@@ -677,6 +677,10 @@ export class SimRuntimeRegistry {
+   disposedWhileInUse = 0
+   doWasmInstantiations = 0
+   doModelFetches = 0
++  // The model each submitted turn recorded, keyed by `scope:request_id`, as a durable turn log keeps it.
++  turnModels = new Map<string, string>()
++  // Every model a runtime was switched to, in order.
++  modelSettings: { id: number; model: string }[] = []
+   faults: SimRuntimeFaults = {
+     baseMemoryBytes: 8 * 1024 * 1024,
+     memoryGrowthPerTurn: 0,
+@@ -697,6 +701,8 @@ export class SimRuntimeRegistry {
+     this.disposedWhileInUse = 0
+     this.doWasmInstantiations = 0
+     this.doModelFetches = 0
++    this.turnModels.clear()
++    this.modelSettings = []
+     this.faults = {
+       baseMemoryBytes: 8 * 1024 * 1024,
+       memoryGrowthPerTurn: 0,
+diff --git a/test/silent-failures-hooked.test.ts b/test/silent-failures-hooked.test.ts
+index 6b66c1147190b39bf5e21505ed51d089e7da47ea..ef96f25c4906e64c6dbd614b30c440f78f6f37bf 100644
+--- a/test/silent-failures-hooked.test.ts
++++ b/test/silent-failures-hooked.test.ts
+@@ -11,6 +11,7 @@ type MockState = {
+   checkThinkingError: Error | undefined
+   driveHook: ((requestId: string) => Promise<void>) | undefined
+   openConfigs: Record<string, unknown>[]
++  settings: string[]
+   setThinkingCalls: { level: string; runtimeId: number }[]
+   setThinkingError: Error | undefined
+   steerCalls: { prompt: string; requestId: string }[]
+@@ -25,6 +26,7 @@ const mockState: MockState = {
+   checkThinkingError: undefined,
+   driveHook: undefined,
+   openConfigs: [],
++  settings: [],
+   setThinkingCalls: [],
+   setThinkingError: undefined,
+   steerCalls: [],
+@@ -83,6 +85,7 @@ export async function create() {
+       if (state.checkThinkingError) throw state.checkThinkingError
+       void level
+     },
++    async settings({ model }) { state.settings.push(model) },
+     async setThinking(level) {
+       state.setThinkingCalls.push({ level, runtimeId })
+       if (state.setThinkingError) throw state.setThinkingError
+@@ -225,7 +228,7 @@ describe('NANOCODE-TS-002: AppRunner.configDigest includes all shapeTurn fields'
+       session_id: 'sid-1',
+       subscription: false,
+     })
+-    const baseline = AppRunner.configDigest(baseDescriptor(), 'codex', 'gpt-6.1-sol', [])
++    const baseline = AppRunner.configDigest(baseDescriptor(), 'codex', [])
+     const cases: Record<string, unknown>[] = [
+       { codesign: false },
+       { deadline: 120_000 },
+@@ -248,7 +251,7 @@ describe('NANOCODE-TS-002: AppRunner.configDigest includes all shapeTurn fields'
+     for (const input of cases) {
+       const descriptor = baseDescriptor()
+       AppRunner.shapeTurn(descriptor, input)
+-      const digest = AppRunner.configDigest(descriptor, 'codex', 'gpt-6.1-sol', [])
++      const digest = AppRunner.configDigest(descriptor, 'codex', [])
+       assert.notEqual(digest, baseline, `configDigest did not change for ${JSON.stringify(input)}`)
+     }
+   })
+@@ -261,6 +264,7 @@ function resetMock() {
+   mockState.checkThinkingError = undefined
+   mockState.driveHook = undefined
+   mockState.openConfigs.length = 0
++  mockState.settings.length = 0
+   mockState.setThinkingCalls.length = 0
+   mockState.setThinkingError = undefined
+   mockState.steerCalls.length = 0
+@@ -441,7 +445,7 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and
+         new Request('https://app.example/sessions/s1/turns?stream=0', {
+           method: 'POST',
+           headers: { 'content-type': 'application/json' },
+-          body: JSON.stringify({ prompt: 'second', request_id: 't2', thinking: 'max' }),
++          body: JSON.stringify({ prompt: 'second', request_id: 't2', model: 'claude-sonnet-5-5', thinking: 'max' }),
+         }),
+         env,
+         ctx,
+@@ -453,6 +457,8 @@ describe('NANOCODE-TS-003 & NANOCODE-TS-007: AppRunner thinking, runQueued, and
+ 
+       const sub2 = mockState.submitted.find((s) => s.input.request_id === 't2')
+       assert.equal((sub2?.input.metadata as { thinking?: string })?.thinking, 'max')
++      assert.equal((sub2?.input.metadata as { model?: string })?.model, 'claude-sonnet-5-5')
++      assert.equal(mockState.settings.at(-1), 'claude-sonnet-5-5')
+       assert.ok(
+         mockState.setThinkingCalls.some((c) => c.level === 'max'),
+         JSON.stringify(mockState.setThinkingCalls),

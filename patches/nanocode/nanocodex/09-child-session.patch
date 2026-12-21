@@ -1,0 +1,109 @@
+diff --git a/crates/core/tool-contracts/src/lib.rs b/crates/core/tool-contracts/src/lib.rs
+index 607be095d592086acfdba0f7cfb0029d2416dc34..1f94ebf9e343040915440d9bf886440d80dea1b5 100644
+--- a/crates/core/tool-contracts/src/lib.rs
++++ b/crates/core/tool-contracts/src/lib.rs
+@@ -262,6 +262,12 @@ impl<'a> ToolContext<'a> {
+         self.call_id
+     }
+ 
++    #[must_use]
++    pub const fn with_call_id(mut self, call_id: &'a str) -> Self {
++        self.call_id = call_id;
++        self
++    }
++
+     #[must_use]
+     pub const fn with_session_id(mut self, session_id: &'a str) -> Self {
+         self.session_id = session_id;
+diff --git a/crates/runtime/subagents/src/durable.rs b/crates/runtime/subagents/src/durable.rs
+index 358baf89eea8d7dba362cddba0b7d6350877419c..4671e1d1c0b13146cdae71bcc9d4c4133dbe4ea0 100644
+--- a/crates/runtime/subagents/src/durable.rs
++++ b/crates/runtime/subagents/src/durable.rs
+@@ -1655,6 +1655,7 @@ pub(super) async fn list_cold(
+                 reasoning_mode: profile.descriptor.reasoning_mode,
+                 recoverable: record.checkpoint_ref.is_some(),
+                 role: super::runtime::bounded_summary(&profile.descriptor.role),
++                session_id: profile.descriptor.session_id,
+                 status: record.status,
+                 task: super::runtime::bounded_summary(&profile.descriptor.task),
+                 thinking: profile.descriptor.thinking,
+diff --git a/crates/runtime/subagents/src/runtime.rs b/crates/runtime/subagents/src/runtime.rs
+index 532210d0e325afee1bc10efcf5f3c1111963883c..313ea8fbff413e210a4f799d99db4b989fa58136 100644
+--- a/crates/runtime/subagents/src/runtime.rs
++++ b/crates/runtime/subagents/src/runtime.rs
+@@ -2318,6 +2318,7 @@ pub struct AgentSummary {
+ #[derive(Serialize)]
+ pub struct AgentDirectoryEntry {
+     pub agent_id: AgentId,
++    pub session_id: String,
+     pub role: String,
+     pub task: String,
+     pub parent_agent_id: Option<AgentId>,
+@@ -2358,6 +2359,7 @@ pub(super) struct ListedAgent {
+     pub(super) reasoning_mode: ReasoningMode,
+     pub(super) recoverable: bool,
+     pub(super) role: String,
++    pub(super) session_id: String,
+     pub(super) status: AgentStatus,
+     pub(super) task: String,
+     pub(super) thinking: Option<Thinking>,
+@@ -2380,6 +2382,7 @@ impl ListedAgent {
+             reasoning_mode: session.descriptor.reasoning_mode,
+             recoverable: session.harness().is_some() || session.stored_runtime.recoverable(),
+             role: bounded_summary(&session.descriptor.role),
++            session_id: session.descriptor.session_id.clone(),
+             status: session.status.clone(),
+             task: bounded_summary(&session.descriptor.task),
+             thinking: session.descriptor.thinking,
+@@ -2870,6 +2873,7 @@ impl RegistryState {
+                     && scope.topology.authorize(session_id, id).is_ok();
+                 Some(AgentDirectoryEntry {
+                     agent_id: id,
++                    session_id: agent.session_id,
+                     role: agent.role,
+                     task: agent.task,
+                     parent_agent_id: agent.parent,
+diff --git a/crates/runtime/subagents/src/tools.rs b/crates/runtime/subagents/src/tools.rs
+index d46eceb000f11fc97a4e9324e24d40c35f90c8ca..f73e6a3a6e7b1428f6c66ed4056a1c1d09c3e245 100644
+--- a/crates/runtime/subagents/src/tools.rs
++++ b/crates/runtime/subagents/src/tools.rs
+@@ -254,6 +254,7 @@ impl SpawnAgentTask {
+ #[derive(Serialize)]
+ pub struct AgentStartReport {
+     pub agent_id: AgentId,
++    pub session_id: String,
+     pub role: String,
+     pub status: AgentStatus,
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -721,6 +722,7 @@ pub async fn start_agents_observed(
+         startup.track(&reservation.root_session_id, id);
+         reports.push(AgentStartReport {
+             agent_id: id,
++            session_id: descriptor.session_id.clone(),
+             role: task.role,
+             status: AgentStatus::Running,
+             model: model.clone(),
+@@ -1360,6 +1362,7 @@ fn start_child<'a>(
+         startup.commit().await?;
+         Ok(AgentStartReport {
+             agent_id: id,
++            session_id,
+             role,
+             status: AgentStatus::Running,
+             model,
+@@ -1486,6 +1489,7 @@ async fn enqueue_child(
+     );
+     Ok(AgentStartReport {
+         agent_id: id,
++        session_id: descriptor.session_id,
+         role,
+         status: AgentStatus::Running,
+         model: descriptor.model,
+@@ -1780,6 +1784,7 @@ impl SpawnAgent {
+                     .await;
+                 return json_output(&AgentStartReport {
+                     agent_id: descriptor.id,
++                    session_id: descriptor.session_id,
+                     role: descriptor.role,
+                     status: AgentStatus::Running,
+                     model: descriptor.model,

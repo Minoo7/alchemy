@@ -24,9 +24,9 @@ prepare() (
 )
 
 prepare nanocodex nanocode \
-  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd 09f27a21ddcdbd26db0134e79bea2ac92bd103f0
+  5bfbc0e87ba0d6c3ff497194c800f8f28afd32bd efc491b0a51bc936815d339328a1191ec4665bae
 prepare nanocode-ts nanocode-ts \
-  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad bdf9231c671aa88f296994ee56d80305f8481d3e
+  405c3b6aeb13fb8c1dd52e491658afc4cf56a8ad 6fc33dfababa136e4d5540f1a48481d31a3e6fc3
 
 cd "$work/nanocodex"
 date=$(git show -s --format=%cI HEAD)
@@ -56,7 +56,7 @@ else
 fi
 npm run build:ts
 npm run check:types
-node --test test/cloudflare-{mcp-warm,crash-loop-and-deadlocks}.test.ts
+node --test test/{event-log,cloudflare-transport,cloudflare-mcp-warm,cloudflare-turn-model,subagent-identity,attachment-references,cloudflare-crash-loop-and-deadlocks,tool-authorization,silent-failures-hooked}.test.ts
 archive=$(npm pack --silent --ignore-scripts --pack-destination "$work")
 mkdir "$work/packed"
 tar xzf "$work/$archive" --strip-components=1 -C "$work/packed"
