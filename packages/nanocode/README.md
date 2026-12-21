@@ -1,7 +1,7 @@
 # @alchemy.run/nanocode
 
 Run [Nanocode 1.0](https://nanocode.xyz/) in an Alchemy process. The npm package includes
-the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-022be1161e90)
+the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-d2b417f4ae64)
 and its licenses. Consumers install the SDK from the package itself.
 
 ```sh
