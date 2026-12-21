@@ -1,0 +1,15 @@
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -5422,7 +5422,10 @@
+     let after = 0
+     const seenCodex = new Map<string, number>()
+     for (;;) {
+-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
++      const page = await runtime.page(scope, after, pageSize, {
++        max_bytes: eventPageDefaultBytes,
++        request_id: report.request_id,
++      })
+       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
+       for (const logged of events) {
+         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
