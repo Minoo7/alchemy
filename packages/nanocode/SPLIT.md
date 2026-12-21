@@ -111,9 +111,10 @@ For per-session MCP servers, pass `mcpResolver: gateway` to `Agent` or
 `{ servers: [{ name, url }] }` for the supplied `{ session }`. Give each
 tenant and settings revision a distinct HTTPS path. Keep credentials,
 queries and fragments out of the URLs. The resolver receives calls to those
-URLs with the URI-encoded session name in `x-nanocode-session`. It must
-authorize the session and destination on every call. Session names must be
-unique across accounts sharing a resolver. Static private names take priority.
+URLs. Both discovery and calls carry URI-encoded `x-nanocode-account` and
+`x-nanocode-session` headers. The SDK uses both to scope cached tool listings.
+Authorize the destination for that account and session on every call. Static
+private names take priority.
 Discovery failure blocks the turn. Changing the list reopens the runtime
 on the existing log and leaves already dispatched calls in flight.
 

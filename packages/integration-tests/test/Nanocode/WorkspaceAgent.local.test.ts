@@ -102,7 +102,7 @@ describe(
   { tags: ["local", "provider:nanocode", "provider:cloudflare"] },
   () => {
     test(
-      "the private MCP resolver receives the session name when warming a runner",
+      "the private MCP resolver receives the account and session when warming a runner",
       Effect.gen(function* () {
         const { agent: url } = yield* stack;
         const warm = yield* send(
@@ -112,7 +112,7 @@ describe(
           ),
         );
         expect(warm).toMatchObject({ status: 204 });
-        expect(yield* probe({ op: "keys", prefix: "resolved/" })).toEqual(["resolved/tools"]);
+        expect(yield* probe({ op: "keys", prefix: "resolved/" })).toEqual(["resolved/owner/tools"]);
         expect((yield* agent("DELETE", "/sessions/tools")).status).toBe(204);
       }),
     );

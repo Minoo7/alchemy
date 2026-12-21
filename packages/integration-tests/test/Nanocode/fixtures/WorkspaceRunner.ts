@@ -12,7 +12,11 @@ export default {
     if (pathName === "/warm") return new Response(null, { status: 204 });
     if (pathName === "/servers") {
       const { session } = await request.json<{ session: string }>();
-      await env.FILES.put("resolved/" + session, "yes");
+      const account = request.headers.get("x-nanocode-account");
+      const name = request.headers.get("x-nanocode-session");
+      if (!account || name !== encodeURIComponent(session))
+        return new Response(null, { status: 403 });
+      await env.FILES.put("resolved/" + account + "/" + name, "yes");
       return Response.json({ servers: [] });
     }
     if (pathName === "/pdf") return Response.json(await request.json());

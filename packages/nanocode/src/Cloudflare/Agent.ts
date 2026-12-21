@@ -150,10 +150,10 @@ export type AgentProps = Selection &
      * Private Worker that resolves more MCP servers for each session. The runner
      * POSTs `{ session }` to /servers and expects `{ servers: [{ name, url }] }`
      * with https URLs that carry no credentials, query or fragment. Requests to
-     * those servers go through this Worker with `x-nanocode-session` and without
-     * credentials, so it authorizes and signs them. Include the tenant and
-     * settings revision in the URL path to isolate cached tool listings.
-     * Session names must be unique across accounts using this resolver.
+     * those servers go through this Worker without credentials. Both discovery
+     * and calls carry URI-encoded `x-nanocode-account` and `x-nanocode-session`.
+     * Authorize each destination for that pair and include the settings revision
+     * in the URL path. The SDK caches listings by path, account and session.
      * Each warm session asks again on its next turn. A changed list reopens
      * the session on the same event log. Discovery failure blocks the turn.
      */

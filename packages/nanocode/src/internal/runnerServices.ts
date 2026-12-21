@@ -89,19 +89,26 @@ export async function onTurnComplete(event: App.TurnComplete, env: Services) {
 
 type McpEnv = Record<`MCP_${number}`, App.PrivateBinding> & { MCP_RESOLVER?: App.PrivateBinding };
 
-// Resolved servers carry no credentials. The resolver authorizes each session and
-// forwards its requests; only the MCP_<i> bindings reach the private origins.
+// Both fields enter the SDK's listing cache key as well as the private resolver request.
+function resolverHeaders(authority: App.SessionAuthority) {
+  if (!authority.session_name) throw new Error("MCP resolution requires a named session");
+  return {
+    "x-nanocode-account": encodeURIComponent(authority.account_id),
+    "x-nanocode-session": encodeURIComponent(authority.session_name),
+  };
+}
+
 async function resolveServers(
   resolver: App.PrivateBinding,
   authority: App.SessionAuthority,
   own: Contracts.McpServer[],
   origins: Set<string>,
 ): Promise<Contracts.McpServer[]> {
-  if (!authority.session_name) throw new Error("MCP resolution requires a named session");
+  const headers = resolverHeaders(authority);
   const response = await resolver.fetch(
     new Request("https://resolver/servers", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ session: authority.session_name }),
       redirect: "manual",
     }),
@@ -114,7 +121,7 @@ async function resolveServers(
   for (const server of listed as { name?: unknown; url?: unknown }[]) {
     const url =
       typeof server?.url === "string" && URL.canParse(server.url) ? new URL(server.url) : undefined;
-    // The SDK keys cached tool listings by origin and path, so a revision must sit in the path.
+    // Include a revision in the path so changed settings get a fresh listing.
     if (
       typeof server?.name !== "string" ||
       !server.name ||
@@ -127,7 +134,7 @@ async function resolveServers(
       throw new Error("MCP resolver returned an invalid server");
     if (names.has(server.name) || origins.has(url.origin)) continue;
     names.add(server.name);
-    servers.push({ name: server.name, url: url.href });
+    servers.push({ name: server.name, url: url.href, headers });
   }
   return servers;
 }
@@ -181,10 +188,10 @@ export function mcpServers(names: string[]) {
           "cookie",
           "proxy-authorization",
           "x-nanocode-authority",
-          "x-nanocode-account",
         ])
           request.headers.delete(name);
-        request.headers.set("x-nanocode-session", encodeURIComponent(authority.session_name));
+        for (const [name, value] of Object.entries(resolverHeaders(authority)))
+          request.headers.set(name, value);
         return env.MCP_RESOLVER.fetch(request);
       };
       return Object.assign(send, { preconnect() {} });
