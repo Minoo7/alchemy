@@ -33,6 +33,7 @@ export * as Proxy from "./Proxy/index.ts";
 export * from "./Role.ts";
 export * from "./ServiceToken.ts";
 export * from "./SpanIframe.ts";
+export * from "./Telemetry.ts";
 export * as Traces from "./Traces/index.ts";
 export { Transport, transport, type TransportPolicy } from "./Transport.ts";
 export * from "./View.ts";

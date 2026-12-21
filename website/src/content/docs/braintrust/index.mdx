@@ -74,6 +74,27 @@ yield* log({
 
 Supply the HTTP implementation to the initialization effect with `Effect.provide(logWriter)` using the layer from [Setup](/braintrust/setup#scope-runtime-access). The host receives one Braintrust credential shared by its bindings.
 
+## Send every Effect span
+
+`Braintrust.Telemetry` exports the spans the Worker creates with `Effect.withSpan` and Effect's AI modules. It uses the same credential policy as the bindings, and composes with other exporters.
+
+```typescript
+Effect.provide(Braintrust.Telemetry({ project }));
+```
+
+It sends every span of the host, including HTTP requests and their URLs. Effect's AI spans carry the model and token counts, not the messages.
+
+## Credit a span to its prompt
+
+`Braintrust.Prompts.attribution` returns the attributes that link a model call to the version of the saved prompt it used.
+
+```typescript
+const prompt = yield* prompts.get({ prompt_id });
+yield* callModel(prompt).pipe(
+  Effect.withSpan("chat", { attributes: Braintrust.Prompts.attribution(prompt) }),
+);
+```
+
 ## Out of scope
 
 - **Organizations & Users** (`organizations`, `users`) — pre-existing account root and read-only identity lookups with no create/delete lifecycle.
