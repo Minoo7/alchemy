@@ -10,14 +10,22 @@ checkout in the SDK fingerprint. By default the script builds WASM from source.
 For a TypeScript change, set `NANOCODE_REUSE_WASM=1` to use the previous
 release's generated files. The script checks the archive SHA-256, computes
 the WASM fingerprint from the patched sources and checks every generated
-file against the manifest. A mismatch fails the build. CI uses this mode.
+file against the manifest. A mismatch fails the build.
 Set the workflow variable to `"0"` when changing any WASM input. After a
 full build, update the archive URL and digest before enabling reuse again.
 
 ## Ownership and removal
 
-The Rust patches add native PDF input, page reads and Code Mode replay. The TypeScript patches
-apply in order. When upgrading, drop the patches covered by the new SDK,
+The Rust patches add native PDF input, page reads and Code Mode replay.
+Patch 08 uses Nanocode’s JPEG encoder before Claude’s WebAssembly `Read`
+results enter Code Mode and saved history. It limits each base64 preview to
+80 KiB per page in a batch and 160 KiB for a single page or standalone PNG
+or JPEG. With 30 pages and 10 images this keeps the previews under 4 MiB.
+Smaller images pass through. The workspace keeps the originals for downloads
+and crops. Read a single page or crop the original to inspect fine print.
+Longer histories can still grow beyond the tested workload.
+
+The TypeScript patches apply in order. When upgrading, drop the patches covered by the new SDK,
 then rebase the remaining patches and run their regression tests.
 
 | TypeScript patches | What the SDK owns |

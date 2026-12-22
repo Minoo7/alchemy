@@ -1,0 +1,67 @@
+diff --git a/crates/backends/claude/src/host_tools.rs b/crates/backends/claude/src/host_tools.rs
+index 30447b4059495a66aaea1af4cd4e52c5b027ae45..918def0473cfbc8c803606a8fcdd3d69330dbf0c 100644
+--- a/crates/backends/claude/src/host_tools.rs
++++ b/crates/backends/claude/src/host_tools.rs
+@@ -232,12 +232,14 @@ impl HostFileTool {
+         {
+             content.push(ToolOutputContent::InputText { text });
+         }
+-        for (page, image) in (first..=last).zip(&images) {
++        let batch = images.len() > 1;
++        for (page, image) in (first..=last).zip(images) {
++            let (image, mime) = read_preview(image, "image/jpeg", batch)?;
+             content.push(ToolOutputContent::InputText {
+                 text: crate::tools::pdf::page_label(page, page_count),
+             });
+             content.push(ToolOutputContent::InputImage {
+-                image_url: format!("data:image/jpeg;base64,{image}"),
++                image_url: format!("data:{mime};base64,{image}"),
+                 detail: ImageDetail::Auto,
+             });
+         }
+@@ -299,6 +301,7 @@ impl HostFileTool {
+                 )?)),
+             ),
+         };
++        let (encoded, media_type) = read_preview(encoded, media_type, false)?;
+         Ok(
+             crate::claude_output::media(vec![ToolOutputContent::InputImage {
+                 image_url: format!("data:{media_type};base64,{encoded}"),
+@@ -328,6 +331,24 @@ impl HostFileTool {
+     }
+ }
+ 
++fn read_preview(
++    data: String,
++    mime: &'static str,
++    batch: bool,
++) -> Result<(String, &'static str), String> {
++    const PAGE_BYTES: usize = 80 * 1024;
++    let budget = if batch { PAGE_BYTES } else { 2 * PAGE_BYTES };
++    if cfg!(all(target_family = "wasm", not(nanocode_gates_only)))
++        && matches!(mime, "image/jpeg" | "image/png")
++        && data.len() > budget
++    {
++        return nanocode_image::bound_base64(&data, budget).map_err(|error| {
++            format!("{error}. Crop the original in the workspace and read the crop.")
++        });
++    }
++    Ok((data, mime))
++}
++
+ fn directory(error: &str) -> bool {
+     error.starts_with("EISDIR")
+         || error.ends_with(": Is a directory")
+diff --git a/crates/core/image/src/lib.rs b/crates/core/image/src/lib.rs
+index 8e2feadc8e1e242988101fcc1edc5fcc0a441d9f..74aa4087f9e2b6140e6e15d59ffedbef776c7e49 100644
+--- a/crates/core/image/src/lib.rs
++++ b/crates/core/image/src/lib.rs
+@@ -607,7 +607,7 @@ fn prepare_base64_image(
+         })
+ }
+ 
+-pub(crate) fn bound_base64(
++pub fn bound_base64(
+     data: &str,
+     max_base64_bytes: usize,
+ ) -> Result<(String, &'static str), &'static str> {
