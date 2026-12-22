@@ -19,10 +19,11 @@ full build, update the archive URL and digest before enabling reuse again.
 The Rust patches add native PDF input, page reads and Code Mode replay.
 Patch 08 uses Nanocode’s JPEG encoder before Claude’s WebAssembly `Read`
 results enter Code Mode and saved history. It limits each base64 preview to
-80 KiB per page in a batch and 160 KiB for a single page or standalone PNG
-or JPEG. With 30 pages and 10 images this keeps the previews under 4 MiB.
-Smaller images pass through. The workspace keeps the originals for downloads
-and crops. Read a single page or crop the original to inspect fine print.
+80 KiB for PDF pages, PNGs and JPEGs. Claude often reads pages as separate
+PNG files after cropping them in Python. A higher single-image limit let
+those reads use twice the memory budget of the same pages in one PDF call.
+Forty previews now total at most 3.125 MiB. Smaller images pass through.
+The workspace keeps the originals for downloads and detail crops.
 Longer histories can still grow beyond the tested workload.
 
 The TypeScript patches apply in order. When upgrading, drop the patches covered by the new SDK,

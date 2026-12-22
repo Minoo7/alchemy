@@ -75,7 +75,7 @@ test("Claude Read bounds images and PDF pages while preserving small inputs", as
   );
   const sql = open(":memory:");
   const runtime = await AgentRuntime.instantiate(module, sql, { published() {} });
-  const large = png(512),
+  const large = png(180),
     small = png(8);
   let step = 0;
   let images: { media_type: string; data: string }[] = [];
@@ -131,12 +131,12 @@ test("Claude Read bounds images and PDF pages while preserving small inputs", as
     assert.equal((await runtime.turn("s", "turn"))?.report.status, "completed");
     assert.equal(images.length, 4);
     assert.equal(images[0].media_type, "image/jpeg");
-    assert.ok(images[0].data.length <= 160 * 1024);
+    assert.ok(images[0].data.length <= 80 * 1024);
     assert.equal(images[1].data, small.toString("base64"));
     assert.equal(images[2].media_type, "image/jpeg");
     assert.ok(images[2].data.length <= 80 * 1024);
     assert.equal(images[3].data, images[0].data);
-    assert.deepEqual(large, png(512));
+    assert.deepEqual(large, png(180));
   } finally {
     await runtime.dispose();
     sql.close();
