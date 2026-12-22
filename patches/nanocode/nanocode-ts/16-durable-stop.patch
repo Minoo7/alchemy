@@ -1,0 +1,237 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index e3d5be90ece6912afeda8c4cc0314e3652ab07e4..9e6570a1654e00894f01d32aeb6928516237afc1 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -262,6 +262,9 @@ const controlTag = 'control'
+ const watchTag = 'watch'
+ 
+ const optionalTables = {
++  cancelled_turns: [
++    'CREATE TABLE IF NOT EXISTS cancelled_turns (scope TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY (scope, request_id)) WITHOUT ROWID',
++  ],
+   hand_requests: [
+     'CREATE TABLE IF NOT EXISTS hand_requests (hand TEXT NOT NULL, runtime TEXT NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, deadline INTEGER NOT NULL, max_deadline INTEGER, reply TEXT, replied INTEGER, PRIMARY KEY (hand, runtime, id)) WITHOUT ROWID',
+     'CREATE INDEX IF NOT EXISTS hand_request_calls ON hand_requests (session_id, call_id)',
+@@ -511,7 +514,6 @@ export function compose<E extends Env>(
+   class AgentSession extends DurableObject<E> implements AppRunner.AgentSessionStub {
+     private activeCache = new Map<string, { allowed: boolean; at: number }>()
+     private readonly blobs: Blobs.Blobs
+-    private readonly cancelled = new Set<string>()
+     private readonly checkpoints: Checkpoints.Checkpoints
+     private readonly connections = new Map<
+       string,
+@@ -914,6 +916,7 @@ export function compose<E extends Env>(
+             status: 'failed',
+           }
+           failedReports.push(entry)
++          this.forgetCancellation(ownerScope, requestId)
+           this.ctx.storage.sql.exec(
+             'INSERT INTO turn_reports (scope, request_id, report) VALUES (?, ?, ?) ON CONFLICT(scope, request_id) DO UPDATE SET report = excluded.report',
+             ownerScope,
+@@ -1154,10 +1157,51 @@ export function compose<E extends Env>(
+       })
+     }
+ 
++    private cancellations(scope: string): string[] {
++      if (!this.tables.has('cancelled_turns')) return []
++      return this.ctx.storage.sql
++        .exec<{ request_id: string }>(
++          'SELECT request_id FROM cancelled_turns WHERE scope = ?',
++          scope,
++        )
++        .toArray()
++        .map((row) => row.request_id)
++    }
++
++    private forgetCancellation(scope: string, requestId: string): void {
++      if (this.tables.has('cancelled_turns'))
++        this.ctx.storage.sql.exec(
++          'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
++          scope,
++          requestId,
++        )
++    }
++
+     async cancelTurn(request: Lease.CancelRequest): Promise<Lease.CancelResult | Lease.Deleted> {
+       if (this.deleted) return { kind: 'deleted' }
+       this.counts.rpcs++
+-      this.cancelled.add(request.request_id)
++      if (this.readTurnReport(request.scope, request.request_id) !== undefined)
++        return { cancelled: false, running: false }
++      if (
++        this.metadata.get('active_request_id') === request.request_id ||
++        this.leaseRequestId === request.request_id ||
++        (this.tables.has('pending_turns') &&
++          !this.ctx.storage.sql
++            .exec(
++              'SELECT 1 FROM pending_turns WHERE scope = ? AND request_id = ? LIMIT 1',
++              request.scope,
++              request.request_id,
++            )
++            .raw()
++            .next().done)
++      ) {
++        this.ensureTable('cancelled_turns')
++        this.ctx.storage.sql.exec(
++          'INSERT OR IGNORE INTO cancelled_turns (scope, request_id) VALUES (?, ?)',
++          request.scope,
++          request.request_id,
++        )
++      }
+       this.pushControl({ cancelled: [request.request_id], t: 'sb' })
+       return { cancelled: false, running: true }
+     }
+@@ -1195,7 +1239,7 @@ export function compose<E extends Env>(
+       this.counts.rpcs++
+       const epoch = Lease.current(this.metadata)
+       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+-      this.cancelled.delete(request.request_id)
++      this.forgetCancellation(ownerScope, request.request_id)
+       // A cancelled turn never runs again, so it leaves the queue too: one cancelled while queued
+       // wrote no gate that would clear its row.
+       if (this.tables.has('pending_turns'))
+@@ -1305,8 +1349,9 @@ export function compose<E extends Env>(
+       const epoch = Lease.current(this.metadata)
+       if (epoch !== request.epoch) return { epoch, kind: 'stale' }
+       this.touchLease(epoch, request.request_id)
+-      return this.cancelled.size > 0
+-        ? { cancelled: [...this.cancelled], hand_version: this.handVersion, kind: 'ok' }
++      const cancelled = this.cancellations(ownerScope)
++      return cancelled.length > 0
++        ? { cancelled, hand_version: this.handVersion, kind: 'ok' }
+         : { hand_version: this.handVersion, kind: 'ok' }
+     }
+ 
+@@ -1687,7 +1732,9 @@ export function compose<E extends Env>(
+         return {
+           ...meta,
+           active_running: true,
+-          ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
++          ...(this.cancellations(request.scope).includes(request.request_id)
++            ? { active_cancelled: true }
++            : {}),
+         }
+       }
+       if (request.events !== undefined && request.scope === ownerScope) {
+@@ -1751,13 +1798,6 @@ export function compose<E extends Env>(
+           this.metadata.delete('recovery_failures')
+           if (this.metadata.get('active_request_id') === request.request_id)
+             this.metadata.delete('active_request_id')
+-          if (request.clear_cancelled && this.tables.has('cancelled_turns')) {
+-            this.ctx.storage.sql.exec(
+-              'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
+-              request.scope,
+-              request.request_id,
+-            )
+-          }
+           if (this.leaseRequestId === request.request_id) {
+             this.leaseRequestId = null
+             if (!this.hasRows('pending_turns')) {
+@@ -1773,6 +1813,7 @@ export function compose<E extends Env>(
+             request.report,
+           )
+         }
++        this.forgetCancellation(request.scope, request.request_id)
+         return { kind: 'saved' }
+       })
+     }
+@@ -1978,6 +2019,7 @@ export function compose<E extends Env>(
+               report.report,
+             )
+             this.metadata.delete('recovery_failures')
++            this.forgetCancellation(report.scope, report.request_id)
+             if (this.metadata.get('active_request_id') === report.request_id)
+               this.metadata.delete('active_request_id')
+             if (this.leaseRequestId === report.request_id) {
+@@ -1988,16 +2030,11 @@ export function compose<E extends Env>(
+               }
+             }
+           }
+-          if (request.clear_cancelled !== undefined) {
+-            this.cancelled.delete(request.clear_cancelled)
+-            if (this.tables.has('cancelled_turns')) {
+-              this.ctx.storage.sql.exec(
+-                'DELETE FROM cancelled_turns WHERE scope = ? AND request_id = ?',
+-                ownerScope,
+-                request.clear_cancelled,
+-              )
+-            }
+-          }
++          if (
++            request.clear_cancelled !== undefined &&
++            request.clear_cancelled !== request.turn_report?.request_id
++          )
++            this.forgetCancellation(ownerScope, request.clear_cancelled)
+           if (!this.deleted) {
+             if (request.alarm_ms === null) {
+               if (!this.hasRows('pending_turns')) await this.releaseAlarm().catch(() => undefined)
+@@ -3364,7 +3401,7 @@ export function compose<E extends Env>(
+ 
+     private sideband(scope: string): Lease.Sideband {
+       return {
+-        cancelled: [...this.cancelled],
++        cancelled: this.cancellations(scope),
+         hand_version: this.handVersion,
+         pending_steers: this.pendingSteers(scope),
+         watched: this.isWatched(),
+diff --git a/test/cloudflare-objects.test.ts b/test/cloudflare-objects.test.ts
+index ea87839b9182f3e74f85ca5a5d1d7dfe63ea5ce8..e6a2934bcc58b68fcff044631ea66d748516b7ed 100644
+--- a/test/cloudflare-objects.test.ts
++++ b/test/cloudflare-objects.test.ts
+@@ -292,6 +292,56 @@ describe('Cloudflare session objects in their own script', () => {
+     Assert.equal((await report(running.base, 'split-socket', 'w1')).body.status, 'completed')
+   })
+ 
++  test('Stop survives another restart before the recovery alarm', async () => {
++    const dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-stop-'))
++    const file = await configure(dir)
++    let worker = await launch(dir, file)
++    const calls = async () => {
++      const response = await fetch(worker.base + '/test/requests?session=stop', {
++        headers: authHeaders,
++      })
++      return ((await response.json()) as { requests: unknown[] }).requests.length
++    }
++    try {
++      const first = await turn(
++        worker.base,
++        'stop',
++        { prompt: 'HANG_STREAM', request_id: 'a' },
++        false,
++      )
++      Assert.equal(first.status, 202)
++      for (const deadline = Date.now() + 10_000; (await calls()) === 0; ) {
++        Assert.ok(Date.now() < deadline, 'the turn never reached the model')
++        await new Promise((resolve) => setTimeout(resolve, 25))
++      }
++      await stop(worker)
++      worker = await launch(dir, file)
++      const cancel = await fetch(worker.base + '/sessions/stop/turns/a/cancel', {
++        headers: authHeaders,
++        method: 'POST',
++      })
++      Assert.equal(cancel.status, 202, await cancel.text())
++      await stop(worker)
++      worker = await launch(dir, file)
++      for (const deadline = Date.now() + 20_000; ; ) {
++        const status = (await report(worker.base, 'stop', 'a')).body.status
++        Assert.equal(await calls(), 0, 'recovery called the model after Stop')
++        if (status === 'cancelled') break
++        Assert.ok(Date.now() < deadline, worker.log())
++        await new Promise((resolve) => setTimeout(resolve, 100))
++      }
++      await stop(worker)
++      worker = await launch(dir, file)
++      Assert.equal((await report(worker.base, 'stop', 'a')).body.status, 'cancelled')
++      const next = await turn(worker.base, 'stop', { prompt: 'next', request_id: 'b' })
++      Assert.equal(next.status, 200, await next.text())
++      Assert.equal((await report(worker.base, 'stop', 'b')).body.status, 'completed')
++    } finally {
++      await stop(worker)
++      Fs.rmSync(dir, { force: true, recursive: true })
++    }
++  })
++
+   test('A turn killed with the Worker resumes on the object alarm through the binding', async () => {
+     const killDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-kill-'))
+     const requests = async (base: string) =>
