@@ -37,6 +37,12 @@ const output = <A>(value: A) => Output.asOutput(value) as Output.Output<A, never
 export interface BraintrustAuth {
   /** The {@link TransportPolicy} provided to this group of bindings. */
   readonly transport: TransportPolicy;
+  /** The bound key and API URL, for a request the host or its gateway sends itself. */
+  readonly credentials: Effect.Effect<
+    Effect.Success<Credentials["Service"]>,
+    never,
+    RuntimeContext
+  >;
   /**
    * Runs a distilled Braintrust operation with the bound credentials and HTTP
    * client, under `policy` (the group's {@link TransportPolicy} by default).
@@ -190,6 +196,7 @@ export const bindBraintrust = Effect.gen(function* () {
 
     return {
       transport,
+      credentials,
       authorize: (effect, policy = transport) =>
         effect.pipe(Effect.provide(services), withTransport(policy)),
     } satisfies BraintrustAuth;

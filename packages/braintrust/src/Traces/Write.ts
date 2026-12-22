@@ -1,10 +1,13 @@
 import * as Logs from "@distilled.cloud/braintrust/logs";
 import * as Binding from "alchemy/Binding";
+import * as Gateway from "alchemy/Gateway";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
+import { type SandboxGrantable, SandboxGrantTypeId } from "alchemy/Sandbox";
 import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { TraceData } from "effect/observability/OtlpTracer";
+import * as Redacted from "effect/Redacted";
 import { bindBraintrust } from "../BraintrustBindings.ts";
 import type { FeedbackProjectLogsRequest } from "../Logs/Feedback.ts";
 import type { InsertProjectLogsRequest } from "../Logs/Insert.ts";
@@ -23,8 +26,11 @@ export type ExportAcknowledgement =
   | { readonly _tag: "Accepted"; readonly warning?: string }
   | { readonly _tag: "Partial"; readonly rejectedSpans: number; readonly errorMessage?: string };
 
-/** The trace writes of one project. */
-export interface TraceWriter {
+/**
+ * The trace writes of one project. As a sandbox grant, it lets a program in
+ * the sandbox export its own OpenTelemetry traces to the project.
+ */
+export interface TraceWriter extends SandboxGrantable {
   /**
    * Export OTLP spans, with their own trace and span IDs and timestamps, to
    * the project's logs. `data` is what Effect's OTLP exporter batches.
@@ -94,6 +100,51 @@ export interface TraceWriter {
  * );
  * ```
  *
+ * ### Tracing a program in a sandbox
+ * An agent or CLI that exports OpenTelemetry traces itself can send them to the
+ * project without holding a Braintrust key. Behind a sandbox gateway, the
+ * binding's grant adds the standard `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+ * `OTEL_EXPORTER_OTLP_TRACES_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+ * variables to a command. They point at the gateway, which adds the key and the
+ * project and forwards trace exports only.
+ *
+ * The headers carry a gateway token that expires 15 minutes after the grant is
+ * read. A command that runs longer loses the spans it exports after that.
+ *
+ * The gateway does not read the spans it forwards, so:
+ *
+ * - The program decides what they contain. Claude Code leaves prompts and tool
+ *   input out by default, but puts the signed-in user's email and account IDs
+ *   on every span.
+ * - A span can name another project. Braintrust files a span with a
+ *   `braintrust.parent` attribute under the project it names, whatever project
+ *   the binding is for, if the key can write there. For a sandbox you don't
+ *   trust, bind a key whose permissions cover only this project.
+ *
+ * **Example:** Trace Claude Code
+ * ```typescript
+ * const traces = yield* Braintrust.Traces.Write(project);
+ *
+ * // For each command. A harness that runs an `AI.Process` does this for you.
+ * const { env } = yield* traces[SandboxGrantTypeId].sandbox({
+ *   CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+ *   CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: "1",
+ *   OTEL_TRACES_EXPORTER: "otlp",
+ * });
+ * yield* sandbox.exec(["claude", "-p", "Fix the failing test"], { env });
+ * ```
+ *
+ * **Example:** Keep the key in a Worker's gateway
+ * ```typescript
+ * Braintrust.Traces.WriteHttp.pipe(
+ *   Layer.provide(
+ *     Gateway.only(Braintrust.Traces.Write).pipe(
+ *       Layer.provide(Cloudflare.Workers.SandboxGateway),
+ *     ),
+ *   ),
+ * );
+ * ```
+ *
  * @binding
  * @product Traces
  */
@@ -111,6 +162,10 @@ const acknowledge = ({ partialSuccess }: Logs.ExportOtelTracesResponse): ExportA
   return message === undefined ? { _tag: "Accepted" } : { _tag: "Accepted", warning: message };
 };
 
+const OTLP_TRACES = "otel/v1/traces";
+
+const mention = Effect.succeed("export OpenTelemetry traces to Braintrust");
+
 export const WriteHttp = Layer.effect(
   Write,
   Effect.gen(function* () {
@@ -120,7 +175,7 @@ export const WriteHttp = Layer.effect(
       const writes = writeTransport(auth.transport);
       const feedback = feedbackTransport(auth.transport);
       const projectId = yield* project.id.asEffect();
-      return {
+      const writer = {
         export: Effect.fnUntraced(function* (data: TraceData) {
           const parent = `project_id:${yield* projectId}`;
           const response = yield* auth.authorize(
@@ -143,7 +198,50 @@ export const WriteHttp = Layer.effect(
             feedback,
           );
         }),
-      } satisfies TraceWriter;
+      } satisfies Omit<TraceWriter, typeof SandboxGrantTypeId>;
+      if (globalThis.__ALCHEMY_GATEWAY__) {
+        const origin = yield* Gateway.proxy(
+          `Braintrust.Traces.Write(${project.LogicalId})`,
+          Effect.map(Effect.all([auth.credentials, projectId]), ([{ apiKey, apiBaseUrl }, id]) => ({
+            url: apiBaseUrl.replace(/\/+$/, ""),
+            headers: {
+              authorization: `Bearer ${Redacted.value(apiKey)}`,
+              "x-bt-parent": `project_id:${id}`,
+            },
+            allow: ({ method, path }) => method === "POST" && path === OTLP_TRACES,
+          })),
+        );
+        return {
+          ...writer,
+          [SandboxGrantTypeId]: {
+            mention,
+            sandbox: (env: Readonly<Record<string, string>>) =>
+              Effect.map(origin, ({ url, headers }) => ({
+                env: {
+                  ...env,
+                  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `${url}/${OTLP_TRACES}`,
+                  OTEL_EXPORTER_OTLP_TRACES_HEADERS: Object.entries(headers)
+                    .map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
+                    .join(","),
+                  OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/json",
+                },
+              })),
+          },
+        };
+      }
+      return {
+        ...writer,
+        [SandboxGrantTypeId]: {
+          mention,
+          // Here the exporter's credential is the Braintrust key itself.
+          sandbox: () =>
+            Effect.die(
+              new Error(
+                "Braintrust.Traces.Write gives a sandbox its trace endpoint only through a gateway: provide a SandboxGateway Layer beneath Braintrust.Traces.WriteHttp.",
+              ),
+            ),
+        },
+      };
     });
   }),
 );

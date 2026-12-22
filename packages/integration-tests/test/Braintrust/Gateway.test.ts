@@ -4,6 +4,7 @@ import * as Gateway from "alchemy/Gateway";
 import { Host, makeHost, ProgramConfig } from "alchemy/Gateway/Host";
 import * as Output from "alchemy/Output";
 import { type BaseRuntimeContext, RuntimeContext } from "alchemy/RuntimeContext";
+import { SandboxGrantTypeId } from "alchemy/Sandbox";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
@@ -77,6 +78,31 @@ describe(
       Effect.gen(function* () {
         const { host } = yield* bound({ sandbox: false, only: "GitHub.PushRepository" });
         expect(host).toContain("BRAINTRUST_API_KEY");
+      }),
+    );
+
+    test.effect("a trace writer refuses to give a sandbox its key without a gateway", () =>
+      Effect.gen(function* () {
+        const context: BaseRuntimeContext = {
+          Type: "Test",
+          id: "Host",
+          env: {},
+          get: () => Effect.succeed(undefined),
+          set: (key) => Effect.succeed(key),
+        };
+        const traces = yield* Braintrust.Traces.Write(Braintrust.Project.external("project")).pipe(
+          Effect.provide(Braintrust.Traces.WriteHttp),
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({ BRAINTRUST_RUNTIME_API_KEY: KEY }),
+          ),
+          Effect.provideService(RuntimeContext, context),
+        );
+        const exit = yield* traces[SandboxGrantTypeId]
+          .sandbox({})
+          .pipe(Effect.provideService(RuntimeContext, context), Effect.exit);
+        expect(String(exit)).toContain("only through a gateway");
+        expect(String(exit)).not.toContain(KEY);
       }),
     );
 

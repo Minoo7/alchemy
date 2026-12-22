@@ -55,7 +55,7 @@ export interface BraintrustTelemetryProps {
  * ```
  *
  * @layer
- * @product Traces
+ * @product Telemetry
  */
 export const Telemetry = (props: BraintrustTelemetryProps): Layer.Layer<never> =>
   Layer.unwrap(
