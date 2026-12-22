@@ -137,8 +137,12 @@ export function makeTraces(
   const schedule = (name: string) =>
     retry?.schedule(name, { every: "1 minute", payload: name }) ?? Effect.void;
 
+  /** Wait for the journal writes already queued, so that none lands after what follows. */
+  const settle = (id: string) => Effect.promise(async () => writes.get(id));
+
   return {
     deliver,
+    settle,
     /** Start a delivery beside the caller. */
     start: (name: string) => {
       const work = run(deliver(name)).finally(() => deliveries.delete(work));
@@ -191,7 +195,7 @@ export function makeTraces(
           output: keep("reply", output || undefined),
           error: keep("error", error?.message ?? error),
         };
-        yield* Effect.promise(async () => writes.get(session.id));
+        yield* settle(session.id);
         const at = yield* Clock.currentTimeMillis;
         yield* attempt(() =>
           tables(session.id).traces.end(report.request_id, at, JSON.stringify(entry)),

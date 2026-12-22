@@ -1294,6 +1294,7 @@ function makeEngine(
               driving = false;
               yield* closeIdle;
               if (sandboxes) yield* sandboxes.remove("nc-" + row.id);
+              if (tracing) yield* tracing.settle(row.id);
               yield* attempt(() => tables(row.id).remove(key));
               if (alarm) yield* alarm.cancel(name);
               sessions.delete(name);

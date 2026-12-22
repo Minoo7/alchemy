@@ -230,7 +230,7 @@ const Harness = Nanocode.harness({
 
 `http` is a client that fails on a non-2xx response, such as `HttpClient.filterStatusOk(client)`. An export that fails is sent again with the same trace and span IDs, so make sure the backend replaces a span it already has.
 
-The spans are kept in the session's own database until the export succeeds. A turn resumed after a crash is still one trace. On Cloudflare a Durable Object alarm retries every minute for up to a day. Elsewhere, an unsent trace is sent when its session is next opened. A turn is exported when it ends, so a paused turn has no trace until it finishes or is interrupted.
+The spans are kept in the session's own database until the export succeeds. A turn resumed after a crash is still one trace. On Cloudflare a Durable Object alarm retries every minute for up to a day. Elsewhere, an unsent trace is sent when its session is next opened. A turn is exported when it ends, so a paused turn has no trace until it finishes or is interrupted. Deleting a session deletes the traces it has not sent.
 
 ### Choose what a trace contains
 

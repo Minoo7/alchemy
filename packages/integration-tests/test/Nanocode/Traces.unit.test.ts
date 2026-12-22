@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as AI from "@alchemy.run/ai";
 import { harness, Harness, nativeModel, type TraceOptions } from "@alchemy.run/nanocode";
 import { SqliteStorage } from "@alchemy.run/nanocode/Bun";
@@ -13,23 +14,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { children } from "./fixtures/Children.ts";
 import { Canned, cannedLive } from "./fixtures/Notes.ts";
-
-const spansOf = (batches: readonly TraceData[]) =>
-  batches.flatMap(({ resourceSpans }) =>
-    resourceSpans.flatMap(({ scopeSpans }) =>
-      scopeSpans.flatMap(({ spans }) =>
-        spans.map((span) => ({
-          ...span,
-          attributes: Object.fromEntries(
-            span.attributes.map(({ key, value }) => [
-              key,
-              value.stringValue ?? value.intValue ?? value.doubleValue ?? value.arrayValue,
-            ]),
-          ),
-        })),
-      ),
-    ),
-  );
+import { spansOf } from "./fixtures/Spans.ts";
 
 /** Collects what a harness exports, and waits for the root span that ends each trace. */
 const collector = (fail: () => boolean = () => false) => {
@@ -216,6 +201,25 @@ describe("Nanocode traces", { tags: ["provider:nanocode", "unit"] }, () => {
         return yield* online.spans;
       }).pipe(Effect.provide(live({ export: online.export }, undefined, database)));
       expect(spans).toContainEqual(expect.objectContaining({ ...ids, parentSpanId: undefined }));
+    }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
+  );
+
+  test.live("deleting a session mid-turn leaves nothing of its trace", () =>
+    Effect.gen(function* () {
+      const file = `${yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped()}/traces.db`;
+      const offline = collector(() => true);
+      yield* Effect.gen(function* () {
+        const session = yield* open("deleted");
+        yield* session.prompt("keep-me-out", { requestId: "one" });
+        yield* session.send("keep-me-out");
+        yield* session.delete;
+      }).pipe(Effect.provide(live({ export: offline.export, content: true }, undefined, file)));
+      const tables = yield* Effect.acquireUseRelease(
+        Effect.sync(() => new Database(file, { readonly: true })),
+        (db) => Effect.sync(() => db.query("SELECT name FROM sqlite_master").values().flat()),
+        (db) => Effect.sync(() => db.close()),
+      );
+      expect(tables.filter((name) => String(name).endsWith("traces"))).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
   );
 
