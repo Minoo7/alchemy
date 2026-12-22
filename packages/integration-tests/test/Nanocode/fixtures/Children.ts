@@ -19,6 +19,7 @@ function reply(body: string): { code?: string; text?: string } {
   if (last.includes("tool_result") || last.includes("subagent_completion")) return { text: "done" };
   if (last.includes("work-more")) return { code: 'await tools.submit_result({ output: "more" })' };
   if (last.includes("spawn-child")) return { code: spawn };
+  if (last.includes("call-missing")) return { code: 'await tools["patient name"]({})' };
   if (last.includes("Return the child marker."))
     return { code: 'await tools.submit_result({ output: "child-ok" })' };
   return { text: "ok" };

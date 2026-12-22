@@ -5,6 +5,7 @@ import { SqliteStorage } from "@alchemy.run/nanocode/Bun";
 import { describe, expect, test } from "@alchemy.run/test";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -37,15 +38,17 @@ const collector = (fail: () => boolean = () => false) => {
   };
 };
 
-const native = nativeModel(Canned, {
-  provider: "claude",
-  model: "claude-haiku-5-5",
-  code_mode: true,
-  claude_orchestration: "code_mode",
-  subagents: true,
-  subagent_budgets: true,
-  dispatch: children,
-});
+const nativeWith = (dispatch: typeof children) =>
+  nativeModel(Canned, {
+    provider: "claude",
+    model: "claude-haiku-5-5",
+    code_mode: true,
+    claude_orchestration: "code_mode",
+    subagents: true,
+    subagent_budgets: true,
+    dispatch,
+  });
+const native = nativeWith(children);
 
 const live = (
   traces: TraceOptions,
@@ -90,6 +93,7 @@ describe("Nanocode traces", { tags: ["provider:nanocode", "unit"] }, () => {
         expect(models).toHaveLength(3);
         expect(models[0]!.attributes).toMatchObject({
           "gen_ai.operation.name": "chat",
+          "gen_ai.provider.name": "anthropic",
           "gen_ai.request.model": "claude-haiku-5-5",
           "gen_ai.usage.input_tokens": 1000,
           "gen_ai.usage.output_tokens": 1000,
@@ -203,6 +207,116 @@ describe("Nanocode traces", { tags: ["provider:nanocode", "unit"] }, () => {
       expect(spans).toContainEqual(expect.objectContaining({ ...ids, parentSpanId: undefined }));
     }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
   );
+
+  test.live("a stricter content policy applies to a trace stored under a looser one", () =>
+    Effect.gen(function* () {
+      const database = `${yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped()}/traces.db`;
+      const offline = collector(() => true);
+      const online = collector();
+      yield* Effect.gen(function* () {
+        yield* (yield* open("policy")).prompt("old secret", { requestId: "one" });
+        yield* offline.attempted;
+      }).pipe(Effect.provide(live({ export: offline.export, content: true }, undefined, database)));
+      yield* Effect.gen(function* () {
+        yield* (yield* open("policy")).prompt("new secret", { requestId: "two" });
+        const spans = yield* online.spans;
+        expect(spans.map((span) => span.attributes["nanocode.request.id"])).toContain("one");
+        expect(JSON.stringify(online.batches)).not.toContain("secret");
+      }).pipe(Effect.provide(live({ export: online.export }, undefined, database)));
+    }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
+  );
+
+  test.live("a backend that times out is asked once per delivery", () =>
+    Effect.gen(function* () {
+      const database = `${yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped()}/traces.db`;
+      const offline = collector(() => true);
+      yield* Effect.gen(function* () {
+        const session = yield* open("stalled");
+        for (const requestId of ["one", "two", "three"]) yield* session.prompt("hi", { requestId });
+      }).pipe(Effect.provide(live({ export: offline.export }, undefined, database)));
+      let asked = 0;
+      const stalled = () =>
+        Effect.suspend(() => {
+          asked++;
+          return Effect.fail(new Cause.TimeoutError());
+        });
+      yield* Effect.gen(function* () {
+        yield* (yield* open("stalled")).snapshot;
+      }).pipe(Effect.provide(live({ export: stalled }, undefined, database)));
+      expect(asked).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(BunServices.layer)),
+  );
+
+  test.live("attributes that throw never fail a session", () => {
+    const sink = collector();
+    return Effect.gen(function* () {
+      expect((yield* (yield* open("attributes")).prompt("hello")).text).toBe("Noted.");
+      expect(yield* sink.spans).toHaveLength(2);
+    }).pipe(
+      Effect.provide(
+        live({
+          export: sink.export,
+          attributes: () => {
+            throw new Error("no prompt saved");
+          },
+        }),
+      ),
+    );
+  });
+
+  test.live("a failed subagent ends its span with the error", () => {
+    const sink = collector();
+    const failing = nativeWith(async (request, ...rest) => {
+      const body = new TextDecoder().decode(request.body as Uint8Array);
+      const last = JSON.stringify(JSON.parse(body).messages.at(-1));
+      return last.includes("Return the child marker.") && !last.includes("tool_result")
+        ? Response.json(
+            { type: "error", error: { type: "invalid_request_error", message: "child refused" } },
+            { status: 400 },
+          )
+        : children(request, ...rest);
+    });
+    return Effect.gen(function* () {
+      yield* (yield* open("child")).prompt("spawn-child");
+      const child = (yield* sink.spans).find((span) => span.name === "invoke_agent subagent")!;
+      expect(child.attributes["nanocode.status"]).toBe("failed");
+      expect(child.attributes["error.type"]).toBe("subagent_error");
+      expect(child.status.code).toBe(2);
+      expect(child.status.message).toContain("child refused");
+    }).pipe(Effect.provide(live({ export: sink.export, content: true }, failing)));
+  });
+
+  test.live("a tool name a script made up is not exported", () => {
+    const sink = collector();
+    return Effect.gen(function* () {
+      yield* (yield* open("names")).prompt("call-missing");
+      const spans = yield* sink.spans;
+      expect(spans.map((span) => span.name)).toContain("execute_tool unknown");
+      expect(JSON.stringify(sink.batches)).not.toContain("patient name");
+    }).pipe(Effect.provide(live({ export: sink.export }, native)));
+  });
+
+  test.live("a session deleted while it is exported sends nothing more", () => {
+    const started = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    let asked = 0;
+    const slow = () =>
+      Effect.suspend(() => {
+        asked++;
+        Deferred.doneUnsafe(started, Effect.void);
+        return Deferred.await(release);
+      });
+    return Effect.gen(function* () {
+      const session = yield* open("gone");
+      yield* session.prompt("one", { requestId: "one" });
+      yield* Deferred.await(started);
+      yield* session.prompt("two", { requestId: "two" });
+      yield* session.delete;
+      yield* Deferred.succeed(release, undefined);
+      yield* Effect.sleep("200 millis");
+      expect(asked).toBe(1);
+    }).pipe(Effect.provide(live({ export: slow })));
+  });
 
   test.live("deleting a session mid-turn leaves nothing of its trace", () =>
     Effect.gen(function* () {

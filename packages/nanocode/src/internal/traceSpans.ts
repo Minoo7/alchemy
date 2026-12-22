@@ -7,6 +7,23 @@ import type { Entry } from "./traceEntries.ts";
 type OtlpSpan = TraceData["resourceSpans"][number]["scopeSpans"][number]["spans"][number];
 type Attributes = Record<string, unknown>;
 
+/** What the traces of a session need of its stored identity. */
+export interface TracedSession {
+  readonly id: string;
+  readonly active?: string;
+  /** Set when Nanocode calls the model itself. */
+  readonly native?: { readonly provider: string; readonly model: string };
+  /** Attributes of the session's own model calls. */
+  readonly trace?: Readonly<Record<string, string>>;
+}
+
+// The provider names OpenTelemetry's `gen_ai` conventions define.
+const providers: Record<string, string | undefined> = {
+  claude: "anthropic",
+  codex: "openai",
+  antigravity: "gcp.gemini",
+};
+
 /** A finished span. Keys are unique in the turn, and "" is the turn itself. */
 export interface TurnSpan {
   readonly key: string;
@@ -56,11 +73,13 @@ export class TurnSpans {
   private readonly request: string;
   /** Attributes of the session's own model calls. */
   private readonly attributes: Attributes;
+  private readonly native: TracedSession["native"];
 
-  constructor(conversation: string, request: string, attributes: Attributes = {}) {
-    this.conversation = conversation;
+  constructor({ id, trace = {}, native }: TracedSession, request: string) {
+    this.conversation = id;
     this.request = request;
-    this.attributes = attributes;
+    this.attributes = trace;
+    this.native = native;
   }
 
   push(at: number, entry: Entry) {
@@ -77,6 +96,7 @@ export class TurnSpans {
         return this.model(at, entry, agent);
       case "text": {
         const open = agent.model;
+        if (entry.text === undefined) return;
         if (open && open.index === entry.index)
           open.parts.push({ type: "text", content: entry.text });
         else agent.early.push(entry);
@@ -119,7 +139,7 @@ export class TurnSpans {
     const { usage } = entry;
     const parts = agent.early
       .filter(({ index }) => index === entry.index)
-      .map(({ text }): Part => ({ type: "text", content: text }));
+      .flatMap(({ text }): Part[] => (text === undefined ? [] : [{ type: "text", content: text }]));
     agent.early = [];
     agent.model = {
       index: entry.index,
@@ -134,6 +154,11 @@ export class TurnSpans {
         end: at,
         attributes: {
           "gen_ai.operation.name": "chat",
+          "gen_ai.provider.name":
+            entry.agent === undefined || entry.model === this.native?.model
+              ? providers[this.native?.provider ?? ""]
+              : undefined,
+          "gen_ai.conversation.id": this.conversation,
           "gen_ai.request.model": entry.model,
           "gen_ai.response.id": entry.id,
           "gen_ai.response.finish_reasons": entry.status && [entry.status],
@@ -142,7 +167,7 @@ export class TurnSpans {
           "gen_ai.usage.input_tokens": usage?.input,
           "gen_ai.usage.output_tokens": usage?.output,
           "gen_ai.usage.cache_read.input_tokens": usage?.cacheRead,
-          "gen_ai.usage.cache_creation.input_tokens": usage?.cacheWrite,
+          "gen_ai.usage.cache_write.input_tokens": usage?.cacheWrite,
           "gen_ai.usage.reasoning.output_tokens": usage?.reasoning,
           ...(entry.agent === undefined ? this.attributes : {}),
         },
@@ -239,6 +264,10 @@ export class TurnSpans {
           "gen_ai.input.messages": said("user", spawn?.input),
           "gen_ai.output.messages": said("assistant", settled?.output),
         },
+        error:
+          settled?.state === "failed"
+            ? { type: "subagent_error", message: settled.error }
+            : undefined,
       });
     const settled = entry.status === "completed" || entry.status === "cancelled";
     this.finished.push({

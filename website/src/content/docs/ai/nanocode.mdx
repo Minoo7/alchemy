@@ -230,21 +230,35 @@ const Harness = Nanocode.harness({
 
 `http` is a client that fails on a non-2xx response, such as `HttpClient.filterStatusOk(client)`. An export that fails is sent again with the same trace and span IDs, so make sure the backend replaces a span it already has.
 
-The spans are kept in the session's own database until the export succeeds. A turn resumed after a crash is still one trace. On Cloudflare a Durable Object alarm retries every minute for up to a day. Elsewhere, an unsent trace is sent when its session is next opened. A turn is exported when it ends, so a paused turn has no trace until it finishes or is interrupted. Deleting a session deletes the traces it has not sent.
+The spans are kept in the session's own database until the export succeeds. A turn resumed after a crash is still one trace. On Cloudflare a Durable Object alarm retries every minute for up to a day. Elsewhere, an unsent trace is sent when its session is next opened. A turn is exported when it ends, so a paused turn has no trace until it finishes or is interrupted. Deleting a session deletes the traces it has not sent. On Cloudflare, so does deploying without `traces`.
 
 ### Choose what a trace contains
 
-By default a trace has names, times, counts and IDs, and no text. Set `content` to `true` to record prompts, replies, tool arguments, tool results and error messages, or pass a function that returns the text to keep:
+By default a trace has names, times, counts and IDs, and no text. Set `content` to `true` to record text, or pass a function that returns the text to keep:
 
 ```typescript
 traces: {
   export,
-  content: ({ kind, text, tool }) =>
-    kind === "tool_result" && tool === "read_patient" ? undefined : redact(text),
+  content: ({ kind, text }) => (kind === "prompt" || kind === "reply" ? redact(text) : undefined),
 },
 ```
 
-The function runs before anything is stored. If it throws, the text is left out. Each text is cut at 65,536 characters.
+`kind` is `prompt` or `reply` for the turn, `completion` for one model call, `tool_arguments` or `tool_result` for a tool, `subagent` for a child's task and output, and `error` for an error message. A tool's text also names the `tool`. In Code Mode, a cell's text arrives under the tool `exec` or `wait` and can repeat what any tool it called returned, so allow the tools you want instead of excluding the ones you don't.
+
+The function runs before anything is stored, and on the stored text again before it is exported, so a stricter policy also covers traces still waiting to be sent. If it throws, the text is left out. Each text is cut at 65,536 characters.
+
+### Add attributes to model calls
+
+`attributes` returns extra attributes for a session's own model calls, such as the version of the prompt its instructions came from:
+
+```typescript
+traces: {
+  export,
+  attributes: ({ name, id }) => ({ "prompt.version": "2026-12-22" }),
+},
+```
+
+It is read once, when the session is first opened. Its subagents' calls don't carry these attributes.
 
 ### Attach feedback to a turn
 

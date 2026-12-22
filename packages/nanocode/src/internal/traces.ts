@@ -1,6 +1,7 @@
 import type { EngineValues } from "@alchemy.run/ai/Harness";
 import type { Callback } from "alchemy/Callback";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { TraceData } from "effect/observability/OtlpTracer";
@@ -8,8 +9,8 @@ import * as Semaphore from "effect/Semaphore";
 import type { Contracts } from "nanocode-ts";
 import { failure } from "../Runtime.ts";
 import type { store } from "./store.ts";
-import { capture, entryOf, type Entry, type TraceContent } from "./traceEntries.ts";
-import { otlp, traceOf, TurnSpans, type TurnSpan } from "./traceSpans.ts";
+import { entryOf, redactor, textOf, type Entry, type TraceContent } from "./traceEntries.ts";
+import { otlp, traceOf, TurnSpans, type TracedSession, type TurnSpan } from "./traceSpans.ts";
 
 /** Trace export of a harness's turns. */
 export interface TraceOptions {
@@ -21,8 +22,8 @@ export interface TraceOptions {
   /**
    * What the spans say of prompts, replies, tool arguments, tool results and
    * errors. By default nothing. `true` records them as they are. A function
-   * returns the text to record, or `undefined` to leave it out, and runs
-   * before anything is stored.
+   * returns the text to record, or `undefined` to leave it out. It runs before
+   * anything is stored, and on the stored text again before it is exported.
    * @default false
    */
   readonly content?: boolean | ((content: TraceContent) => string | undefined);
@@ -37,19 +38,30 @@ export interface TraceOptions {
   }) => Readonly<Record<string, string>>;
 }
 
-/** What the traces of a session need of its stored identity. */
-export interface TracedSession {
-  readonly id: string;
-  readonly active?: string;
-  readonly trace?: Readonly<Record<string, string>>;
-}
-
 const pageSize = 64;
 /** Characters of one export. The spans' own text is at most four bytes each. */
 const batchSize = 2_000_000;
 const dayMillis = 86_400_000;
 
 const attempt = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call, catch: failure });
+
+type Stored = Pick<ReturnType<typeof store>, "tables"> & { readonly values: EngineValues };
+
+const warn = (message: string) => (cause: unknown) => Effect.logWarning(message, cause);
+
+const storedSession = ({ values }: Stored, name: string) =>
+  Effect.map(values.get("session:" + name), (stored) =>
+    stored ? (JSON.parse(stored) as TracedSession) : undefined,
+  );
+
+/** Drops the traces a session has yet to send, for a harness that no longer exports any. */
+export const discard = (stored: Stored, name: string) =>
+  Effect.gen(function* () {
+    const session = yield* storedSession(stored, name);
+    if (!session) return;
+    const { traces } = stored.tables(session.id);
+    for (const { turn } of yield* attempt(traces.ended)) yield* attempt(() => traces.clear(turn));
+  }).pipe(Effect.catchCause(warn("Nanocode could not discard traces")));
 
 /**
  * A turn's events are journaled in the session's own database as they are
@@ -58,81 +70,98 @@ const attempt = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call
  */
 export function makeTraces(
   options: TraceOptions,
-  { tables, values }: Pick<ReturnType<typeof store>, "tables"> & { readonly values: EngineValues },
+  stored: Stored,
   run: <A>(effect: Effect.Effect<A, never, RuntimeContext>) => Promise<A>,
 ) {
-  const keep = capture(options.content);
+  const { tables } = stored;
+  const redact = redactor(options.content);
   const writes = new Map<string, Promise<unknown>>();
   const delivering = new Map<string, Semaphore.Semaphore>();
+  const waiting = new Set<string>();
   const deliveries = new Set<Promise<void>>();
   let retry: Callback<string> | undefined;
-
-  const warn = (message: string) => (cause: unknown) => Effect.logWarning(message, cause);
 
   const send = (data: TraceData) =>
     options
       .export(data)
       .pipe(Effect.timeout("30 seconds"), Effect.withTracerEnabled(false), Effect.asVoid);
 
-  const sendTurn = Effect.fnUntraced(function* (session: TracedSession, turn: string) {
+  /** Whether the turn was sent. It isn't when its session is deleted meanwhile. */
+  const sendTurn = Effect.fnUntraced(function* (
+    name: string,
+    session: TracedSession,
+    turn: string,
+  ) {
     const { traceId } = yield* traceOf(session.id, turn);
     const { traces } = tables(session.id);
-    const spans = new TurnSpans(session.id, turn, session.trace);
+    const spans = new TurnSpans(session, turn);
     let batch: TurnSpan[] = [];
     let size = 0;
     let after = 0;
+    const flush = Effect.gen(function* () {
+      if ((yield* storedSession(stored, name))?.id !== session.id) return false;
+      yield* send(yield* otlp(traceId, batch));
+      batch = [];
+      size = 0;
+      return true;
+    });
     while (true) {
       const page = yield* attempt(() => traces.page(turn, after, pageSize));
       for (const { seq, at, entry } of page) {
         after = seq;
-        spans.push(at, JSON.parse(entry) as Entry);
+        spans.push(at, redact(JSON.parse(entry) as Entry));
       }
       for (const span of spans.finished) {
         const length = JSON.stringify(span).length;
-        if (batch.length && size + length > batchSize) {
-          yield* send(yield* otlp(traceId, batch));
-          batch = [];
-          size = 0;
-        }
+        if (batch.length && size + length > batchSize && !(yield* flush)) return false;
         batch.push(span);
         size += length;
       }
       spans.finished = [];
       if (page.length < pageSize) break;
     }
-    if (batch.length) yield* send(yield* otlp(traceId, batch));
+    return !batch.length || (yield* flush);
   });
 
-  /** Export the finished turns of a session, then stop retrying when none is left. */
-  const deliver = (name: string): Effect.Effect<void, never, RuntimeContext> => {
-    let lock = delivering.get(name);
-    if (!lock) delivering.set(name, (lock = Semaphore.makeUnsafe(1)));
-    return Effect.gen(function* () {
-      const stored = yield* values.get("session:" + name);
-      if (!stored) return yield* retry?.cancel(name) ?? Effect.void;
-      const session = JSON.parse(stored) as TracedSession;
-      const { traces } = tables(session.id);
-      for (const { turn, at } of yield* attempt(traces.ended)) {
-        // A turn is saved after its journal ends. Until then it may finish again.
-        const sent =
-          turn === session.active
-            ? false
-            : yield* sendTurn(session, turn).pipe(
-                Effect.as(true),
-                Effect.catchCause((cause) =>
-                  Effect.as(warn("Nanocode could not export a trace")(cause), false),
-                ),
-              );
-        const expired = (yield* Clock.currentTimeMillis) - at > dayMillis;
-        if (!sent && expired) yield* Effect.logWarning("Nanocode dropped a trace after a day");
-        if (sent || expired) yield* attempt(() => traces.clear(turn));
-      }
-      if (!retry || (yield* attempt(traces.ended)).length) return;
-      yield* retry.cancel(name);
-      // A turn that ended meanwhile scheduled the callback just cancelled.
-      if ((yield* attempt(traces.ended)).length) yield* schedule(name);
-    }).pipe(Effect.catchCause(warn("Nanocode could not deliver traces")), lock.withPermits(1));
-  };
+  /**
+   * Export the finished turns of a session, then stop retrying when none is
+   * left. A backend that doesn't answer ends the delivery, which may be
+   * holding the only alarm of a Durable Object.
+   */
+  const deliver = (name: string): Effect.Effect<void, never, RuntimeContext> =>
+    Effect.suspend(() => {
+      // The delivery already waiting reads the journal when it starts.
+      if (waiting.has(name)) return Effect.void;
+      waiting.add(name);
+      let lock = delivering.get(name);
+      if (!lock) delivering.set(name, (lock = Semaphore.makeUnsafe(1)));
+      return Effect.gen(function* () {
+        waiting.delete(name);
+        const session = yield* storedSession(stored, name);
+        if (!session) return yield* retry?.cancel(name) ?? Effect.void;
+        const { traces } = tables(session.id);
+        for (const { turn, at } of yield* attempt(traces.ended)) {
+          let stalled = false;
+          // A turn is saved after its journal ends. Until then it may finish again.
+          const sent =
+            turn !== session.active &&
+            (yield* sendTurn(name, session, turn).pipe(
+              Effect.catchCause((cause) => {
+                stalled = cause.pipe(Cause.squash, Cause.isTimeoutError);
+                return Effect.as(warn("Nanocode could not export a trace")(cause), false);
+              }),
+            ));
+          const expired = (yield* Clock.currentTimeMillis) - at > dayMillis;
+          if (!sent && expired) yield* Effect.logWarning("Nanocode dropped a trace after a day");
+          if (sent || expired) yield* attempt(() => traces.clear(turn));
+          if (stalled) return;
+        }
+        if (!retry || (yield* attempt(traces.ended)).length) return;
+        yield* retry.cancel(name);
+        // A turn that ended meanwhile scheduled the callback just cancelled.
+        if ((yield* attempt(traces.ended)).length) yield* schedule(name);
+      }).pipe(Effect.catchCause(warn("Nanocode could not deliver traces")), lock.withPermits(1));
+    });
 
   const schedule = (name: string) =>
     retry?.schedule(name, { every: "1 minute", payload: name }) ?? Effect.void;
@@ -158,15 +187,21 @@ export function makeTraces(
     retryWith: (callback: Callback<string>) => {
       retry = callback;
     },
-    attributes: options.attributes,
+    /** The attributes to keep with a new session. */
+    attributes: (session: { readonly name: string; readonly id: string }) =>
+      Effect.try({ try: () => options.attributes?.(session), catch: failure }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.as(warn("Nanocode could not read trace attributes")(cause), undefined),
+        ),
+      ),
     /** Journal published events. The SDK publishes from inside a host call, so this never waits. */
     record: (session: TracedSession, events: readonly Contracts.LoggedEvent[], model?: string) => {
       const turn = session.active;
       if (turn === undefined) return;
       const write = async () => {
         const entries = events.flatMap((event) => {
-          const entry = entryOf(event, keep, model);
-          return entry ? [{ at: event.created_at, entry: JSON.stringify(entry) }] : [];
+          const entry = entryOf(event, model);
+          return entry ? [{ at: event.created_at, entry: JSON.stringify(redact(entry)) }] : [];
         });
         if (entries.length) await tables(session.id).traces.append(turn, entries);
       };
@@ -187,14 +222,14 @@ export function makeTraces(
     ): Effect.Effect<void, never, RuntimeContext> =>
       Effect.gen(function* () {
         const error = report.error as { code?: unknown; message?: unknown } | null | undefined;
-        const entry: Entry = {
+        const entry = redact({
           type: "end",
           status: report.status,
           code: typeof error?.code === "string" ? error.code : undefined,
-          input: keep("prompt", input),
-          output: keep("reply", output || undefined),
-          error: keep("error", error?.message ?? error),
-        };
+          input,
+          output: output || undefined,
+          error: textOf(error?.message ?? error),
+        });
         yield* settle(session.id);
         const at = yield* Clock.currentTimeMillis;
         yield* attempt(() =>

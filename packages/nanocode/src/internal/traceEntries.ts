@@ -1,7 +1,11 @@
 import type { Contracts } from "nanocode-ts";
 import { agentEvent, toolResult } from "./history.ts";
 
-/** Text of a session a trace may carry, with where it comes from. */
+/**
+ * Text of a session a trace may carry, with where it comes from: a turn's
+ * `prompt` and `reply`, a model's `completion`, a tool's arguments and result,
+ * a `subagent`'s task and output, or an `error` message.
+ */
 export interface TraceContent {
   readonly kind:
     | "prompt"
@@ -12,7 +16,10 @@ export interface TraceContent {
     | "subagent"
     | "error";
   readonly text: string;
-  /** The tool of `tool_arguments` and `tool_result`. */
+  /**
+   * The tool of `tool_arguments` and `tool_result`. A Code Mode cell is the tool
+   * `exec` or `wait`, and its text can repeat what any tool it called returned.
+   */
   readonly tool?: string;
 }
 
@@ -39,7 +46,7 @@ export type Entry = { readonly agent?: number } & (
       readonly failed?: boolean;
       readonly error?: string;
     }
-  | { readonly type: "text"; readonly index?: number; readonly text: string }
+  | { readonly type: "text"; readonly index?: number; readonly text?: string }
   | {
       readonly type: "call";
       readonly id: string;
@@ -68,6 +75,7 @@ export type Entry = { readonly agent?: number } & (
       readonly agent: number;
       readonly state: string;
       readonly output?: string;
+      readonly error?: string;
     }
   | {
       readonly type: "end";
@@ -91,22 +99,66 @@ export const traced = [
 
 const limit = 65_536;
 
-/** Apply the capture policy to one text. Text is dropped unless the policy returns it. */
-export const capture =
+/** Decides one text. Text is dropped unless the policy returns it. */
+const capture =
   (content: boolean | ((content: TraceContent) => string | undefined) | undefined) =>
-  (kind: TraceContent["kind"], value: unknown, tool?: string): string | undefined => {
-    if (!content || value === undefined || value === null) return;
-    const text = typeof value === "string" ? value : JSON.stringify(value);
+  (kind: TraceContent["kind"], text: string | undefined, tool?: string): string | undefined => {
+    if (!content || text === undefined) return;
     try {
       const kept = content === true ? text : content({ kind, text, tool });
       if (typeof kept !== "string") return;
       return kept.length > limit
-        ? `${kept.slice(0, limit)}… [${kept.length - limit} characters omitted]`
+        ? `${kept.slice(0, limit - 64)}… [${kept.length - limit + 64} characters omitted]`
         : kept;
     } catch {
       // A redactor that fails must not let the text through.
     }
   };
+
+/**
+ * Applies the content policy to an entry. An entry passes before it is stored
+ * and again before it is exported, by when the policy may be a stricter one.
+ */
+export const redactor = (content: Parameters<typeof capture>[0]) => {
+  const keep = capture(content);
+  return (entry: Entry): Entry => {
+    switch (entry.type) {
+      case "run":
+        return entry;
+      case "model":
+        return { ...entry, error: keep("error", entry.error) };
+      case "text":
+        return { ...entry, text: keep("completion", entry.text) };
+      case "call":
+        return { ...entry, input: keep("tool_arguments", entry.input, entry.tool) };
+      case "result":
+        return { ...entry, output: keep("tool_result", entry.output, entry.tool) };
+      case "spawn":
+        return { ...entry, input: keep("subagent", entry.input) };
+      case "settled":
+        return {
+          ...entry,
+          output: keep("subagent", entry.output),
+          error: keep("error", entry.error),
+        };
+      case "end":
+        return {
+          ...entry,
+          input: keep("prompt", entry.input),
+          output: keep("reply", entry.output),
+          error: keep("error", entry.error),
+        };
+    }
+  };
+};
+
+/** A value as the text of an entry. */
+export const textOf = (value: unknown): string | undefined =>
+  value === undefined || value === null
+    ? undefined
+    : typeof value === "string"
+      ? value
+      : JSON.stringify(value);
 
 type Payload = Record<string, unknown>;
 
@@ -115,7 +167,7 @@ interface Update {
   id: number;
   agent: { id: number; parent?: number | null; task?: string };
   event: { type: string; payload: Payload };
-  status: { state: string; output?: unknown };
+  status: { state: string; output?: unknown; error?: unknown };
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -137,14 +189,13 @@ function usageOf(value: unknown): Usage | undefined {
   };
 }
 
-function agentEntry(
-  type: string,
-  p: Payload,
-  keep: ReturnType<typeof capture>,
-  model?: string,
-): Entry | undefined {
+// Code Mode reports whatever name a script called, even one no tool has.
+const toolName = (value: unknown) =>
+  typeof value === "string" && /^[\w.:/-]{1,128}$/.test(value) ? value : "unknown";
+
+function agentEntry(type: string, p: Payload, model?: string): Entry | undefined {
   const id = String(p.call_id);
-  const tool = String(p.tool);
+  const tool = toolName(p.tool);
   // A nested Code Mode call names its cell, or carries it in its own ID.
   const parent = text(p.parent_call_id) ?? (id.includes("/") ? id.split("/", 1)[0] : undefined);
   switch (type) {
@@ -165,17 +216,13 @@ function agentEntry(
         status: text(p.status),
         usage: usageOf(p.usage),
         failed: type === "model.call.failed" || undefined,
-        error: keep("error", p.error),
+        error: textOf(p.error),
       };
     }
-    case "assistant.message": {
-      const kept = keep("completion", p.text);
-      return kept === undefined
-        ? undefined
-        : { type: "text", index: number(p.model_call_index), text: kept };
-    }
+    case "assistant.message":
+      return { type: "text", index: number(p.model_call_index), text: textOf(p.text) };
     case "tool.call":
-      return { type: "call", id, parent, tool, input: keep("tool_arguments", p.arguments, tool) };
+      return { type: "call", id, parent, tool, input: textOf(p.arguments) };
     case "tool.result": {
       const { output, isError } = toolResult(p);
       const spawned = (p.structured_result as { agent_id?: unknown } | null | undefined)?.agent_id;
@@ -186,11 +233,7 @@ function agentEntry(
         tool,
         ms: ms(p.duration_ns),
         failed: isError,
-        output: keep(
-          "tool_result",
-          p.structured_result ?? (typeof p.result === "string" ? p.result : output),
-          tool,
-        ),
+        output: textOf(p.structured_result ?? (typeof p.result === "string" ? p.result : output)),
         spawned: tool === "spawn_agent" ? number(spawned) : undefined,
       };
     }
@@ -198,13 +241,9 @@ function agentEntry(
 }
 
 /** The journal entry of a published event, if a trace shows it. `model` names an Effect model. */
-export function entryOf(
-  event: Contracts.LoggedEvent,
-  keep: ReturnType<typeof capture>,
-  model?: string,
-): Entry | undefined {
+export function entryOf(event: Contracts.LoggedEvent, model?: string): Entry | undefined {
   const own = agentEvent(event);
-  if (own) return agentEntry(own.type, own.payload, keep, model);
+  if (own) return agentEntry(own.type, own.payload, model);
   const envelope = event.event as { source?: string; update?: Update } | undefined;
   if (envelope?.source !== "subagent" || !envelope.update) return;
   const { update } = envelope;
@@ -214,10 +253,10 @@ export function entryOf(
         type: "spawn",
         agent: update.agent.id,
         parent: update.agent.parent ?? undefined,
-        input: keep("subagent", update.agent.task),
+        input: textOf(update.agent.task),
       };
     case "event": {
-      const entry = agentEntry(update.event.type, update.event.payload, keep);
+      const entry = agentEntry(update.event.type, update.event.payload);
       return entry && { ...entry, agent: update.id };
     }
     case "completion":
@@ -225,7 +264,8 @@ export function entryOf(
         type: "settled",
         agent: update.id,
         state: update.status.state,
-        output: keep("subagent", update.status.output),
+        output: textOf(update.status.output),
+        error: textOf(update.status.error),
       };
   }
 }

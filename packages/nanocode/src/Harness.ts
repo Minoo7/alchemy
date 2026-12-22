@@ -44,7 +44,7 @@ import { store } from "./internal/store.ts";
 import { modelCall, timings, type SessionMetric, type Metric } from "./internal/telemetry.ts";
 import { toolset } from "./internal/tools.ts";
 import { traced } from "./internal/traceEntries.ts";
-import { makeTraces, type TraceOptions } from "./internal/traces.ts";
+import { discard, makeTraces, type TraceOptions } from "./internal/traces.ts";
 import { traceOf } from "./internal/traceSpans.ts";
 import { Native, ToolSession } from "./Native.ts";
 import { failure, open as openRuntime, sqlHost, Storage } from "./Runtime.ts";
@@ -310,12 +310,17 @@ function makeEngine(
               if (session.state) yield* session.state;
             }, Effect.orDie),
           ).pipe(Effect.provide(callbacks));
-          if (tracing)
-            tracing.retryWith(
-              yield* makeCallback("nanocode:traces", tracing.deliver).pipe(
-                Effect.provide(callbacks),
-              ),
-            );
+          // A retry may still be scheduled when `traces` is removed.
+          const retry: Callback<string> = yield* makeCallback(
+            "nanocode:traces",
+            tracing?.deliver ??
+              ((name: string) =>
+                Effect.andThen(
+                  discard({ tables, values }, name),
+                  Effect.orDie(retry.cancel(name)),
+                )),
+          ).pipe(Effect.provide(callbacks));
+          tracing?.retryWith(retry);
         }),
       );
     }
@@ -481,7 +486,7 @@ function makeEngine(
           size: 0,
           native: (yield* resolveModel(selected)).native?.identity,
         };
-        entry.trace = tracing?.attributes?.({ name, id: entry.id });
+        entry.trace = tracing && (yield* tracing.attributes({ name, id: entry.id }));
         yield* save(entry);
         current = entry;
         return entry;
