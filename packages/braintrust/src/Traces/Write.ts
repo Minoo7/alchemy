@@ -108,6 +108,10 @@ export interface TraceWriter extends SandboxGrantable {
  * variables to a command. They point at the gateway, which adds the key and the
  * project and forwards trace exports only.
  *
+ * The protocol is `http/protobuf` unless the command already sets `http/json`.
+ * The variables hold one endpoint, so a command given two projects exports to
+ * the last one only.
+ *
  * The headers carry a gateway token that expires 15 minutes after the grant is
  * read. A command that runs longer loses the spans it exports after that.
  *
@@ -223,7 +227,8 @@ export const WriteHttp = Layer.effect(
                   OTEL_EXPORTER_OTLP_TRACES_HEADERS: Object.entries(headers)
                     .map(([name, value]) => `${name}=${encodeURIComponent(value)}`)
                     .join(","),
-                  OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/json",
+                  OTEL_EXPORTER_OTLP_TRACES_PROTOCOL:
+                    env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL ?? "http/protobuf",
                 },
               })),
           },

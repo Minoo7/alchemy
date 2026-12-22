@@ -45,6 +45,27 @@ const batch = (spanId: string, name: string, now: number) => ({
   ],
 });
 
+/** The same export as OTLP's protobuf encoding, the one every OpenTelemetry SDK has. */
+const protobuf = (spanId: string, name: string, now: number) => {
+  const field = (id: number, bytes: Uint8Array) => [(id << 3) | 2, bytes.length, ...bytes];
+  const fixed64 = (id: number, value: bigint) => {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setBigUint64(0, value, true);
+    return [(id << 3) | 1, ...bytes];
+  };
+  const start = BigInt(now) * 1_000_000n;
+  const span = [
+    ...field(1, Uint8Array.fromHex(TRACE_ID)),
+    ...field(2, Uint8Array.fromHex(spanId)),
+    ...field(5, new TextEncoder().encode(name)),
+    ...fixed64(7, start),
+    ...fixed64(8, start + 5_000_000n),
+  ];
+  const scopeSpans = field(2, Uint8Array.from(span));
+  const resourceSpans = field(2, Uint8Array.from(scopeSpans));
+  return Uint8Array.from(field(1, Uint8Array.from(resourceSpans)));
+};
+
 test.provider(
   "a sandbox exports OpenTelemetry traces through the gateway without a Braintrust key",
   (stack) =>
@@ -81,7 +102,7 @@ test.provider(
         expect(mention).toContain("Braintrust");
         expect(env).toMatchObject({
           OTEL_TRACES_EXPORTER: "otlp",
-          OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/json",
+          OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/protobuf",
         });
         const endpoint = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT!;
         expect(endpoint).toMatch(/workers\.dev\/.*\/otel\/v1\/traces$/);
@@ -112,6 +133,17 @@ test.provider(
           ).pipe(Effect.map((response) => response.status));
 
         expect(yield* send(endpoint, batch("00f067aa0ba902b7", "plain", now))).toBe(200);
+        expect(
+          yield* HttpClient.execute(
+            HttpClientRequest.post(endpoint).pipe(
+              HttpClientRequest.setHeaders(headers),
+              HttpClientRequest.bodyUint8Array(
+                protobuf("00f067aa0ba902ba", "protobuf", now),
+                "application/x-protobuf",
+              ),
+            ),
+          ).pipe(Effect.map((response) => response.status)),
+        ).toBe(200);
         // Naming another project, or another key, changes nothing.
         expect(
           yield* send(endpoint, batch("00f067aa0ba902b8", "redirected", now), {
@@ -146,12 +178,12 @@ test.provider(
           limit: 50,
         }).pipe(
           Effect.repeat({
-            until: ({ events }) => events.length >= 2,
+            until: ({ events }) => events.length >= 3,
             schedule: Schedule.spaced("1 second"),
             times: 20,
           }),
         );
-        expect(names(logged.events)).toEqual(["plain", "redirected"]);
+        expect(names(logged.events)).toEqual(["plain", "protobuf", "redirected"]);
         const elsewhere = yield* Logs.createProjectLogFetch({ project_id: other.id, limit: 50 });
         expect(elsewhere.events).toEqual([]);
       }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.orDie)));
