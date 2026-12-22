@@ -1,4 +1,5 @@
 /// <reference types="@cloudflare/workers-types" />
+import { SessionControl } from "@alchemy.run/nanocode/Cloudflare/SessionControl";
 import {
   deleteWorkspace,
   makeShell,
@@ -6,11 +7,11 @@ import {
   workspaceKey,
   workspacePrefix,
   type ShellOptions,
+  type SandboxService,
 } from "@alchemy.run/nanocode/Cloudflare/Workspace";
-import type { SandboxRunner } from "@alchemy.run/nanocode/Cloudflare/WorkspaceSandbox";
 import { DurableObject } from "cloudflare:workers";
 
-type Service = Pick<SandboxRunner, "run" | "read" | "readPdf" | "write" | "remove">;
+type Service = Required<Pick<SandboxService, "run" | "read" | "readPdf" | "write" | "remove">>;
 type Call = Parameters<Service["run"]>[0];
 type Invocation = {
   [K in keyof Service]: {
@@ -32,6 +33,7 @@ type Env = {
 type Body =
   | { op: "exec"; session: string; script: string; stdin?: string; options?: ShellOptions }
   | { op: "prefix"; account: string; scope: string[] }
+  | { op: "control"; account: string; name: string }
   | { op: "object"; account: string; name: string }
   | { op: "upload"; account: string; name: string; path: string; text: string }
   | { op: "keys"; prefix: string }
@@ -71,6 +73,13 @@ export default {
         }
         case "prefix":
           return Response.json(await workspacePrefix(body.account, ...body.scope));
+        case "control": {
+          const session = SessionControl.open(env.SESSIONS, body);
+          return Response.json({
+            status: await session.status("absent"),
+            call: await session.workspace(),
+          });
+        }
         case "object":
           return Response.json(
             env.SESSIONS.idFromName(JSON.stringify([body.account, body.name])).toString(),

@@ -75,7 +75,13 @@ export async function hostTool(
   return response.json();
 }
 
-export async function authorizeTool(
+export function authorization(required: boolean | undefined, env: Services) {
+  if (env.AUTHORIZE) return authorizeTool;
+  if (required) throw new Error("Missing authorize binding");
+  return undefined;
+}
+
+async function authorizeTool(
   call: App.ToolAuthorizationCall,
   env: Services,
   signal: AbortSignal,

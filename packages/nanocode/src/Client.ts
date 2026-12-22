@@ -26,7 +26,7 @@ export {
   Transport,
 } from "nanocode-ts/client";
 
-export { ReconnectExhaustedError } from "nanocode-ts/cloudflare/transport";
+export { ReconnectExhaustedError, sessionClient } from "nanocode-ts/cloudflare/transport";
 
 /**
  * Creates the SDK transport for an Alchemy-deployed runner URL. It supports
@@ -167,23 +167,5 @@ export function socket(options: SocketOptions) {
 export function childClient(request: (suffix: string, init: RequestInit) => Promise<unknown>): {
   subagents: Required<ChildApi.Control>;
 } {
-  return {
-    subagents: {
-      ...Cloudflare.childControls(request),
-      async agents({ signal }: ChildApi.agents.Options = {}) {
-        const agents: Contracts.AgentDirectoryEntry[] = [];
-        let after = 0;
-        for (;;) {
-          const suffix = after ? "subagents?after=" + after : "subagents";
-          const page = (await request(suffix, { signal })) as Contracts.AgentDirectoryPage;
-          agents.push(...page.agents);
-          const next = page.next_after_agent_id;
-          if (next == null) return agents;
-          if (!Number.isSafeInteger(next) || next <= after)
-            throw Error("Child cursor did not advance");
-          after = next;
-        }
-      },
-    },
-  };
+  return { subagents: Cloudflare.childControls(request) };
 }

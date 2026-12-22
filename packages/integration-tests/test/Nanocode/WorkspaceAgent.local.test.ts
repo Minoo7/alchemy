@@ -159,7 +159,15 @@ describe(
           text: "notes",
         });
         const object: string = yield* probe({ op: "object", account: "owner", name: "review" });
-        const call = { account: "owner", object, scope: "owner", epoch: 1 };
+        const { call, status } = yield* probe({ op: "control", account: "owner", name: "review" });
+        expect(status).toMatchObject({
+          kind: "open",
+          active: false,
+          idle: true,
+          request: { state: "unknown" },
+        });
+        expect(call).toMatchObject({ account: "owner", object, scope: "owner" });
+        expect(call.epoch).toBeGreaterThan(0);
         expect(
           yield* probe({
             op: "sandbox",

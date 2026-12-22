@@ -15,7 +15,7 @@ export const Python = Effect.fn("Nanocode.Python")(function* (
   const fs = yield* FileSystem.FileSystem;
   const root = yield* dotAlchemyDirectory;
   const path = yield* Path.Path;
-  const directory = path.join(root, "nanocode", "python-c7f676eb4bc2");
+  const directory = path.join(root, "nanocode", "python-068926d74fbe");
   const source = fileURLToPath(import.meta.resolve("nanocode-ts/python.data"));
   yield* Effect.gen(function* () {
     yield* fs.makeDirectory(directory, { recursive: true });

@@ -11,7 +11,7 @@ import { declaredBackend, httpsOnly, outbound } from "../internal/endpoints.ts";
 import { guardEvents } from "../internal/guardEvents.ts";
 import {
   authenticate,
-  authorizeTool,
+  authorization,
   hostTool,
   onTurnComplete,
 } from "../internal/runnerServices.ts";
@@ -169,7 +169,7 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
         : undefined,
     ...settings.runtime,
     onTurnComplete: (env as Env).TURN_EVENTS ? onTurnComplete : undefined,
-    authorize: (env as Env).AUTHORIZE ? authorizeTool : undefined,
+    authorize: authorization(settings.requireAuthorization, env as Env),
     workspace: settings.workspace
       ? {
           cwd: settings.workspace.cwd,

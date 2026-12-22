@@ -189,3 +189,30 @@ test.live(
     }),
   { timeout: 30_000, tags: ["unit", "provider:nanocode"] },
 );
+
+test.live(
+  "a missing policy binding cannot silently turn off configured authorization",
+  () =>
+    Effect.promise(async () => {
+      const { authorization } = await import("../../../nanocode/src/internal/runnerServices.ts");
+      expect(authorization(false, {})).toBeUndefined();
+      expect(() => authorization(true, {})).toThrow("Missing authorize binding");
+      const binding = { fetch: async () => Response.json({ allow: false, reason: "blocked" }) };
+      for (const required of [false, true]) {
+        const env = { AUTHORIZE: binding };
+        const check = authorization(required, env);
+        expect(check).toBeDefined();
+        const result = await check!(
+          {
+            authority: { account_id: "a", session_id: "s", session_name: "test" },
+            grant: null,
+            request: { kind: "read", path: "/workspace/notes", cwd: null },
+          },
+          env,
+          new AbortController().signal,
+        );
+        expect(result).toEqual({ allow: false, reason: "blocked" });
+      }
+    }),
+  { timeout: 30_000, tags: ["unit", "provider:nanocode"] },
+);

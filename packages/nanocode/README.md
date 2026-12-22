@@ -1,7 +1,7 @@
 # @alchemy.run/nanocode
 
 Run [Nanocode 1.0](https://nanocode.xyz/) in an Alchemy process. The npm package includes
-the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-c7f676eb4bc2)
+the [pinned SDK and WebAssembly runtime](https://github.com/Plana-Solutions/alchemy/releases/tag/nanocode-sdk-068926d74fbe)
 and its licenses. Bun may also download the pinned release during installation.
 
 ```sh
@@ -121,6 +121,22 @@ Use `@alchemy.run/nanocode/Client` for the native SDK transport and WebSocket co
 It also re-exports the SDK's browser utilities unchanged: `Config` for chat state,
 `TabLeader` for tab coordination, `Capabilities` for browser hand tools, `Subagents`
 for the subagent tree, `Retry`, and the rendering helpers.
+For a host that persists its own request IDs and cursors, `sessionClient`
+uses a single authenticated session endpoint for turns, live or durable events,
+uploads and child controls. Each submission makes one request. Use
+`Retry.admission` on a refused response and `EventLog.steers` on committed
+events to reconcile a lost response before acting again.
+
+Trusted Workers with the private session namespace can use
+`SessionControl.open(namespace, { account, name })` from
+`@alchemy.run/nanocode/Cloudflare/SessionControl`. It checks runner activity,
+queued work and the requested turn in one call to `status(requestId)`.
+`holdSteer` saves a pending message with the host before acknowledging it.
+`workspace()` claims an idle session without consuming child notifications.
+Resolve the account and session from the authenticated caller before opening
+a handle. A runner configured with an authorization Worker refuses to start
+if that binding is missing.
+
 Use [`Nanocode.Api`](../../examples/nanocode/remote.ts) for the Distilled Effect
 client. It covers session and turn operations, cancellation, event streams,
 files, blobs, hands, side questions and subagent management. Provide a credentials layer per caller.

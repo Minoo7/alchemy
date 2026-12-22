@@ -170,7 +170,8 @@ export type AgentProps = Selection &
      * host tool and MCP `tools/call`, subagents' and code cells' included. The
      * runner POSTs an `App.ToolAuthorizationCall` to /authorize and expects 200
      * with `{ allow: true }` or `{ allow: false, reason }`. Any other answer
-     * denies the call. Requests carry no MCP headers or model credentials.
+     * denies the call. A configured runner refuses to start without this binding.
+     * Requests carry no MCP headers or model credentials.
      */
     authorize?: Worker | Effect.Effect<Worker>;
     /** Forward host tool calls to a private Worker that returns JSON. */
@@ -195,6 +196,7 @@ export type AgentSettings = Pick<
   model: string;
   models: string[];
   process?: ProcessSettings;
+  requireAuthorization?: boolean;
   guardModels?: boolean;
   workspace?: Shell;
   region?: string;
@@ -403,6 +405,7 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
       model,
       models,
       guardModels,
+      requireAuthorization: !!authorize,
       process: declaration && {
         name: declaration.name,
         actorKeys: declaration.actorKeys,
