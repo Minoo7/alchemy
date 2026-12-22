@@ -211,6 +211,52 @@ The optional `firstTextMs` on a turn measures the interval from starting the dri
 
 Completed turns are indexed by sequence number in the session database. An idle history page can be read without opening WebAssembly or listing MCP tools. A local harness can keep one idle runtime for a tool-free session without an acting identity or recovery callback. Closing the layer releases it.
 
+## Trace turns
+
+Pass `traces` to export each finished turn as one OTLP trace. The turn is the root span. Under it are its model calls with token counts, its tool calls, and its subagents with their own model and tool calls. The spans carry OpenTelemetry's `gen_ai` attributes, so any backend that reads them can show the conversation.
+
+```typescript
+const Harness = Nanocode.harness({
+  traces: {
+    export: (data) =>
+      http.execute(
+        HttpClientRequest.post("https://collector.example.com/v1/traces").pipe(
+          HttpClientRequest.bodyJsonUnsafe(data),
+        ),
+      ),
+  },
+});
+```
+
+`http` is a client that fails on a non-2xx response, such as `HttpClient.filterStatusOk(client)`. An export that fails is sent again with the same trace and span IDs, so make sure the backend replaces a span it already has.
+
+The spans are kept in the session's own database until the export succeeds. A turn resumed after a crash is still one trace. On Cloudflare a Durable Object alarm retries every minute for up to a day. Elsewhere, an unsent trace is sent when its session is next opened. A turn is exported when it ends, so a paused turn has no trace until it finishes or is interrupted.
+
+### Choose what a trace contains
+
+By default a trace has names, times, counts and IDs, and no text. Set `content` to `true` to record prompts, replies, tool arguments, tool results and error messages, or pass a function that returns the text to keep:
+
+```typescript
+traces: {
+  export,
+  content: ({ kind, text, tool }) =>
+    kind === "tool_result" && tool === "read_patient" ? undefined : redact(text),
+},
+```
+
+The function runs before anything is stored. If it throws, the text is left out. Each text is cut at 65,536 characters.
+
+### Attach feedback to a turn
+
+`session.trace(requestId)` returns the IDs of a turn's trace and root span. Send the message with your own `requestId` to look it up later:
+
+```typescript
+yield* session.prompt("Summarize the report", { requestId });
+const { traceId, spanId } = yield* session.trace(requestId);
+```
+
+An `AI.Process` session has no `trace`. Its root span carries the request ID as `nanocode.request.id`.
+
 ## Use SQLite locally
 
 Replace `DurableObjectStorage()` with `SqliteStorage("./agents.sqlite")` from `@alchemy.run/nanocode/Bun` or `@alchemy.run/nanocode/Node`. Node needs 22.13 or later, or Node 22.5 through 22.12 with `--experimental-sqlite`. Give the file a single writer. Use `:memory:` for a temporary database. Keep the storage layer alive until queued work finishes.

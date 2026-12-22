@@ -189,6 +189,12 @@ Effect counters and histograms for turns, recovery, model usage and tools.
 Import the metrics from `@alchemy.run/nanocode/Telemetry`. Replayed calls do
 not increase token counts.
 
+Pass `harness({ traces: { export } })` to export each finished turn as an OTLP
+trace of its model calls, tools and subagents. Spans have no text unless
+`content` allows it. The
+[guide](https://alchemy.run/ai/nanocode#trace-turns) covers redaction, retries
+and feedback.
+
 ## PostgreSQL
 
 Install the optional peer with `pnpm add postgres@^4.1.1`. On Node.js,

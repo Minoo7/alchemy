@@ -11,9 +11,9 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-// Usage: Crash.ts <db> <mode> <tenant>. The first run crashes inside an
+// Usage: Crash.ts <db> <mode> <tenant> [traces]. The first run crashes inside an
 // external write after it lands; the second run restarts from the same db.
-const [path, mode, tenant] = Bun.argv.slice(2);
+const [path, mode, tenant, traces] = Bun.argv.slice(2);
 const cell = mode === "cell" || mode === "cell-drift" || mode === "codex";
 const gemini = mode === "gemini" || mode === "gemini-pair";
 const receipt = (session: string, call: string) =>
@@ -180,6 +180,12 @@ const codex = nativeModel(Model, {
 });
 const live = Layer.mergeAll(
   harness({
+    traces: traces
+      ? {
+          content: true,
+          export: (data) => fs.writeFileString(traces, JSON.stringify(data) + "\n", { flag: "a" }),
+        }
+      : undefined,
     recover:
       mode === "unknown"
         ? undefined

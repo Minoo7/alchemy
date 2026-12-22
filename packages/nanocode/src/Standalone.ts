@@ -110,6 +110,7 @@ export interface StandaloneSession
       | "sideQuestion"
       | "preconnect"
       | "settings"
+      | "trace"
     > {
   state<S extends AnyThreadState>(declared: S): ThreadStateOf<S["spec"]["initial"], HarnessError>;
   readonly status: NonNullable<EngineSession["state"]>;
@@ -304,6 +305,7 @@ export const Harness = <
           preconnect: Effect.flatMap(opened, (s) => s.preconnect),
           sideQuestion: (question) => Effect.flatMap(opened, (s) => s.sideQuestion(question)),
           settings: (settings) => Effect.flatMap(opened, (s) => s.settings(settings)),
+          trace: (requestId) => Effect.flatMap(opened, (s) => s.trace(requestId)),
           open: () => Effect.flatMap(get, (s) => s.open()),
           prompt: (text: string, opts?: MessageOptions) =>
             Effect.flatMap(get, (s) => s.prompt(...message(text, opts))),

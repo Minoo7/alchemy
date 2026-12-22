@@ -35,7 +35,7 @@ export const children: Contracts.RuntimeOptions["dispatch"] = async (request) =>
       type: "message_start",
       message: {
         type: "message",
-        id: "msg_children",
+        id: "msg_" + body.length,
         model: "claude-haiku-5-5",
         role: "assistant",
         content: [],

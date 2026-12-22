@@ -32,6 +32,8 @@ export {
   type SessionIdentity,
 } from "./Native.ts";
 export type { SessionMetric } from "./internal/telemetry.ts";
+export type { TraceContent } from "./internal/traceEntries.ts";
+export type { TraceOptions } from "./internal/traces.ts";
 export { mcpHttp } from "./McpHttp.ts";
 
 export { Harness, type MessageOptions, type StandaloneSession } from "./Standalone.ts";

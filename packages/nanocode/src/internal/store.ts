@@ -138,15 +138,26 @@ export function store(sql: Contracts.SqlHost, entity = "", gates?: Gates.Gates) 
       "calls",
       "id TEXT PRIMARY KEY, turn TEXT, name TEXT, context TEXT, receipt TEXT",
     );
+    const traced = rows(
+      "traces",
+      "seq INTEGER PRIMARY KEY, turn TEXT, at INTEGER, ended INTEGER, entry TEXT",
+    );
     return {
       host: postgres ? sql : GateLog.scoped(sql, prefix),
       history: history(),
       inbox: inbox(),
       calls: calls(),
+      traces: traces(),
       remove: async (key: string) => {
         if (postgres && !gates) throw new Error("PostgreSQL session deletion requires a GateLog");
         const drops: Contracts.Statement[] = postgres
-          ? [historyRows.remove(), messages.remove(), receipts.remove(), ...gates!.remove(id)]
+          ? [
+              historyRows.remove(),
+              messages.remove(),
+              receipts.remove(),
+              traced.remove(),
+              ...gates!.remove(id),
+            ]
           : await GateLog.drops(sql, prefix);
         const name = key.slice("session:".length);
         await run(...drops, [
@@ -246,6 +257,53 @@ export function store(sql: Contracts.SqlHost, entity = "", gates?: Gates.Gates) 
               receipt: typeof receipt === "string" ? receipt : undefined,
             }),
           ),
+      };
+    }
+    function traces() {
+      // Reads and removals leave a deleted session's table absent.
+      const execute = async (statement: Contracts.Statement) =>
+        (await sql.transaction("store", "traces", [statement])).at(-1)!;
+      const insert = (turn: string, at: number, ended: number, entry: string) =>
+        traced.insert("turn,at,ended,entry", "", turn, at, ended, entry);
+      return {
+        append: async (turn: string, entries: readonly { at: number; entry: string }[]) =>
+          sql.transaction("store", "traces", [
+            ...traced.init,
+            ...entries.map(({ at, entry }) => insert(turn, at, 0, entry)),
+          ]),
+        // A turn finished again after a crash has one end.
+        end: async (turn: string, at: number, entry: string) =>
+          sql.transaction("store", "traces", [
+            ...traced.init,
+            traced.remove("turn=? AND ended=1", turn),
+            insert(turn, at, 1, entry),
+          ]),
+        ended: async () => {
+          const exists =
+            postgres ||
+            (await execute(["SELECT 1 FROM sqlite_master WHERE name=?", prefix + "traces"])).length;
+          if (!exists) return [];
+          const rows = await execute(traced.select("turn,at", "ended=1", " ORDER BY seq"));
+          return rows.map(([turn, at]) => ({ turn: turn as string, at: Number(at) }));
+        },
+        page: async (turn: string, after: number, limit: number) =>
+          (
+            await execute(
+              traced.select(
+                "seq,at,entry",
+                "turn=? AND seq>?",
+                " ORDER BY seq LIMIT ?",
+                turn,
+                after,
+                limit,
+              ),
+            )
+          ).map(([seq, at, entry]) => ({
+            seq: Number(seq),
+            at: Number(at),
+            entry: entry as string,
+          })),
+        clear: (turn: string) => execute(traced.remove("turn=?", turn)),
       };
     }
     function inbox() {

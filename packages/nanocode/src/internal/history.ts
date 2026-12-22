@@ -10,7 +10,7 @@ export function agentEvent(event: Contracts.LoggedEvent) {
   if (envelope?.source === "agent" && envelope.event?.payload) return envelope.event;
 }
 
-function toolResult(p: Record<string, unknown>) {
+export function toolResult(p: Record<string, unknown>) {
   type Block = { type: string; text?: string };
   const result = p.result as {
     output?: string | Block[];
@@ -25,6 +25,14 @@ function toolResult(p: Record<string, unknown>) {
       ? output.map((block) => block.text ?? "[image]").join("\n")
       : (output ?? (p.structured_result == null ? "" : JSON.stringify(p.structured_result))),
   };
+}
+
+/** The text a turn was started with, from its accepted input. */
+export function promptOf(event: Contracts.LoggedEvent) {
+  const agent = agentEvent(event);
+  if (agent?.type !== "input.accepted" || agent.payload.kind === "steer") return;
+  const item = itemOf(event, new Set());
+  return item?.type === "user" ? item.text : undefined;
 }
 
 export function itemOf(event: Contracts.LoggedEvent, steers: Set<string>): SessionItem | undefined {

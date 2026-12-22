@@ -42,6 +42,9 @@ async function postgresHarness(
       [
         "CREATE TABLE IF NOT EXISTS alchemy_nc_inbox (session TEXT NOT NULL, rowid BIGSERIAL, id TEXT NOT NULL, prompt TEXT, model TEXT, images TEXT, files TEXT, PRIMARY KEY(session,id))",
       ],
+      [
+        "CREATE TABLE IF NOT EXISTS alchemy_nc_traces (session TEXT NOT NULL, seq BIGSERIAL, turn TEXT NOT NULL, at BIGINT NOT NULL, ended INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY(session,seq))",
+      ],
       ["ALTER TABLE alchemy_nc_inbox ADD COLUMN IF NOT EXISTS images TEXT"],
       ["ALTER TABLE alchemy_nc_inbox ADD COLUMN IF NOT EXISTS files TEXT"],
       [

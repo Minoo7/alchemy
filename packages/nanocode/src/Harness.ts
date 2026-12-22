@@ -37,12 +37,15 @@ import * as Stream from "effect/Stream";
 import { type AgentRuntime, Contracts, Workspace as SDKWorkspace } from "nanocode-ts";
 import { Transport } from "nanocode-ts/client";
 import { ModelUnavailable, RecoveryError, UnsupportedAttachment } from "./Errors.ts";
-import { itemOf, Progress, publishedProgress } from "./internal/history.ts";
+import { itemOf, Progress, promptOf, publishedProgress } from "./internal/history.ts";
 import { messagesStream } from "./internal/model.ts";
 import * as Retry from "./internal/retry.ts";
 import { store } from "./internal/store.ts";
 import { modelCall, timings, type SessionMetric, type Metric } from "./internal/telemetry.ts";
 import { toolset } from "./internal/tools.ts";
+import { traced } from "./internal/traceEntries.ts";
+import { makeTraces, type TraceOptions } from "./internal/traces.ts";
+import { traceOf } from "./internal/traceSpans.ts";
 import { Native, ToolSession } from "./Native.ts";
 import { failure, open as openRuntime, sqlHost, Storage } from "./Runtime.ts";
 import type { Subagents } from "./Subagents.ts";
@@ -76,6 +79,17 @@ export interface ManagedSession extends EngineSession {
   readonly prompt: (text: string, options?: Input) => ReturnType<EngineSession["prompt"]>;
   /** The session's child agents, under its lock. */
   readonly subagents: Subagents;
+  /**
+   * The IDs of the trace and root span `HarnessOptions.traces` exports for the
+   * message sent with `requestId`, for attaching feedback to it.
+   */
+  readonly trace: (
+    requestId: string,
+  ) => Effect.Effect<
+    { readonly traceId: string; readonly spanId: string },
+    HarnessError,
+    RuntimeContext
+  >;
 }
 
 interface Identity {
@@ -91,6 +105,7 @@ interface Identity {
   error?: string;
   paused?: boolean;
   cwd?: string;
+  trace?: Readonly<Record<string, string>>;
 }
 
 const accepted = Effect.succeed({ text: "" });
@@ -107,6 +122,16 @@ export interface HarnessOptions {
   readonly telemetry?: boolean;
   /** Per-session counters and timings. No prompts, tool inputs or outputs are sent. */
   readonly onMetric?: (event: SessionMetric) => void;
+  /**
+   * Export each finished turn as an OTLP trace: a span for the turn, and one
+   * for every model call, tool call and subagent in it, with OpenTelemetry's
+   * `gen_ai` attributes. Off by default.
+   *
+   * On a Durable Object the spans survive an eviction and a failed export is
+   * retried. Elsewhere an undelivered trace is sent when its session is next
+   * opened. A Pi model reports no model calls, so its traces have none.
+   */
+  readonly traces?: TraceOptions;
   /** Reconcile an external call by session_id and call_id after a crash. */
   readonly recover?: (
     name: string,
@@ -192,6 +217,11 @@ const attach = Effect.fnUntraced(function* (
   };
 });
 
+const textOf = (entries: readonly SessionEntry[]) =>
+  entries
+    .flatMap(({ item }) => (item.type === "assistant" && item.text ? [item.text] : []))
+    .join("\n");
+
 const transcript = Effect.fnUntraced(function* (
   agent: Pick<AgentRuntime.AgentRuntime, "page">,
   scope: string,
@@ -239,7 +269,7 @@ async function denyCellFetch(): Promise<Response> {
 
 function makeEngine(
   { models, grants, resume: restore }: EngineOptions,
-  { recover, onMetric, pricing, telemetry, fetch = denyCellFetch }: HarnessOptions,
+  { recover, onMetric, pricing, telemetry, traces, fetch = denyCellFetch }: HarnessOptions,
   pool: Pool,
 ) {
   return Effect.gen(function* () {
@@ -255,6 +285,17 @@ function makeEngine(
     const metered = emitMetric ?? onMetric;
     const sandboxes = Option.getOrUndefined(yield* Effect.serviceOption(Sandboxes));
     const sessions = new Map<string, ManagedSession>();
+    const tracing = traces && makeTraces(traces, { tables, values }, run);
+    if (tracing) yield* Scope.addFinalizer(pool.scope, tracing.flush);
+    const deliver = (name: string) => {
+      if (!tracing) return;
+      const work = tracing.start(name);
+      waitUntil?.(work);
+    };
+    const optionsOf = (name: string) => {
+      const model = models.find((m) => m.modelName === name);
+      return model && Option.getOrUndefined(Context.getOption(context, model))?.options;
+    };
 
     let alarm: Callback<string> | undefined;
     const setup = yield* Effect.serviceOption(InstanceSetup);
@@ -269,6 +310,12 @@ function makeEngine(
               if (session.state) yield* session.state;
             }, Effect.orDie),
           ).pipe(Effect.provide(callbacks));
+          if (tracing)
+            tracing.retryWith(
+              yield* makeCallback("nanocode:traces", tracing.deliver).pipe(
+                Effect.provide(callbacks),
+              ),
+            );
         }),
       );
     }
@@ -434,6 +481,7 @@ function makeEngine(
           size: 0,
           native: (yield* resolveModel(selected)).native?.identity,
         };
+        entry.trace = tracing?.attributes?.({ name, id: entry.id });
         yield* save(entry);
         current = entry;
         return entry;
@@ -444,6 +492,12 @@ function makeEngine(
       let revision = 0;
       const published = (events: Contracts.LoggedEvent[]) => {
         observe(events, true);
+        if (tracing && current && !deleted)
+          tracing.record(
+            current,
+            events,
+            current.native ? undefined : (optionsOf(current.model)?.id ?? current.model),
+          );
         revision++;
         notify();
       };
@@ -611,7 +665,7 @@ function makeEngine(
           },
           {
             wake: () => Deferred.doneUnsafe(wake, Effect.void),
-            reads: publishedProgress,
+            reads: tracing ? [...new Set([...publishedProgress, ...traced])] : publishedProgress,
             live: observe,
             published,
           },
@@ -626,6 +680,7 @@ function makeEngine(
           reusable: !waitUntil && !recover && !acting && !options.tools.length && !workspace,
         };
         if (entry.active) metric({ type: "resume" });
+        deliver(name);
         for (const row of yield* attempt(() => inbox.list())) {
           const turn = yield* attempt(() => runtime.turn(name, row.id));
           if (turn?.last_seq != null && row.id !== entry.active)
@@ -673,11 +728,7 @@ function makeEngine(
       ): Effect.Effect<Reply, HarnessError> =>
         report.status !== "completed"
           ? refuse(JSON.stringify(report.error ?? report.status))
-          : Effect.succeed({
-              text: entries
-                .flatMap(({ item }) => (item.type === "assistant" && item.text ? [item.text] : []))
-                .join("\n"),
-            });
+          : Effect.succeed({ text: textOf(entries) });
       const rejectAll = (error: unknown) => {
         const failed = Effect.fail(failure(error));
         for (const waiter of waiters.values()) Deferred.doneUnsafe(waiter, failed);
@@ -688,10 +739,12 @@ function makeEngine(
         report: Contracts.TurnReport,
       ) {
         const calls: Extract<Metric, { type: "model" }>[] = [];
+        let input: string | undefined;
         const entries = yield* transcript(runtime, name, report.request_id, entry.size, (event) => {
           if (event.request_id !== report.request_id) return;
           const call = modelCall(event, pricing?.[entry.model]);
           if (call) calls.push(call);
+          if (tracing) input ??= promptOf(event);
         });
         const size = entry.size + entries.length;
         const { history } = tables(entry.id);
@@ -701,10 +754,8 @@ function makeEngine(
             : JSON.stringify(report.error ?? report.status);
         const last = calls.at(-1);
         const used = last && last.inputTokens + last.outputTokens;
-        const model = models.find((m) => m.modelName === entry.model);
-        const selected = model && Option.getOrUndefined(Context.getOption(context, model));
         const usage = used
-          ? { used, size: selected?.options.contextWindow ?? entry.usage?.size ?? 128_000 }
+          ? { used, size: optionsOf(entry.model)?.contextWindow ?? entry.usage?.size ?? 128_000 }
           : entry.usage;
         const stopReason: SessionState["stopReason"] =
           error !== undefined
@@ -721,6 +772,7 @@ function makeEngine(
           paused: undefined,
           error,
         };
+        if (tracing) yield* tracing.end(name, entry, report, { input, output: textOf(entries) });
         yield* attempt(() =>
           history.commit(
             entries,
@@ -733,6 +785,7 @@ function makeEngine(
         for (const call of calls) metric(call);
         timing?.finish(report.status, runtime.memoryBytes);
         Object.assign(entry, checkpoint);
+        deliver(name);
         for (const item of entries) emit({ type: "item", ...item });
         const waiter = waiters.get(report.request_id);
         if (waiter) {
@@ -1091,6 +1144,14 @@ function makeEngine(
       };
       return {
         subagents,
+        trace: (requestId) =>
+          task(
+            Effect.gen(function* () {
+              const entry = yield* identity;
+              if (!entry) return yield* refuse("Open the session first");
+              return yield* traceOf(entry.id, requestId);
+            }),
+          ),
         snapshot: task(
           Effect.gen(function* () {
             if (!(yield* identity)) return { snapshot: false } as const;

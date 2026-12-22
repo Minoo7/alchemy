@@ -11,16 +11,26 @@ import { sha256 } from "alchemy/Util/sha256";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import { SqlClient } from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import model from "./ModelWorker.ts";
 
 const url = process.env.NANOCODE_POSTGRES_URL!;
 const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+const traced: string[] = [];
 class Direct extends AI.Model<Direct>()("direct") {}
 const live = (storage: Layer.Layer<Storage, AI.HarnessError> = PostgresStorage(url, { schema })) =>
   Layer.mergeAll(
-    harness({}),
+    harness({
+      traces: {
+        export: (data) =>
+          Effect.sync(() => {
+            for (const { scopeSpans } of data.resourceSpans)
+              for (const { spans } of scopeSpans) traced.push(...spans.map((span) => span.spanId));
+          }),
+      },
+    }),
     RuntimeContext.phantom,
     nativeModel(Direct, {
       provider: "claude",
@@ -34,7 +44,13 @@ const session = Effect.map(Harness({ models: [Direct] }), (h) => h.session("work
 await Effect.runPromise(
   Effect.gen(function* () {
     const previous = yield* session;
-    assert.equal((yield* previous.prompt("one")).text, "split-ok");
+    assert.equal((yield* previous.prompt("one", { requestId: "one" })).text, "split-ok");
+    const { spanId } = (yield* previous.trace("one"))!;
+    yield* Effect.sync(() => traced.includes(spanId)).pipe(
+      Effect.repeat({ until: Boolean, schedule: Schedule.spaced("50 millis"), times: 100 }),
+    );
+    assert.equal(traced.length, 2);
+    assert.equal(new Set(traced).size, 2);
     assert.ok("snapshot" in (yield* previous.snapshot));
     assert.deepEqual(yield* previous.snapshot, { snapshot: false });
     const replay = yield* previous.events().pipe(Stream.take(3), Stream.runCollect);
@@ -93,6 +109,7 @@ await Effect.runPromise(
       "alchemy_nc_history",
       "alchemy_nc_inbox",
       "alchemy_nc_calls",
+      "alchemy_nc_traces",
       "alchemy_nc_head",
       "alchemy_nc_gate",
       "alchemy_nanocode",
