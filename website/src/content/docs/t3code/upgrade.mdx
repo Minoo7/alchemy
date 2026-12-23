@@ -1,0 +1,55 @@
+---
+title: Upgrade
+description: Move to a new T3 Code release by changing dependencies, know what can change under your UI, and go back to stock T3 Code.
+---
+
+import PackageManagers from "../../../components/PackageManagers.astro";
+
+The `t3` package in your `package.json` decides which T3 Code release the app runs.
+
+## Move to a new release
+
+<PackageManagers add="-E t3@0.1.17" />
+
+Restart `alchemy dev`, or deploy. Your code doesn't change, and projects, chats and sign-ins carry over.
+
+:::caution
+T3 Code upgrades its database when a newer release first opens it, and an older release may not be able to read the result. Copy the app's data directory before you upgrade something you can't lose.
+:::
+
+## When a release isn't supported yet
+
+Each version of `@alchemy.run/t3code` supports the releases it was built and tested with. For any other, Alchemy stops before it changes anything:
+
+```text
+T3 Code 0.1.18 is not supported by this version of @alchemy.run/t3code, which
+supports 0.1.16 and 0.1.17. Upgrade the package, or install one of those.
+```
+
+Update Alchemy first. Its packages share one version, so update them all, including others you use such as `@alchemy.run/docker`:
+
+<PackageManagers add="alchemy@latest @alchemy.run/t3code@latest" />
+
+Then install the newest `t3` that [the package lists](https://www.npmjs.com/package/@alchemy.run/t3code). T3 Code can be a release ahead of it. Until the package catches up, stay on the release you have.
+
+## What stays the same
+
+Your code depends on `@alchemy.run/t3code` alone, never on T3 Code's own modules:
+
+- `UI.make`, the snapshot, the actions and `UI.Client` keep their types across T3 Code releases.
+- `UI.Button` and the other controls are T3 Code's own, so they follow each release's design.
+- T3 Code's CSS variables, such as `--card`, belong to T3 Code. A release can change a value or a name.
+- The names in `session.permissions`, such as `orchestration:operate`, are T3 Code's too.
+
+## Go back to stock
+
+Remove `brand`, `ui` and `main`, and the app runs the official client and server again with the same projects and chats:
+
+```diff lang="typescript"
+- const app = yield* Studio;
++ const app = yield* T3Code.App("Studio", {});
+```
+
+Keep other options, such as `home`, `agentEnv` and `image`. Keep the app's logical ID (`"Studio"` here) too, because [the data directory](/t3code/setup#where-your-data-lives) is named after it. If the app had a server program, browsers sign in again once.
+
+To leave Alchemy and run T3 Code yourself on the same data directory, start the app like this once first. That removes your theme and your tools from it.

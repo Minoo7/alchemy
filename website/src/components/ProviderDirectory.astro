@@ -118,6 +118,10 @@ const HUBS: Record<string, { href: string; blurb: string }> = {
     href: "/kubernetes",
     blurb: "Deployments, Jobs, manifests, and Helm charts on any cluster",
   },
+  T3Code: {
+    href: "/t3code",
+    blurb: "Your own product on T3 Code, the web app for running coding agents",
+  },
   Drizzle: {
     href: "/sql",
     blurb: "Schemas and migrations as deploy-graph resources",
@@ -137,6 +141,7 @@ const BLURBS: Record<string, string> = {};
 const DISPLAY_LABELS: Record<string, string> = {
   Planetscale: "PlanetScale",
   BetterAuth: "Better Auth",
+  T3Code: "T3 Code",
 };
 
 const providers = generatedSidebar() ?? [];

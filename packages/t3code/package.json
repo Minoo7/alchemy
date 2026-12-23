@@ -1,0 +1,89 @@
+{
+  "name": "@alchemy.run/t3code",
+  "version": "2.0.0-beta.88",
+  "description": "Build your own product on T3 Code with Alchemy, without maintaining a fork. Unofficial.",
+  "keywords": [
+    "agents",
+    "alchemy",
+    "effect",
+    "infrastructure-as-code",
+    "t3code"
+  ],
+  "homepage": "https://alchemy.run",
+  "bugs": {
+    "url": "https://github.com/alchemy-run/alchemy/issues"
+  },
+  "license": "Apache-2.0",
+  "author": "Sam Goodwin <sam@alchemy.run>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alchemy-run/alchemy.git",
+    "directory": "packages/t3code"
+  },
+  "files": [
+    "clients",
+    "lib",
+    "src",
+    "upstream",
+    "NOTICE",
+    "PATCHES.md",
+    "THIRD_PARTY_LICENSES.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./lib/index.d.ts",
+        "bun": "./src/index.ts",
+        "default": "./lib/index.js"
+      },
+      "./internal/*": null,
+      "./*": {
+        "types": "./lib/*.d.ts",
+        "bun": "./src/*.ts",
+        "default": "./lib/*.js"
+      },
+      "./package.json": "./package.json"
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter \"{.}...\" run build:package",
+    "build:client": "node scripts/build-client.ts",
+    "build:package": "node scripts/build.ts"
+  },
+  "dependencies": {
+    "rolldown": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "catalog:",
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "alchemy": "workspace:*",
+    "effect": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "t3": "0.1.17",
+    "typescript": "catalog:"
+  },
+  "peerDependencies": {
+    "@effect/platform-node": "catalog:",
+    "@types/react": "catalog:",
+    "alchemy": "workspace:*",
+    "effect": "catalog:",
+    "t3": "0.1.16 || 0.1.17"
+  },
+  "peerDependenciesMeta": {
+    "@types/react": {
+      "optional": true
+    }
+  }
+}

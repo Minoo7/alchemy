@@ -60,6 +60,8 @@ export const TAB_ICONS: Record<string, string | undefined> = {
   Modal: b("modal"),
   Archil: b("archil"),
   Boat: b("boat"),
+  // Not T3 Code's own mark: its trademark policy keeps that for official use.
+  "T3 Code": l("square-terminal"),
   AI: l("bot"),
   // The Sandboxes dropdown's link to the AWS hub's Nitro Sandboxes page.
   "AWS Nitro": b("aws"),
@@ -148,6 +150,8 @@ const GROUP_ICONS: Record<string, string | undefined> = {
   Resources: l("boxes"),
   Concepts: l("book-text"),
   Sandboxes: l("box"),
+  "Build a product": l("layout-template"),
+  "Run it": l("rocket"),
   Events: l("bell"),
   Clusters: l("network"),
   Workloads: l("container"),
@@ -187,6 +191,9 @@ const GROUP_ICONS: Record<string, string | undefined> = {
   Modal: b("modal"),
   Archil: b("archil"),
   Boat: b("boat"),
+  // Not T3 Code's own mark: its trademark policy keeps that for official use.
+  "T3 Code": l("square-terminal"),
+  T3Code: l("square-terminal"),
   Planetscale: b("planetscale"),
   PlanetScale: b("planetscale"),
   Prisma: b("prisma"),

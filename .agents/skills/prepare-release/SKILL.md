@@ -103,7 +103,7 @@ layer shows up in minutes, not after AWS. Paths are relative to
 | 1 | Cloudflare | `test/Cloudflare` | 16 |
 | 2 | core unit | `pnpm test` (packages/alchemy) | default |
 | 3 | core integration | `test/*.test.ts test/Bundle test/Cli test/Local test/Runtime test/Util test/Website test/StateUpgrade` | 8 |
-| 4 | building blocks | `test/Docker test/Redis test/Kubernetes test/SQL test/Drizzle test/Domain test/Auth test/DNS test/ACME test/Workflows test/Cluster` | 8 |
+| 4 | building blocks | `test/Docker test/Redis test/Kubernetes test/SQL test/Drizzle test/Domain test/Auth test/DNS test/ACME test/Workflows test/Cluster test/T3Code` (needs `pnpm --filter @alchemy.run/integration-tests exec playwright install chromium`) | 8 |
 | 5 | Git, GitHub, Axiom, Stripe, Archil, Boat, 1password | one step each | 8 |
 | 6 | Turso, Neon, Planetscale, Prisma, E2B, Daytona, Modal, Rivet, Convex, AI, Pi, OpenCode | one step each | 8 |
 | 7 | Hetzner, Railway, DigitalOcean, Fly | one step each | 8 |

@@ -186,6 +186,11 @@ const sourceRoots: SourceRoot[] = [
     providerPrefix: "Docker",
     sourceDisplayPrefix: "packages/docker/src",
   },
+  {
+    srcRoot: "packages/t3code/src",
+    providerPrefix: "T3Code",
+    sourceDisplayPrefix: "packages/t3code/src",
+  },
   { srcRoot: "packages/sql/src", providerPrefix: "SQL", sourceDisplayPrefix: "packages/sql/src" },
   {
     srcRoot: "packages/rivet/src",

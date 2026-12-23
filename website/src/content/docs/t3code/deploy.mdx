@@ -1,0 +1,130 @@
+---
+title: Deploy
+description: Turn a T3Code.App into a container image, install the agents it runs, keep its data on a volume, and sign in to it.
+---
+
+import PackageManagers from "../../../components/PackageManagers.astro";
+
+`alchemy deploy` writes a Docker build context for the app: a `Dockerfile` and everything it copies. You hand it to whichever resource runs your container.
+
+## Run it with Docker
+
+<PackageManagers add="@alchemy.run/docker" />
+
+```typescript title="alchemy.run.ts"
+import * as Docker from "@alchemy.run/docker";
+import * as T3Code from "@alchemy.run/t3code";
+import * as Alchemy from "alchemy";
+import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+export default Alchemy.Stack(
+  "MyApp",
+  {
+    providers: Layer.mergeAll(T3Code.providers(), Docker.providers()),
+    state: Alchemy.localState(),
+  },
+  Effect.gen(function* () {
+    const app = yield* T3Code.App("T3", {});
+    if ((yield* Alchemy.AlchemyContext).dev) return { url: app.url };
+
+    const image = yield* Docker.Image("T3Image", {
+      build: { context: app.context.as<string>() },
+    });
+    const data = yield* Docker.Volume("T3Data", {}).pipe(RemovalPolicy.retain());
+    const container = yield* Docker.Container("T3Container", {
+      image,
+      environment: app.environment,
+      ports: [{ external: 3000, internal: app.port }],
+      volumes: [{ hostPath: data.name, containerPath: "/data" }],
+      init: true,
+      restart: "unless-stopped",
+      start: true,
+    });
+    return { container: container.name, volume: data.name };
+  }),
+);
+```
+
+`alchemy dev` runs the app on your machine without a container, so the Stack stops there and declares the rest for a deploy only.
+
+See what a deploy will change, then run it:
+
+<PackageManagers run="alchemy plan --stage prod" />
+
+<PackageManagers run="alchemy deploy --stage prod" />
+
+Each [stage](/environments/stages) has its own container and volume. If they share a machine, give each a port of its own in `external`, and name it in the app's `url`, such as `url: "http://localhost:3001"`. The sign-in link starts with that address.
+
+`RemovalPolicy.retain()` keeps the volume when you destroy the Stack. A later deploy makes a new one, so note the old one's name if you want to go back to it.
+
+`init: true` cleans up after processes that agents leave behind. Most container platforms do that by themselves.
+
+Any resource that builds a `Dockerfile` can run the app the same way. Give it `app.context` to build, `app.environment` as its variables, and `app.port` to reach.
+
+:::caution
+Run one instance. T3 Code keeps its state in a database file under `/data`, and two servers can't share it.
+:::
+
+## Install the agents
+
+The default image is `node:24-bookworm`, which has no agents. Use an image of your own that does:
+
+```dockerfile title="agents/Dockerfile"
+FROM node:24-bookworm
+RUN npm install --global @anthropic-ai/claude-code
+```
+
+```typescript
+const { dev } = yield* Alchemy.AlchemyContext;
+const agents = dev
+  ? undefined
+  : yield* Docker.Image("Agents", { build: { context: "./agents" } });
+const app = yield* T3Code.App("T3", {
+  image: agents?.imageRef,
+  agentEnv: { ANTHROPIC_API_KEY: yield* Config.Redacted("ANTHROPIC_API_KEY") },
+});
+```
+
+`alchemy dev` runs the agents installed on your machine, so it needs no image.
+
+The image needs Node.js 24.11.1 or newer, `git`, `tar`, `setpriv`, and a user named `node`. The official Debian images for Node.js have all of them, except the `-slim` ones, which lack `git`.
+
+The container starts as root to take over its volume, then runs T3 Code, its agents and your program as `node`, because Claude Code refuses to work unattended as root. Install agents where every user can run them, as `npm install --global` does.
+
+`agentEnv` reaches T3 Code and its agents. `env` reaches your [server program](/t3code/server-program) only.
+
+## Serve it over HTTPS
+
+Put a proxy that terminates TLS in front of the container and pass WebSockets through. Then give the app its address, which the sign-in link points to:
+
+```typescript
+const app = yield* T3Code.App("T3", { url: "https://studio.example.com" });
+```
+
+`alchemy dev` ignores `url` and keeps its own address on your machine.
+
+## Sign in
+
+The container prints a sign-in link when it starts. It works once and for an hour:
+
+```sh
+docker logs my-container | grep "Sign in"
+```
+
+Restart the container for a new one. Sign-ins are kept in `/data`, so a new version doesn't sign anybody out.
+
+Anyone who signs in can run commands in the container through an agent. Treat the link like a password.
+
+## What to back up
+
+`/data` holds everything: T3 Code's database and settings, the agents' home directory in `/data/home`, and your program's own files in `/data/app`.
+
+Your code has to be in the container too. The simplest way is to clone it from T3 Code into a folder under `/data`. If you mount a folder of the host instead, the `node` user must own it, or agents can't write to it. Its ID is 1000 in the default image:
+
+```sh
+sudo chown -R 1000:1000 /srv/projects
+```
+
+Next, [upgrade it](/t3code/upgrade).

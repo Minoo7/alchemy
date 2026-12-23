@@ -62,6 +62,9 @@ jobs:
       - name: Run Lint
         run: pnpm lint
 
+      - name: Check T3 Code patches
+        run: node packages/t3code/scripts/patch-record.ts --check
+
       - name: Run Node Utils tests
         run: pnpm -C packages/node-utils test
 

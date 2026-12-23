@@ -10428,6 +10428,55 @@ importers:
         specifier: workspace:*
         version: link:../../packages/alchemy-test
 
+  examples/t3code-product:
+    dependencies:
+      '@alchemy.run/t3code':
+        specifier: workspace:*
+        version: link:../../packages/t3code
+      '@effect/platform-bun':
+        specifier: 'catalog:'
+        version: 4.2.0(effect@4.2.0)
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
+      alchemy:
+        specifier: workspace:*
+        version: link:../../packages/alchemy
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
+      react:
+        specifier: 'catalog:'
+        version: 19.3.1
+      t3:
+        specifier: 0.1.17
+        version: 0.1.17
+    devDependencies:
+      '@types/react':
+        specifier: 'catalog:'
+        version: 19.3.0
+
+  examples/t3code-stock:
+    dependencies:
+      '@alchemy.run/t3code':
+        specifier: workspace:*
+        version: link:../../packages/t3code
+      '@effect/platform-bun':
+        specifier: 'catalog:'
+        version: 4.2.0(effect@4.2.0)
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
+      alchemy:
+        specifier: workspace:*
+        version: link:../../packages/alchemy
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
+      t3:
+        specifier: 0.1.17
+        version: 0.1.17
+
   examples/workerd-bindings:
     dependencies:
       '@alchemy.run/docker':
@@ -12693,6 +12742,9 @@ importers:
       '@alchemy.run/stripe':
         specifier: workspace:*
         version: link:../stripe
+      '@alchemy.run/t3code':
+        specifier: workspace:*
+        version: link:../t3code
       '@alchemy.run/test':
         specifier: workspace:*
         version: link:../alchemy-test
@@ -12849,6 +12901,9 @@ importers:
       '@opennextjs/cloudflare':
         specifier: 'catalog:'
         version: 1.20.13(next@16.4.6(@babel/core@7.29.7(supports-color@10.2.2))(@opentelemetry/api@1.10.0)(@playwright/test@1.64.0)(@types/node@26.6.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(supports-color@10.2.2)(wrangler@4.163.0(@cloudflare/workers-types@5.20261117.1)(@types/node@26.6.5))
+      '@playwright/test':
+        specifier: 'catalog:'
+        version: 1.64.0
       '@prisma/adapter-d1':
         specifier: 'catalog:'
         version: 7.10.1
@@ -13041,6 +13096,12 @@ importers:
       svelte:
         specifier: 'catalog:'
         version: 5.57.3
+      t3-0.1.16:
+        specifier: npm:t3@0.1.16
+        version: t3@0.1.16
+      t3-0.1.17:
+        specifier: npm:t3@0.1.17
+        version: t3@0.1.17
       tailwindcss:
         specifier: 'catalog:'
         version: 4.3.3
@@ -13603,6 +13664,46 @@ importers:
       effect:
         specifier: 4.2.0
         version: 4.2.0
+      typescript:
+        specifier: 'catalog:'
+        version: 7.1.0-beta
+
+  packages/t3code:
+    dependencies:
+      rolldown:
+        specifier: 1.2.16
+        version: 1.2.16
+    devDependencies:
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
+      '@types/bun':
+        specifier: 'catalog:'
+        version: 1.4.3
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      '@types/react':
+        specifier: 'catalog:'
+        version: 19.3.0
+      '@types/react-dom':
+        specifier: 'catalog:'
+        version: 19.3.0(@types/react@19.3.0)
+      alchemy:
+        specifier: workspace:*
+        version: link:../alchemy
+      effect:
+        specifier: 4.2.0
+        version: 4.2.0
+      react:
+        specifier: 'catalog:'
+        version: 19.3.1
+      react-dom:
+        specifier: 'catalog:'
+        version: 19.3.1(react@19.3.1)
+      t3:
+        specifier: 0.1.17
+        version: 0.1.17
       typescript:
         specifier: 'catalog:'
         version: 7.1.0-beta
@@ -32484,6 +32585,16 @@ packages:
   svgo@4.1.0:
     resolution: {integrity: sha512-bkxnTg1kSU0guhIBmibA6UUhrQmPVA1XsQLN+ylCd+UWzbnLkySOcXpyk1mrl05f+pcaCx2eHb+sp6BgMZWX+Q==}
     engines: {node: '>=16'}
+    hasBin: true
+
+  t3@0.1.16:
+    resolution: {integrity: sha512-OYz0RAdFQosoufYy9wHMN/d2rR3T9KXPDolC/UJd5RwRe5HXElBNgWwXE9B+KSP0keJ6q+eDFi1gDRDxxZ1gSw==}
+    engines: {node: '>=20.11'}
+    hasBin: true
+
+  t3@0.1.17:
+    resolution: {integrity: sha512-nGpyzbhKXSThCnyObcOZ20DWXEImUH9oJ2lvw4pMS3xISaGOCdAsUWEKaHdI7/MQwFpUGC2BQnvMVP+tjrL/Mw==}
+    engines: {node: '>=20.11'}
     hasBin: true
 
   tabbable@6.5.0:
@@ -57454,6 +57565,10 @@ snapshots:
       csso: 5.0.5
       picocolors: 1.1.1
       sax: 1.6.1
+
+  t3@0.1.16: {}
+
+  t3@0.1.17: {}
 
   tabbable@6.5.0: {}
 

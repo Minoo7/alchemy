@@ -1,0 +1,69 @@
+---
+title: How it works
+description: What T3 Code does, what Alchemy adds around it, where your product's code runs, and what an agent can reach.
+---
+
+import Sequence from "../../../components/diagrams/Sequence.astro";
+
+## What T3 Code does
+
+T3 Code is a server and a web client. The server runs on the machine that holds your code. It keeps a list of **projects**, which are folders, and of **chats** (T3 Code calls them threads). Each chat belongs to a project and to an **agent** such as Claude Code or Codex, which the server starts in the project's folder.
+
+Every browser connects over a WebSocket and sees the same chats. Work goes on in the server, so an agent keeps working while no browser is open, and a browser that lost its connection catches up when it is back.
+
+## What Alchemy adds
+
+`T3Code.App` runs the official server and puts your product's code around it:
+
+| Part | Without the option | With it |
+| --- | --- | --- |
+| `brand` | The official web client | A client with your name, icon and colors |
+| `ui` | T3 Code's own screens | Those, and your settings, navigation, pages, commands and parts of a chat |
+| `main` | Browsers connect to T3 Code directly | A gateway in front of it, which sends `/_x/api` to your program |
+
+The server is the same official binary in every case, checked against the SHA-256 its GitHub release had when this package added support for it.
+
+The branded client can't be the official one, because T3 Code has no extension points for a name or for screens of your own. The package ships one client per supported release, built from T3 Code's source with a small set of changes. [PATCHES.md](https://github.com/alchemy-run/alchemy/blob/main/packages/t3code/PATCHES.md) lists every one.
+
+## A request to your program
+
+<Sequence
+  actors={[
+    { id: "browser", label: "Your UI", type: "browser" },
+    { id: "gateway", label: "Gateway" },
+    { id: "t3", label: "T3 Code", type: "server" },
+    { id: "program", label: "Your program", type: "main", tone: "accent" },
+  ]}
+  steps={[
+    { from: "browser", to: "gateway", label: "GET /_x/api/notes" },
+    { from: "gateway", to: "t3", label: "whose session is this?" },
+    { from: "t3", to: "gateway", label: "session and permissions", dashed: true },
+    { from: "gateway", to: "program", label: "GET /notes" },
+    { from: "program", to: "t3", label: "list chats, start one" },
+    { from: "program", to: "browser", label: "response", dashed: true },
+  ]}
+/>
+
+T3 Code checks the session, so a browser that isn't signed in gets a 401 and your program never sees the request. T3 Code's cookies are removed before the request reaches your program. Every other address goes to T3 Code unchanged.
+
+## What an agent can reach
+
+An agent with shell access can do what the server's user can do. T3 Code asks before an agent runs commands in some modes, but the machine or container is the boundary, not T3 Code.
+
+Variables in `env` are given to your program, and the ones in `agentEnv` to T3 Code and its agents. A name can have a different value in each. So a secret doesn't end up in an agent's environment by accident. That doesn't stop an agent that goes looking, because your program runs as the same user. Keep a secret that no agent may ever read on another machine.
+
+Beside a program, every agent also gets the address and the token of [the tools you give agents](/t3code/server-program#give-agents-tools). They open those tools and nothing else. See [what a tool can trust](/t3code/server-program#what-a-tool-can-trust).
+
+T3 Code has no user accounts. Everyone who signs in shares the same projects and chats.
+
+## What T3 Code reports
+
+T3 Code sends [usage events](https://github.com/pingdotgg/t3code/blob/main/docs/user/telemetry.md), such as model names and token counts, to T3 Tools. Your product does the same, because its server is the official one. Turn it off with a variable:
+
+```typescript
+const app = yield* T3Code.App("Studio", {
+  agentEnv: { T3CODE_TELEMETRY_ENABLED: "false" },
+});
+```
+
+If you leave it on for a product that other people use, say so in your own privacy policy.

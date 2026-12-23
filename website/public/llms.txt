@@ -1053,6 +1053,18 @@ Work described as processes that run on any agent harness: prose that mentions t
 - [Processes and Domain models](https://alchemy.run/ai/domain) — Mention a Domain model's commands and views in a process's prose, say who each session acts as, and let a policy hand it work. A process belongs to no model, can work with several, and reports by sending their commands.
 - [Connect a front end](https://alchemy.run/ai/front-end) — A front end sends commands and reads the board through your Domain model's Api, and reads an agent's status, transcript and answer as it is written from its session, polled or pushed over a socket.
 
+## T3 Code
+
+Your own product on T3 Code, the web app for running coding agents: its name, settings, navigation, pages and server program in your repository, on the official T3 Code release.
+
+- [T3 Code](https://alchemy.run/t3code) — Build your own product on T3 Code with Alchemy. Add your name, settings, navigation, pages and server program to the official release, and upgrade it like any dependency.
+- [How it works](https://alchemy.run/t3code/how-it-works) — What T3 Code does, what Alchemy adds around it, where your product's code runs, and what an agent can reach.
+- [Setup](https://alchemy.run/t3code/setup) — Install @alchemy.run/t3code, run T3 Code from an Alchemy Stack, and sign in from your browser.
+- [Your own UI](https://alchemy.run/t3code/ui) — Give T3 Code your product's name and colors, and add settings, sidebar navigation, pages, commands and parts of a chat that use its projects and chats.
+- [A server program](https://alchemy.run/t3code/server-program) — Run an Effect program beside T3 Code that answers your UI, starts agents, reads their answers, gives them tools and keeps files.
+- [Deploy](https://alchemy.run/t3code/deploy) — Turn a T3Code.App into a container image, install the agents it runs, keep its data on a volume, and sign in to it.
+- [Upgrade](https://alchemy.run/t3code/upgrade) — Move to a new T3 Code release by changing dependencies, know what can change under your UI, and go back to stock T3 Code.
+
 ## Boat
 
 Boat sandboxes: what Boat is, accounts and scoped API keys, sandboxes from any Worker and their lifecycle, programs served from a sandbox, snapshots and forks, environments, ports, and webhooks.
@@ -1575,4 +1587,4 @@ A domain-driven design framework: model commands, events, aggregates, views, pro
 
 Service-level API reference, generated from JSDoc on the source `.ts` files via `bun scripts/generate-api-reference.ts`. Each page groups resources and capabilities by service, with a heading per resource and examples extracted from source JSDoc.
 
-The service-level pages are indexed in [llms-full.txt](https://alchemy.run/llms-full.txt), which repeats this entire file plus one link per service. Warning: it is large (~353 KB) — only fetch it when you need to locate a specific resource's reference page.
+The service-level pages are indexed in [llms-full.txt](https://alchemy.run/llms-full.txt), which repeats this entire file plus one link per service. Warning: it is large (~357 KB) — only fetch it when you need to locate a specific resource's reference page.

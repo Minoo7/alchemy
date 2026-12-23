@@ -120,6 +120,23 @@ The D1 simulator contains a TypeScript port of SQLite shell quoting logic.
 SQLite's deliverable source code, including its command-line interface, has
 been dedicated to the public domain. See <https://www.sqlite.org/copyright.html>.
 
+## T3 Code
+
+`packages/t3code/upstream` changes files of T3 Code's web client, and
+`packages/t3code/clients` holds the changed files of its builds. Those contain
+code of T3 Code's dependencies. Each `client.tar.br` carries the licenses of all
+of them in `third-party-licenses.json`, as T3 Code publishes it. An app that
+`@alchemy.run/t3code` prepares serves that file too, and downloads the rest of
+T3 Code from its own releases.
+
+Copyright (c) 2026 T3 Tools Inc.
+
+MIT License. The permission notice in the Astro section above applies to this
+portion as well.
+
+"T3 Code" is a trademark of T3 Tools, Inc., which did not make, endorse or
+sponsor `@alchemy.run/t3code`.
+
 ## Upstream source references
 
 - Astro: [`a2240c43830e29c1d85667f4c610655d6b10253f`](https://github.com/withastro/astro/tree/a2240c43830e29c1d85667f4c610655d6b10253f)
@@ -132,6 +149,8 @@ been dedicated to the public domain. See <https://www.sqlite.org/copyright.html>
 - node-sanitize-filename: <https://github.com/parshap/node-sanitize-filename>
 - node-ignore: <https://github.com/kaelzhang/node-ignore>
 - SQLite: <https://github.com/sqlite/sqlite>
+- T3 Code v0.1.16: [`64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff`](https://github.com/pingdotgg/t3code/tree/64fe9a63cd58b36bf61ef950796c1a2f7fcfcbff)
+- T3 Code v0.1.17: [`7d83e0cad934e53da313b1e4e410695d9706669d`](https://github.com/pingdotgg/t3code/tree/7d83e0cad934e53da313b1e4e410695d9706669d)
 
 The first-class `submodules/` checkouts (distilled, floci) are separate works
 governed by the license files in their respective repositories. This notice covers code copied

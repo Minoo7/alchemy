@@ -1,0 +1,272 @@
+---
+title: A server program
+description: Run an Effect program beside T3 Code that answers your UI, starts agents, reads their answers, gives them tools and keeps files.
+---
+
+Your server program is the third argument of `T3Code.App`. It runs beside T3 Code on Node, and its `fetch` answers your UI.
+
+## Add a program
+
+```typescript title="src/Studio.ts"
+import * as T3Code from "@alchemy.run/t3code";
+import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+
+export default class Studio extends T3Code.App<Studio>()(
+  "Studio",
+  {
+    brand: { name: "Acme Studio", icon: "./icon.png" },
+    ui: "./src/ui.tsx",
+    main: import.meta.url,
+  },
+  Effect.gen(function* () {
+    const t3 = yield* T3Code.Client;
+    return {
+      fetch: Effect.gen(function* () {
+        const threads = yield* t3.threads;
+        return yield* HttpServerResponse.json({ chats: threads.length });
+      }).pipe(Effect.orDie),
+    };
+  }),
+) {}
+```
+
+```typescript title="alchemy.run.ts"
+const app = yield* Studio;
+```
+
+:::note
+With a program, T3 Code itself listens on this machine only, and Alchemy's gateway answers browsers in front of it. Two things follow:
+
+- Browsers sign in again once when you add or remove the program, because T3 Code's port is part of its cookie's name.
+- **Settings → Connections** always says that only this machine can connect. Who really can depends on `dev.host`, or on the container's port.
+:::
+
+## Call it from your UI
+
+Requests to `/_x/api` reach the program without that prefix. `UI.apiUrl` is the address:
+
+```tsx title="src/ui.tsx"
+import * as HttpClient from "effect/http/HttpClient";
+
+const count = HttpClient.get(`${UI.apiUrl}/count`).pipe(
+  Effect.flatMap((response) => response.json),
+);
+```
+
+For more than one or two requests, declare an Effect `HttpApi` in a module both sides import. The [product example](https://github.com/alchemy-run/alchemy/tree/main/examples/t3code-product) does: the server implements it, and the UI derives a typed client from it.
+
+## Know who is asking
+
+`T3Code.session` is the signed-in browser behind the request. Check its permissions before doing something on its behalf, because T3 Code can sign in browsers that may only look:
+
+```typescript
+fetch: Effect.gen(function* () {
+  const { permissions } = yield* T3Code.session;
+  if (!permissions.includes("orchestration:operate")) {
+    return HttpServerResponse.empty({ status: 403 });
+  }
+  // …
+}),
+```
+
+T3 Code checks the sign-in once, when the request or WebSocket starts. If a stream must not outlive a sign-in that ends meanwhile, end it yourself, for example after an hour.
+
+Its `id` names a browser's sign-in, not a person. Signing in again makes a new one.
+
+## Start an agent
+
+```typescript
+const t3 = yield* T3Code.Client;
+const [project] = yield* t3.projects;
+const threadId = yield* t3.startThread({
+  projectId: project.id,
+  prompt: "Summarize yesterday's commits",
+});
+```
+
+Take `T3Code.Client` while the program starts, but call it from a request handler or `ServerHost.run`. A deploy also evaluates the program, with no T3 Code running.
+
+It covers the T3 Code your program runs beside. Your UI also lists the projects and chats of other machines a person has connected. The entry of `connections` that is `primary` is your program's own.
+
+The chat uses the project's own model, or the one its latest chat used. Choose another with `model`, from the list `t3.models` returns.
+
+A chat a program starts asks before it edits files or runs commands. Pass `runtimeMode: "full-access"` to let it work alone.
+
+`t3.sendMessage(threadId, text)` continues a chat. While its agent works, the message waits its turn.
+
+## React when an agent finishes
+
+`t3.waitForThread` waits until a chat's agent is no longer working, and `t3.messages` reads what it said:
+
+```typescript
+const thread = yield* t3.waitForThread(threadId);
+const messages = yield* t3.messages(threadId);
+const answer = messages.findLast(({ role }) => role === "assistant")?.text;
+```
+
+Look at `thread.status` before you use the answer. It is `idle` when the agent has finished, `needs-input` when it waits for a person, and `failed` when it broke off, with the reason in `thread.error`.
+
+An agent can take hours, so don't make a browser wait for the response. Add an `Effect.timeout`, or do the waiting in the background.
+
+`t3.stopThread(threadId)` stops an agent early.
+
+### Follow every chat
+
+`t3.threadChanges` reports each chat once, then every change to one, also in the chats people start themselves. Run it for as long as the program with `ServerHost.run`:
+
+```typescript
+import { ServerHost } from "alchemy/Runtime/ServerHost";
+import * as DateTime from "effect/DateTime";
+import * as Stream from "effect/Stream";
+
+const host = yield* ServerHost;
+const startedAt = DateTime.formatIso(yield* DateTime.now);
+const handled = new Map<string, string>();
+yield* host.run(
+  t3.threadChanges.pipe(
+    Stream.runForEach(({ thread: { id, title, status, finishedAt } }) => {
+      if (finishedAt === null || finishedAt <= (handled.get(id) ?? startedAt)) return Effect.void;
+      handled.set(id, finishedAt);
+      return Effect.log(`${title}: ${status}`);
+    }),
+    Effect.orDie,
+  ),
+);
+```
+
+`finishedAt` is `null` while the agent works. Compare it instead of waiting for `status` to change, because a quick agent can finish before the first report about its chat. Remember it for each chat, because a chat can go back to work, say for a check on its pull request, and stop again without a new answer.
+
+The program doesn't hear what finishes while it restarts. If you must not miss any, keep `handled` and the first `startedAt` in a [file](#keep-files).
+
+## Give agents tools
+
+`T3Code.tools` offers functions of your program to the agents in T3 Code. Describe one with Effect's `Tool`:
+
+```typescript
+import { McpServer, Tool, Toolkit } from "effect/ai";
+import * as Schema from "effect/Schema";
+
+const AddNote = Tool.make("add_note", {
+  description: "Adds a line to the team's notes",
+  parameters: Schema.Struct({ text: Schema.String }),
+  success: Schema.Struct({ saved: Schema.Boolean }),
+});
+const Notes = Toolkit.make(AddNote);
+```
+
+Then hand it over while the program starts. `fs` and `file` come from [Keep files](#keep-files):
+
+```typescript
+const notes = McpServer.toolkit(Notes).pipe(
+  Layer.provide(
+    Notes.toLayer({
+      add_note: ({ text }) =>
+        fs.writeFileString(file, `${text}\n`, { flag: "a" }).pipe(
+          Effect.as({ saved: true }),
+          Effect.orDie,
+        ),
+    }),
+  ),
+);
+yield* T3Code.tools(notes);
+```
+
+`McpServer.toolkit` is what registers the tools. The layer of `toLayer` only holds their code, so handing over that one alone offers nothing.
+
+### Say when to use them
+
+Pass `instructions` beside the layer:
+
+```typescript
+yield* T3Code.tools(notes, {
+  instructions: "When you learn something the whole team should know, save it with add_note.",
+});
+```
+
+A tool's description is often not enough. Claude Code, for example, shows its model only the names of tools until the model looks one up. It shows `instructions` from the start.
+
+### Offer more than tools
+
+Every other registration of Effect's `McpServer` works too, such as `McpServer.resource` and `McpServer.prompt`, if the agent supports it.
+
+### Know which chat calls
+
+List `T3Code.Caller` among a tool's `dependencies` to read the chat and the project of the call:
+
+```typescript
+const ListNotes = Tool.make("list_notes", {
+  description: "Lists the notes of this project",
+  success: Schema.Struct({ notes: Schema.Array(Schema.String) }),
+  dependencies: [T3Code.Caller],
+});
+
+const Listing = Toolkit.make(ListNotes);
+
+yield* T3Code.tools(
+  McpServer.toolkit(Listing).pipe(
+    Layer.provide(
+      Listing.toLayer({
+        list_notes: () =>
+          Effect.gen(function* () {
+            const { projectId } = yield* T3Code.Caller;
+            return { notes: projectId === undefined ? [] : yield* notesOf(projectId) };
+          }),
+      }),
+    ),
+  ),
+);
+```
+
+The chat can be one that `t3.threads` leaves out, such as a subagent's.
+
+Cursor, Grok and OpenCode don't say which chat they are in. Both `threadId` and `projectId` are `undefined` then, and the tool has to work anyway.
+
+### What people see
+
+The tools are one entry in **Settings → Tools**, named after your product, such as `acme-studio`, or `app` if it has no brand or no Latin letters in its name. T3 Code 0.1.16 leaves that page out of its menu, so open `/settings/tools` there.
+
+A person who doesn't want the tools removes the entry. From the next start on it is listed again but turned off, and stays off until they choose **Turn on**, for as long as your product keeps offering tools. T3 Code 0.1.16 has no such button. Its people edit `enabled` under `mcpServers` in `userdata/settings.json`, in [the data directory](/t3code/setup#where-your-data-lives).
+
+If they already have a server with that name, theirs is left alone and yours gets `-app` at its end. The entry goes away when the program no longer offers tools.
+
+An agent gets the tools when its session starts. For a chat that is already open, choose **Restart agent session** in the command palette. Unless a chat has full access, most agents ask before each call.
+
+Muse Code and Pi don't use tools from T3 Code's settings, so they don't get yours.
+
+### What a tool can trust
+
+Nothing about the call. An agent, and every command it runs, can find the tools' address and token in its environment. With them it can call any of your tools, with any arguments, as any chat. `Caller` helps a tool find the right things, but it is no proof of who is asking.
+
+So offer only what any agent on the machine may do. The token opens nothing else: neither your program's `fetch` nor T3 Code accepts it.
+
+## Keep files
+
+`T3Code.DataDirectory` is a folder for the program, beside T3 Code's own data:
+
+```typescript
+const fs = yield* FileSystem.FileSystem;
+const path = yield* Path.Path;
+const file = path.join(yield* T3Code.DataDirectory, "notes.json");
+```
+
+Work out paths while the program starts, but read and write from a request handler or `ServerHost.run`. A deploy also evaluates the program, on a machine without the folder.
+
+## Give it configuration
+
+Read configuration with `Config`, as in any other Alchemy program. Alchemy finds the variables your program reads and passes them on:
+
+```typescript
+Effect.gen(function* () {
+  const token = yield* Config.Redacted("LINEAR_TOKEN");
+  // …
+});
+```
+
+T3 Code and its agents don't receive them. See [what an agent can reach](/t3code/how-it-works#what-an-agent-can-reach) for the limits of that.
+
+## Edit it
+
+`alchemy dev` rebuilds the program when you save and restarts it alone. T3 Code and its agents keep running, and a request that arrives during the restart waits.
+
+Next, [deploy it](/t3code/deploy).

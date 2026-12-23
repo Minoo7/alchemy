@@ -38,6 +38,7 @@ export const DOCS_CATEGORIES = [
   "Actors",
   "Containers",
   "Sandboxes",
+  "Agents",
   "Databases",
   "Auth",
   "Payments",
@@ -136,6 +137,10 @@ export const DOCS_TABS: DocsTab[] = [
     category: "Sandboxes",
     hint: "sandboxes · ECS · EKS · EC2",
   },
+
+  hub("T3 Code", "t3code", "Agents", "coding agents · your own UI · server programs", [
+    "/providers/t3code",
+  ]),
 
   hub("Rivet", "rivet", "Actors", "durable objects · control planes · pools", ["/providers/rivet"]),
   hub("workerd", "workerd", "Actors", "workers · durable objects · pools", ["/providers/workerd"]),
