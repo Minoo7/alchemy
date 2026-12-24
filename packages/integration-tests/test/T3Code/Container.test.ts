@@ -11,7 +11,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
-import Probe, { RELEASE, withSecret } from "./fixtures/Probe.ts";
+import Probe, { configured, RELEASE } from "./fixtures/Probe.ts";
 import { echoSettings } from "./fixtures/settings.ts";
 
 const { test } = Test.make({
@@ -93,109 +93,121 @@ test.provider.skipIf(!!process.env.FAST)(
   { timeout: 600_000, tags: ["local", "provider:t3code", "provider:docker"] },
 );
 
-test.provider.skipIf(!!process.env.FAST)(
-  "a deployed product runs in a container and keeps its sign-ins on a volume",
-  (stack) =>
-    Effect.gen(function* () {
-      yield* stack.destroy();
-      const docker = yield* Docker.Docker;
-      const http = yield* HttpClient.HttpClient;
-      const deploy = (hostname: string) =>
-        stack.deploy(
-          Effect.gen(function* () {
-            const app = yield* Probe;
-            const image = yield* Docker.Image("Image", {
-              build: { context: app.context.as<string>() },
-            });
-            const data = yield* Docker.Volume("Data", {});
-            const container = yield* Docker.Container("Container", {
-              image,
-              hostname,
-              environment: app.environment,
-              ports: [{ external: 0, internal: app.port }],
-              volumes: [{ hostPath: data.name, containerPath: "/data" }],
-              start: true,
-            });
-            return { name: container.name, hash: app.hash, ports: container.ports };
-          }).pipe(withSecret),
+for (const version of ["0.1.16", RELEASE] as const) {
+  test.provider.skipIf(!!process.env.FAST)(
+    `a deployed product on ${version} runs in a container and keeps its sign-ins on a volume`,
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        const docker = yield* Docker.Docker;
+        const http = yield* HttpClient.HttpClient;
+        const deploy = (hostname: string) =>
+          stack.deploy(
+            Effect.gen(function* () {
+              const app = yield* Probe;
+              const image = yield* Docker.Image("Image", {
+                build: { context: app.context.as<string>() },
+              });
+              const data = yield* Docker.Volume("Data", {});
+              const container = yield* Docker.Container("Container", {
+                image,
+                hostname,
+                environment: app.environment,
+                ports: [{ external: 0, internal: app.port }],
+                volumes: [{ hostPath: data.name, containerPath: "/data" }],
+                start: true,
+              });
+              return { name: container.name, hash: app.hash, ports: container.ports };
+            }).pipe(configured({ PROBE_VERSION: version })),
+          );
+
+        const first = yield* deploy("one");
+        expect(yield* signInLink(first.name)).toContain("https://probe.example.com/pair#token=");
+
+        const url = `http://127.0.0.1:${first.ports["3000/tcp"]}`;
+        const page = yield* http.get(url);
+        expect(page.status).toBe(200);
+        const html = yield* page.text;
+        expect(html).toContain("<title>Probe</title>");
+        expect(html).toContain('"label":"Job site"');
+        expect((yield* http.get(`${url}/_x/api/seen`)).status).toBe(401);
+
+        const inside = (...command: Array<string>) =>
+          docker.run(["exec", "--user", "node", first.name, ...command]);
+        const { stdout: running } = yield* inside("/app/runtime/t3", "--version");
+        expect(running).toContain(version);
+        const { stdout: token } = yield* inside(
+          ...["/app/runtime/t3", "auth", "session", "issue", "--token-only", "--ttl", "5m"],
         );
-
-      const first = yield* deploy("one");
-      expect(yield* signInLink(first.name)).toContain("https://probe.example.com/pair#token=");
-
-      const url = `http://127.0.0.1:${first.ports["3000/tcp"]}`;
-      const page = yield* http.get(url);
-      expect(page.status).toBe(200);
-      expect(yield* page.text).toContain("<title>Probe</title>");
-      expect((yield* http.get(`${url}/_x/api/seen`)).status).toBe(401);
-
-      const inside = (...command: Array<string>) =>
-        docker.run(["exec", "--user", "node", first.name, ...command]);
-      const { stdout: token } = yield* inside(
-        ...["/app/runtime/t3", "auth", "session", "issue", "--token-only", "--ttl", "5m"],
-      );
-      const ask = (url: string) =>
-        http.get(`${url}/_x/api/seen`, {
-          headers: { authorization: `Bearer ${token.trim()}` },
+        const ask = (url: string) =>
+          http.get(`${url}/_x/api/seen`, {
+            headers: { authorization: `Bearer ${token.trim()}` },
+          });
+        const answer = (yield* (yield* ask(url)).json) as {
+          readonly secret?: string;
+          readonly found?: string;
+          readonly root?: boolean;
+        };
+        // Claude Code refuses to work unattended as root.
+        expect(answer).toMatchObject({
+          secret: "for the program",
+          found: "found by the deploy",
+          root: false,
         });
-      const answer = (yield* (yield* ask(url)).json) as {
-        readonly secret?: string;
-        readonly found?: string;
-        readonly root?: boolean;
-      };
-      // Claude Code refuses to work unattended as root.
-      expect(answer).toMatchObject({
-        secret: "for the program",
-        found: "found by the deploy",
-        root: false,
-      });
 
-      // Agents keep their sign-ins on the volume.
-      const { stdout: home } = yield* inside(
-        ...["sh", "-c"],
-        "tr '\\0' '\\n' < /proc/$(pgrep -o -f ^/app/runtime/t3)/environ | grep ^HOME=",
-      );
-      expect(home.trim()).toBe("HOME=/data/home");
+        // T3 Code publishes the theme from here to every browser.
+        const { stdout: theme } = yield* inside("cat", "/data/userdata/themes/alchemy-brand.json");
+        expect(JSON.parse(theme)).toMatchObject({ name: "Job site" });
 
-      // An agent calls a tool of the program.
-      const agent = fileURLToPath(new URL("./fixtures/agent.mjs", import.meta.url));
-      yield* docker.run(["cp", agent, `${first.name}:/data/agent.mjs`]);
-      yield* inside(
-        ...["node", "-e"],
-        `const file = "/data/userdata/settings.json";
+        // Agents keep their sign-ins on the volume.
+        const { stdout: home } = yield* inside(
+          ...["sh", "-c"],
+          "tr '\\0' '\\n' < /proc/$(pgrep -o -f ^/app/runtime/t3)/environ | grep ^HOME=",
+        );
+        expect(home.trim()).toBe("HOME=/data/home");
+
+        // An agent calls a tool of the program.
+        const agent = fileURLToPath(new URL("./fixtures/agent.mjs", import.meta.url));
+        yield* docker.run(["cp", agent, `${first.name}:/data/agent.mjs`]);
+        yield* inside(
+          ...["node", "-e"],
+          `const file = "/data/userdata/settings.json";
         const settings = JSON.parse(fs.readFileSync(file, "utf8"));
         Object.assign(settings, ${JSON.stringify(echoSettings("/data/agent.mjs"))});
         fs.writeFileSync(file, JSON.stringify(settings));`,
-      );
-      yield* inside(...["/app/runtime/t3", "project", "add", "/data/home", "--title", "Home"]);
-      const send = (request: HttpClientRequest.HttpClientRequest) =>
-        http
-          .pipe(HttpClient.filterStatusOk)
-          .execute(
-            request.pipe(
-              HttpClientRequest.prependUrl(`${url}/_x/api`),
-              HttpClientRequest.bearerToken(token.trim()),
-            ),
-          )
-          .pipe(Effect.flatMap((response) => response.text));
-      // T3 Code needs a moment to find the agent.
-      const chat = yield* send(
-        HttpClientRequest.post("/chats").pipe(HttpClientRequest.bodyText("[tool whoami {}]")),
-      ).pipe(Effect.retry({ schedule: Schedule.spaced("1 second"), times: 30 }));
-      const { threadId } = JSON.parse(chat) as { readonly threadId: string };
-      const said = JSON.parse(yield* send(HttpClientRequest.get(`/chats/${threadId}/answer`))) as {
-        readonly messages: ReadonlyArray<T3Code.ServerMessage>;
-      };
-      expect(said.messages.at(-1)?.text).toContain(`"threadId":"${threadId}"`);
+        );
+        yield* inside(...["/app/runtime/t3", "project", "add", "/data/home", "--title", "Home"]);
+        const send = (request: HttpClientRequest.HttpClientRequest) =>
+          http
+            .pipe(HttpClient.filterStatusOk)
+            .execute(
+              request.pipe(
+                HttpClientRequest.prependUrl(`${url}/_x/api`),
+                HttpClientRequest.bearerToken(token.trim()),
+              ),
+            )
+            .pipe(Effect.flatMap((response) => response.text));
+        // T3 Code needs a moment to find the agent.
+        const chat = yield* send(
+          HttpClientRequest.post("/chats").pipe(HttpClientRequest.bodyText("[tool whoami {}]")),
+        ).pipe(Effect.retry({ schedule: Schedule.spaced("1 second"), times: 30 }));
+        const { threadId } = JSON.parse(chat) as { readonly threadId: string };
+        const said = JSON.parse(
+          yield* send(HttpClientRequest.get(`/chats/${threadId}/answer`)),
+        ) as {
+          readonly messages: ReadonlyArray<T3Code.ServerMessage>;
+        };
+        expect(said.messages.at(-1)?.text).toContain(`"threadId":"${threadId}"`);
 
-      // The same app in a new container, on the same volume.
-      const second = yield* deploy("two");
-      expect(second.hash).toBe(first.hash);
-      yield* signInLink(second.name);
-      const moved = `http://127.0.0.1:${second.ports["3000/tcp"]}`;
-      expect((yield* ask(moved)).status).toBe(200);
+        // The same app in a new container, on the same volume.
+        const second = yield* deploy("two");
+        expect(second.hash).toBe(first.hash);
+        yield* signInLink(second.name);
+        const moved = `http://127.0.0.1:${second.ports["3000/tcp"]}`;
+        expect((yield* ask(moved)).status).toBe(200);
 
-      yield* stack.destroy();
-    }),
-  { timeout: 600_000, tags: ["local", "provider:t3code", "provider:docker"] },
-);
+        yield* stack.destroy();
+      }),
+    { timeout: 600_000, tags: ["local", "provider:t3code", "provider:docker"] },
+  );
+}

@@ -2,7 +2,7 @@
 export interface Release {
   /** The commit its `v<version>` tag points at. The patched client is built from it. */
   readonly commit: string;
-  /** SHA-256 of each `t3-<version>-<target>.tar.gz` on the GitHub Release. */
+  /** SHA-256 of each `t3-<version>-<target>` archive on the GitHub Release. */
   readonly archives: Readonly<Record<Target, string>>;
 }
 
@@ -39,4 +39,4 @@ export const versions = Object.keys(releases) as ReadonlyArray<Version>;
 export const isVersion = (version: string): version is Version => Object.hasOwn(releases, version);
 
 export const archiveUrl = (version: Version, target: Target): string =>
-  `https://github.com/pingdotgg/t3code/releases/download/v${version}/t3-${version}-${target}.tar.gz`;
+  `https://github.com/pingdotgg/t3code/releases/download/v${version}/t3-${version}-${target}.${target.startsWith("win32") ? "zip" : "tar.gz"}`;

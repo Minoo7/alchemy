@@ -210,7 +210,7 @@ T3 builds its settings navigation, breadcrumb, search and command palette from t
 
 ```diff
 +import { alchemy } from "../../alchemy/runtime";
- import { useOptionalSettingsScope } from "./SettingsScopeContext";
+ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 ```
 
 ```diff

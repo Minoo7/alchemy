@@ -69,7 +69,7 @@ It names each edit whose anchor is gone or ambiguous there. It says nothing abou
    git diff v0.1.17 v0.1.18 -- apps/web/src/i18n/translations/en.json | grep '^+.*T3 Code'
    ```
 
-5. Add a `t3-0.1.18` alias to `packages/integration-tests/package.json`, point `OLD` and `NEW` in `test/T3Code/Products.spec.ts` and the lists of releases in `Chat.spec.ts` and `Theme.spec.ts` at the two latest, and set `RELEASE` in `fixtures/Probe.ts` to the latest. Then run the suite and look at its screenshots in `packages/integration-tests/.alchemy/t3code-evidence`:
+5. Add a `t3-0.1.18` alias to `packages/integration-tests/package.json`, point `OLD` and `NEW` in `test/T3Code/Products.spec.ts` and the lists of releases in `Chat.spec.ts`, `Theme.spec.ts`, `Container.test.ts` and `fixtures/Probe.ts` at the two latest, and set `RELEASE` in `fixtures/Probe.ts` to the latest. Then run the suite and look at its screenshots in `packages/integration-tests/.alchemy/t3code-evidence`:
 
    ```sh
    pnpm --filter @alchemy.run/integration-tests exec playwright install chromium

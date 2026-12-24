@@ -3,6 +3,7 @@
 import * as crypto from "node:crypto";
 import { symlink } from "node:fs/promises";
 import * as zlib from "node:zlib";
+import * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -43,8 +44,17 @@ const currentTarget = (version: Version) =>
 
 const tar = Effect.fn(function* (args: ReadonlyArray<string>) {
   const spawner = yield* ChildProcessSpawner;
+  const windows = yield* Effect.sync(() => process.platform === "win32");
+  // Git for Windows has a tar too, often first on the path, and it can't read a zip. Git's
+  // shell also puts this name in capitals.
+  const command = windows
+    ? `${yield* Config.String("SystemRoot").pipe(
+        Config.orElse(() => Config.String("SYSTEMROOT")),
+        Config.withDefault("C:\\Windows"),
+      )}\\System32\\tar.exe`
+    : "tar";
   const code = yield* spawner.exitCode(
-    ChildProcess.make("tar", args, { stdout: "ignore", stderr: "inherit" }),
+    ChildProcess.make(command, args, { stdout: "ignore", stderr: "inherit" }),
   );
   if (code !== 0) return yield* new RuntimeError({ message: `tar ${args[0]} exited with ${code}` });
 });
@@ -62,7 +72,7 @@ const ensureRelease = Effect.fn(function* (version: Version, releasesDir: string
   yield* fs.makeDirectory(releasesDir, { recursive: true });
   // Beside the final directory, so the rename below stays on one file system.
   const work = yield* fs.makeTempDirectoryScoped({ directory: releasesDir, prefix: ".download-" });
-  const archive = path.join(work, "release.tar.gz");
+  const archive = path.join(work, "archive");
   const digest = yield* HttpClient.HttpClient.pipe(
     Effect.map(HttpClient.filterStatusOk),
     Effect.flatMap((http) => http.get(url)),
@@ -97,7 +107,7 @@ const ensureRelease = Effect.fn(function* (version: Version, releasesDir: string
   }
   const extracted = path.join(work, "release");
   yield* fs.makeDirectory(extracted);
-  yield* tar(["-xzf", archive, "-C", extracted, "--strip-components=1"]);
+  yield* tar(["-xf", archive, "-C", extracted, "--strip-components=1"]);
   yield* fs.rename(extracted, directory).pipe(
     // Another process finished the same download first.
     Effect.catchTag("PlatformError", (error) =>

@@ -21,7 +21,7 @@ export const HOME = ".alchemy/t3code-probe";
 
 /**
  * Deploys {@link Probe} with a secret it reads and doesn't list, and with
- * another `PROBE_HOME` or `PROBE_NAME` if given.
+ * another `PROBE_HOME`, `PROBE_NAME` or `PROBE_VERSION` if given.
  */
 export const configured = (config: Readonly<Record<string, string>> = {}) =>
   Effect.provide(
@@ -59,11 +59,14 @@ export default class Probe extends T3Code.App<Probe>()(
       brand: {
         name: yield* Config.String("PROBE_NAME").pipe(Config.withDefault("Probe")),
         icon: example("icon.png"),
+        theme: example("theme.json"),
       },
       ui: example("src/ui.tsx"),
       main: import.meta.url,
       home: yield* Config.String("PROBE_HOME").pipe(Config.withDefault(HOME)),
-      version: RELEASE,
+      version: yield* Config.Literals(["0.1.16", RELEASE], "PROBE_VERSION").pipe(
+        Config.withDefault(RELEASE),
+      ),
       // Only for the container.
       url: "https://probe.example.com",
       env: { PROBE_SECRET: "for the program", PROBE_BOTH: "for the program" },

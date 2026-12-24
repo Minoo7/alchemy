@@ -240,7 +240,7 @@ export const patches: ReadonlyArray<Patch> = [
       ),
       before(
         "components/settings/SettingsScopeSentence.tsx",
-        `import { useOptionalSettingsScope } from "./SettingsScopeContext";`,
+        `import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";`,
         `import { alchemy } from "../../alchemy/runtime";\n`,
       ),
       after(
