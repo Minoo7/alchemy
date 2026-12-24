@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
@@ -30,24 +31,58 @@ test.provider(
       yield* stack.destroy();
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const ui = path.join(yield* fs.makeTempDirectoryScoped({ prefix: "t3code-ui-" }), "ui.tsx");
-      const deploy = Effect.fn(function* (text: string) {
-        yield* fs.writeFileString(ui, `export default ${JSON.stringify(text)};\n`);
-        const { context, hash } = yield* stack.deploy(
-          T3Code.App("Edited", { brand: { name: "Edited", icon }, ui, version: RELEASE }),
-        );
-        return { context: context!, hash };
-      });
+      // Inside the package, where the program finds its dependencies.
+      yield* fs.makeDirectory(".alchemy", { recursive: true });
+      const source = path.resolve(
+        yield* fs.makeTempDirectoryScoped({ directory: ".alchemy", prefix: "t3code-edited-" }),
+      );
+      const ui = path.join(source, "ui.tsx");
+      const main = path.join(source, "program.ts");
+      const write = (file: string, text: string) =>
+        fs.writeFileString(file, `export default ${JSON.stringify(text)};\n`);
+      const app = T3Code.App(
+        "Edited",
+        { brand: { name: "Edited", icon }, ui, main, version: RELEASE },
+        Effect.succeed({ fetch: Effect.succeed(HttpServerResponse.text("ok")) }),
+      );
+      const deploy = Effect.map(stack.deploy(app), ({ context, hash }) => ({
+        context: context!,
+        hash,
+      }));
       const uiIn = (context: string) => fs.readFileString(path.join(context, "ui", "index.js"));
+      const programIn = Effect.fn(function* (context: string) {
+        const directory = path.join(context, "program");
+        const files = yield* fs.readDirectory(directory);
+        return (yield* Effect.forEach(files, (file) =>
+          fs.readFileString(path.join(directory, file)),
+        )).join("\n");
+      });
 
-      const first = yield* deploy("Before the edit");
-      expect(yield* uiIn(first.context)).toContain("Before the edit");
-      const second = yield* deploy("After the edit");
+      yield* write(ui, "The first UI");
+      yield* write(main, "The first program");
+      const first = yield* deploy;
+      expect(yield* uiIn(first.context)).toContain("The first UI");
+      expect(yield* programIn(first.context)).toContain("The first program");
+      expect((yield* stack.plan(app)).resources.Edited.action).toBe("noop");
+
+      yield* write(main, "The second program");
+      const second = yield* deploy;
       expect(second.hash).not.toBe(first.hash);
-      expect(yield* uiIn(second.context)).toContain("After the edit");
+      expect(yield* programIn(second.context)).toContain("The second program");
       expect(yield* fs.exists(first.context)).toBe(false);
+
+      yield* write(ui, "The second UI");
+      const third = yield* deploy;
+      expect(third.hash).not.toBe(second.hash);
+      expect(yield* uiIn(third.context)).toContain("The second UI");
+
+      // As on another machine, which has the state and not the files.
+      yield* fs.remove(third.context, { recursive: true });
+      expect((yield* deploy).hash).toBe(third.hash);
+      expect(yield* fs.exists(third.context)).toBe(true);
+
       yield* stack.destroy();
-      expect(yield* fs.exists(second.context)).toBe(false);
+      expect(yield* fs.exists(third.context)).toBe(false);
     }).pipe(Effect.scoped),
   { timeout: 120_000, tags: ["local", "provider:t3code"] },
 );

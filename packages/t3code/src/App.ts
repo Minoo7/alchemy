@@ -1,4 +1,5 @@
-import { isResolved } from "alchemy/Diff";
+import * as Artifacts from "alchemy/Artifacts";
+import { isResolved, stripEffects } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
 import { Platform, type Main, type PlatformProps } from "alchemy/Platform";
 import * as Provider from "alchemy/Provider";
@@ -296,30 +297,43 @@ export const LiveAppProvider = () =>
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
 
+      // One build per deploy: a plan with a consumer of the app compares it
+      // twice at once, and both would write the same bundles.
       const build = Effect.fn(function* (fqn: string, props: AppProps) {
-        const root = yield* appRoot(fqn);
-        const files = yield* buildFiles(root, yield* resolveProduct(props));
-        files.set("Dockerfile", dockerfile(props, files));
-        files.set(".dockerignore", "");
-        const hash = (yield* sha256Object(
-          [...files].map(([file, content]) => [file, Buffer.from(content).toString("base64")]),
-        )).slice(0, 16);
-        return { root, files, hash, directory: path.join(root, hash) };
+        const product = yield* resolveProduct(props);
+        const inputs = yield* sha256Object([product, props.image ?? null]);
+        return yield* Effect.gen(function* () {
+          const root = yield* appRoot(fqn);
+          const files = yield* buildFiles(root, product);
+          files.set("Dockerfile", dockerfile(props, files));
+          files.set(".dockerignore", "");
+          const hash = (yield* sha256Object(
+            [...files].map(([file, content]) => [file, Buffer.from(content).toString("base64")]),
+          )).slice(0, 16);
+          const directory = path.join(root, hash);
+          return { product, root, files, hash, directory };
+        }).pipe(Artifacts.cached(`app-${inputs}`));
       });
+      const contextOf = (directory: string) =>
+        Effect.sync(() => path.relative(process.cwd(), directory));
 
       return App.Provider.of({
         list: () => Effect.succeed([]),
         diff: Effect.fn(function* ({ fqn, news, output }) {
-          if (!isResolved(news)) return undefined;
-          const { hash, directory } = yield* build(fqn, news as AppProps);
+          // The program is an Effect in `exports`, which `isResolved` never accepts.
+          const declared = stripEffects(news);
+          if (!isResolved(declared)) return undefined;
+          const { hash, directory } = yield* build(fqn, declared as AppProps);
           // Another machine's deploy leaves no context on this one.
-          return hash === output?.hash && (yield* fs.exists(directory))
+          return hash === output?.hash &&
+            output.context === (yield* contextOf(directory)) &&
+            (yield* fs.exists(directory))
             ? undefined
             : ({ action: "update" } as const);
         }),
         read: ({ output }) => Effect.succeed(output),
         reconcile: Effect.fn(function* ({ fqn, news }) {
-          const { root, files, hash, directory } = yield* build(fqn, news);
+          const { product, root, files, hash, directory } = yield* build(fqn, news);
           if (!(yield* fs.exists(directory))) {
             // Renamed into place, so an interrupted deploy leaves no half a context behind.
             const next = `${directory}.next`;
@@ -333,10 +347,10 @@ export const LiveAppProvider = () =>
               yield* fs.remove(path.join(root, entry), { recursive: true });
             }
           }
-          const context = path.relative(process.cwd(), directory);
+          const context = yield* contextOf(directory);
           return {
             url: news.url,
-            version: (yield* resolveProduct(news)).app.version,
+            version: product.app.version,
             context,
             dockerfile: path.join(context, "Dockerfile"),
             port: PORT,
