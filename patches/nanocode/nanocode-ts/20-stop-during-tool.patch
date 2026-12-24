@@ -1,0 +1,141 @@
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 4388a92..0bb9d97 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -233,6 +233,12 @@ const thinkingLevels: readonly Contracts.Thinking[] = [
+   'max',
+ ]
+ 
++class TurnCancelled extends Error {
++  constructor() {
++    super('turn cancelled')
++  }
++}
++
+ const tooLarge = "request exceeds the session's storage limit"
+ 
+ const unfinishedStatuses = new Set(['queued', 'running', 'waiting'])
+@@ -2181,7 +2187,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           const active = driving.get(childKey(ref, id))
+           if (active && active.requestId === requestId) {
+             active.cancelled.add(requestId)
+-            active.abort.abort(new Error('turn cancelled'))
++            active.abort.abort(new TurnCancelled())
+           }
+           Lease.alive(
+             await (
+@@ -2444,7 +2450,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     for (const id of sideband.cancelled) {
+       ref.cancelled.add(id)
+       if (ref.current === undefined || ref.current === id)
+-        ref.abort.abort(new Error('turn cancelled'))
++        ref.abort.abort(new TurnCancelled())
+     }
+     if (sideband.pending_steers.length > 0) {
+       const seen = new Set(ref.pendingSteers.map((steer) => steer.id))
+@@ -2816,6 +2822,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     try {
+       for (;;) {
+         driveEntry.lastProgressAt = Date.now()
++        // A Stop aborts the running call, not the session: the loop still has to settle the turn.
++        if (!driveEntry.evicting && ref.abort.signal.reason instanceof TurnCancelled) {
++          ref.abort = new AbortController()
++          driveEntry.abort = ref.abort
++        }
+         if (driveEntry.evicting || ref.abort.signal.aborted) {
+           if (ref.abort.signal.reason instanceof RemoteSql.StaleLeaseError)
+             throw ref.abort.signal.reason
+@@ -5311,6 +5322,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         resumeOptions.maxDurationMs !== undefined
+           ? { maxDurationMs: resumeOptions.maxDurationMs, yielded: false }
+           : undefined
++      const stopKnown = session.ref.cancelled.size > 0
++      let stopped = false
+       let failed = false
+       let aborted = false
+       let triggerAbortWait: (() => void) | undefined
+@@ -5377,6 +5390,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+               return
+             }
+             failed = true
++            stopped = !stopKnown && session.ref.abort.signal.reason instanceof TurnCancelled
+             await evict(key)
+           })
+         if (signal) {
+@@ -5397,7 +5411,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         await evict(key, session)
+         return 'busy'
+       }
+-      if (slice?.yielded) {
++      // A Stop that broke this drive is stored, so the next one only settles the turn.
++      if (slice?.yielded || stopped) {
+         await stub.armRecoveryAlarm({ delay_ms: 250, handoff: true }).catch(() => undefined)
+         await evict(key, session)
+         return 'done'
+diff --git a/test/cloudflare-mcp-warm.test.ts b/test/cloudflare-mcp-warm.test.ts
+index 9dd8217..25a3a01 100644
+--- a/test/cloudflare-mcp-warm.test.ts
++++ b/test/cloudflare-mcp-warm.test.ts
+@@ -268,3 +268,62 @@ describe('Cloudflare warm turn reports', () => {
+     }
+   })
+ })
++
++describe('Cloudflare Stop during a tool call', () => {
++  it('settles the turn as cancelled when the stored Stop aborts the reopened session', async () => {
++    runtimeRegistry.reset()
++    const { app, env } = harness({ maxCrashRecoveries: 3, recoveryDelayMs: 40 })
++    const session = 'stop-tool'
++    const sessions = env.SESSIONS as {
++      get(id: unknown): {
++        alarm(): Promise<void>
++        cancelTurn(request: { request_id: string; scope: string }): Promise<{ running?: boolean }>
++      }
++      idFromName(name: string): unknown
++    }
++    const stub = sessions.get(sessions.idFromName(JSON.stringify([account, session])))
++    let drives = 0
++    // The first drive dies inside its tool call after the Stop is stored.
++    runtimeRegistry.faults.onDriveStep = async () => {
++      drives++
++      throw new Error('tool call aborted')
++    }
++    const post = (path: string, body: unknown, ctx = createExecutionContext(false)) =>
++      app
++        .fetch(
++          new Request('https://test.local/sessions/' + session + path, {
++            body: JSON.stringify(body),
++            headers: { 'content-type': 'application/json' },
++            method: 'POST',
++          }),
++          env as unknown as AppTypes.Env,
++          ctx as unknown as ExecutionContext,
++        )
++        .then(async (response) => {
++          await ctx.flush()
++          return response
++        })
++    try {
++      assert.equal((await post('/turns', { prompt: 'work', request_id: 'req-1' })).status, 202)
++      assert.equal(drives, 1)
++      assert.equal(
++        (await stub.cancelTurn({ request_id: 'req-1', scope: 'owner' })).running,
++        true,
++      )
++      const statuses: string[] = []
++      for (let attempt = 0; attempt < 4; attempt++) {
++        await stub.alarm()
++        const response = await app.fetch(
++          new Request('https://test.local/sessions/' + session + '/turns/req-1'),
++          env as unknown as AppTypes.Env,
++        )
++        const report = (await response.json()) as { error?: { code: string }; status: string }
++        statuses.push(report.error?.code ?? report.status)
++      }
++      assert.deepEqual(statuses, ['cancelled', 'cancelled', 'cancelled', 'cancelled'])
++      assert.equal(drives, 1, 'a stopped turn never runs again')
++    } finally {
++      runtimeRegistry.faults.onDriveStep = undefined
++    }
++  })
++})

@@ -1,0 +1,106 @@
+diff --git a/src/cloudflare/internal/RunnerEntry.ts b/src/cloudflare/internal/RunnerEntry.ts
+index a90364bd3be8d1e99b03d448b95edb210366bf68..1b3babe551cac52bbce2ea49a9e9f42c84151c25 100644
+--- a/src/cloudflare/internal/RunnerEntry.ts
++++ b/src/cloudflare/internal/RunnerEntry.ts
+@@ -84,7 +84,10 @@ export function composeEntry<E extends App.Env>(
+           withLocationHint(this.env, locationHint),
+           params(this.env, call, locationHint),
+           {},
+-          { maxDurationMs: resolved.recoverSliceMs ?? 20_000 },
++          {
++            maxDurationMs: resolved.recoverSliceMs ?? 20_000,
++            signal: AbortSignal.timeout(resolved.recoverHardCapMs ?? 840_000),
++          },
+         )
+       } catch (error) {
+         if (error instanceof IsolateMemory.CapacityError) {
+diff --git a/test/cloudflare-objects.test.ts b/test/cloudflare-objects.test.ts
+index e6a2934bcc58b68fcff044631ea66d748516b7ed..b841647e3063351fffd403e6f5bae10048568536 100644
+--- a/test/cloudflare-objects.test.ts
++++ b/test/cloudflare-objects.test.ts
+@@ -243,7 +243,7 @@ describe('Cloudflare session objects in their own script', () => {
+ 
+   before(async () => {
+     dir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-'))
+-    running = await launch(dir, await configure(dir))
++    running = await launch(dir, await configure(dir, { TEST_RECOVER_CAP: '1200' }))
+   })
+ 
+   after(async () => {
+@@ -342,6 +342,33 @@ describe('Cloudflare session objects in their own script', () => {
+     }
+   })
+ 
++  test('A split runner hands a stalled model call to the next alarm', async () => {
++    const session = 'split-deadline'
++    const response = await fetch(running.base + '/sessions/' + session + '/turns', {
++      method: 'POST',
++      headers: { ...authHeaders, 'x-nanocode-drive': 'alarm' },
++      body: JSON.stringify({
++        model: 'claude-haiku-5-5',
++        provider: 'claude',
++        request_id: 'deadline',
++        prompt: 'short reply',
++      }),
++    })
++    Assert.equal(response.status, 202, await response.text())
++    let calls = 0
++    for (const end = Date.now() + 12000; Date.now() < end && calls < 2; ) {
++      await new Promise((resolve) => setTimeout(resolve, 200))
++      const read = await fetch(running.base + '/test/requests?session=' + session, {
++        headers: authHeaders,
++      })
++      calls = ((await read.json()) as { requests: unknown[] }).requests.length
++    }
++    Assert.equal(calls, 2, running.log())
++    await new Promise((resolve) => setTimeout(resolve, 500))
++    const result = await report(running.base, session, 'deadline')
++    Assert.equal(result.body.status, 'completed', JSON.stringify(result.body))
++  })
++
+   test('A turn killed with the Worker resumes on the object alarm through the binding', async () => {
+     const killDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-kill-'))
+     const requests = async (base: string) =>
+diff --git a/test/cloudflare-objects.worker.ts b/test/cloudflare-objects.worker.ts
+index e89d96622533752d6f9e5991bf4fc97c8d7dc080..f448b11a30eb55c9b76457556c5846f8e3f76017 100644
+--- a/test/cloudflare-objects.worker.ts
++++ b/test/cloudflare-objects.worker.ts
+@@ -4,6 +4,7 @@ type Env = { RUNNER: Objects.Runner }
+ 
+ export const { AgentSession } = Objects.create<Env>({
+   hands: 'attached',
++  recoveryDelayMs: 1_000,
+   runner: (env) => env.RUNNER,
+ })
+ 
+diff --git a/test/cloudflare-worker-runner.worker.ts b/test/cloudflare-worker-runner.worker.ts
+index c3491e7b6fc8314d6fdc7c3eb448bf85fe00fdcc..441f455f413e890b92461da6e54aa35a6a2275b2 100644
+--- a/test/cloudflare-worker-runner.worker.ts
++++ b/test/cloudflare-worker-runner.worker.ts
+@@ -1,3 +1,4 @@
++import { env as workerEnv } from 'cloudflare:workers'
+ import fullWasm from 'nanocode-ts/nanocode_wasm.wasm'
+ import * as Remote from '../src/Remote.ts'
+ import * as App from '../src/cloudflare/internal/AppEntry.ts'
+@@ -224,7 +225,10 @@ async function fakeModel(
+   })
+   recordedRequests.set(sessionName, list)
+ 
+-  const delay = Number(env.MODEL_DELAY_FIXED_MS ?? '0')
++  const delay =
++    sessionName === 'split-deadline' && list.length === 1
++      ? 6000
++      : Number(env.MODEL_DELAY_FIXED_MS ?? '0')
+   if (delay > 0) await sleep(delay)
+ 
+   const last = messages[messages.length - 1]
+@@ -576,6 +580,9 @@ export class ChildrenSession extends children.AgentSession {
+ }
+ 
+ export const nanocode = App.create<Env>({
++  ...(Number(workerEnv.TEST_RECOVER_CAP) > 0
++    ? { recoverHardCapMs: Number(workerEnv.TEST_RECOVER_CAP) }
++    : {}),
+   authenticate: (request, env) =>
+     Remote.bearerToken(request) === env.ACCESS_TOKEN ? 'acct' : null,
+   egress: (env) =>

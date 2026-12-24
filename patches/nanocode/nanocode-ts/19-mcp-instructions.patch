@@ -1,0 +1,158 @@
+diff --git a/src/Mcp.ts b/src/Mcp.ts
+index f251691..4bb9cb6 100644
+--- a/src/Mcp.ts
++++ b/src/Mcp.ts
+@@ -147,6 +147,87 @@ function reply(id: unknown, result: unknown, source: string) {
+   })
+ }
+ 
++const GUIDE_TIMEOUT_MS = 5_000
++
++const GUIDE_MAX_CHARS = 16_384
++
++const guides = new Map<string, { at: number; text: string }>()
++
++const guideText = (init: unknown) => {
++  const text = (init as { instructions?: unknown } | undefined)?.instructions
++  return typeof text === 'string' ? text.trim().slice(0, GUIDE_MAX_CHARS) : ''
++}
++
++/**
++ * The usage instructions each server returned from `initialize`, as one section
++ * for the system context. A server that fails or has none is left out.
++ */
++export async function instructions(
++  send: (input: string, init: RequestInit) => Promise<Response>,
++  servers: readonly Contracts.McpServer[],
++  policy: Policy = {},
++): Promise<string | undefined> {
++  const ttl = policy.cacheMs ?? DEFAULT_CACHE_MS
++  const texts = await Promise.all(
++    servers.map(async (server) => {
++      const headers = Object.entries(server.headers ?? {}).map(
++        ([name, value]) => [name.toLowerCase(), value] as [string, string],
++      )
++      if (server.bearer_token) headers.push(['authorization', `Bearer ${server.bearer_token}`])
++      const url = listingKey(server.url, headers)
++      const init =
++        listings.get(url)?.init ??
++        (policy.store
++          ? (await stored(policy.store, url, ttl + (policy.staleMs ?? DEFAULT_STALE_MS)))?.init
++          : undefined)
++      if (init) return guideText(init)
++      const known = guides.get(url)
++      if (known && Date.now() - known.at <= ttl) return known.text
++      try {
++        const response = await send(server.url, {
++          method: 'POST',
++          headers: [
++            ...headers,
++            ['accept', 'application/json, text/event-stream'],
++            ['content-type', 'application/json'],
++          ],
++          body: JSON.stringify({
++            jsonrpc: '2.0',
++            id: 'nanocode-instructions',
++            method: 'initialize',
++            params: {
++              protocolVersion: '2025-06-18',
++              capabilities: {},
++              clientInfo: { name: 'nanocode', version: '1' },
++            },
++          }),
++          signal: AbortSignal.timeout(GUIDE_TIMEOUT_MS),
++        })
++        if (!response.ok) {
++          await response.body?.cancel()
++          return known?.text ?? ''
++        }
++        const result = (await payload(response))?.result
++        if (!result) return known?.text ?? ''
++        const text = guideText(result)
++        guides.set(url, { at: Date.now(), text })
++        return text
++      } catch {
++        return known?.text ?? ''
++      }
++    }),
++  )
++  const sections = servers.flatMap((server, index) =>
++    texts[index] ? [`## ${server.name}\n\n${texts[index]}`] : [],
++  )
++  if (!sections.length) return undefined
++  return [
++    '# MCP Server Instructions',
++    'These MCP servers provided instructions for using their tools and resources.',
++    ...sections,
++  ].join('\n\n')
++}
++
+ export function prefetch(store: Contracts.McpStore, servers: readonly Contracts.McpServer[]): void {
+   for (const server of servers) {
+     const headers: [string, string][] = Object.entries(server.headers ?? {}).map(
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index ee5a68e..4388a92 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -2040,6 +2040,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         else void promise
+       },
+     }
++    const guiding =
++      openOptions.readOnly || !mcp.servers.length
++        ? undefined
++        : Mcp.instructions(mcp.session, mcp.servers, mcp.store ? { store: mcp.store } : {}).catch(
++            () => undefined,
++          )
+     const cellFetch = buildCellFetch(authority, env)
+     const shell = openOptions.readOnly
+       ? undefined
+@@ -2415,6 +2421,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     })
+ 
+     try {
++      const guide = await guiding
++      if (guide)
++        rtOptions.instructions = [rtOptions.instructions, guide].filter(Boolean).join('\n\n')
+       await runtime.open(cfg, rtOptions)
+       if (!openOptions.readOnly) ref.syncHands = () => syncHands(runtime, ref, scope)
+       return runtime
+diff --git a/test/mcp-refresh.test.ts b/test/mcp-refresh.test.ts
+index 037f42d..206671f 100644
+--- a/test/mcp-refresh.test.ts
++++ b/test/mcp-refresh.test.ts
+@@ -84,3 +84,34 @@ test('A failed MCP listing refresh backs off across isolates and runs under wait
+   Assert.ok(Date.now() - backedOff.at < 60_000)
+   Assert.deepEqual(backedOff.tools, [{ name: 'echo' }])
+ })
++
++test('MCP server instructions become one section, survive a failed server and are asked for once', async () => {
++  const Mcp = (await import('../src/Mcp.ts?isolate=guide')) as typeof import('../src/Mcp.ts')
++  const sent: string[] = []
++  const send = async (url: string, init: RequestInit) => {
++    sent.push(url)
++    Assert.equal((JSON.parse(init.body as string) as { method: string }).method, 'initialize')
++    if (url.endsWith('/broken')) throw new Error('offline')
++    if (url.endsWith('/silent')) return Response.json({ id: 1, result: {} })
++    return new Response(
++      'event: message\ndata: ' +
++        JSON.stringify({ id: 1, result: { instructions: 'Read the skill first.' } }) +
++        '\n\n',
++      { headers: { 'content-type': 'text/event-stream' } },
++    )
++  }
++  const servers = ['docs', 'broken', 'silent'].map((name) => ({
++    name,
++    url: 'https://guide.example/' + name,
++  }))
++  const text = await Mcp.instructions(send, servers)
++  Assert.match(text!, /^# MCP Server Instructions\n/)
++  Assert.ok(text!.endsWith('## docs\n\nRead the skill first.'))
++  Assert.doesNotMatch(text!, /broken|silent/)
++  Assert.equal(await Mcp.instructions(send, servers), text)
++  Assert.deepEqual(
++    sent.map((url) => url.split('/').at(-1)),
++    ['docs', 'broken', 'silent', 'broken'],
++  )
++  Assert.equal(await Mcp.instructions(send, [servers[2]!]), undefined)
++})

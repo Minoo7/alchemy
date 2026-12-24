@@ -40,7 +40,7 @@ type PythonSandbox<E> = SandboxExec<E> & {
 
 /**
  * Serve the R2 workspace's python and python3 commands on a private Worker.
- * Acquire a fresh sandbox with the given session prefix mounted at /workspace.
+ * Mount the session at /workspace. PDF rendering requires a fresh offline sandbox.
  * Register cleanup with Effect.acquireRelease. The scope closes on failure too.
  * Bind only to a trusted sandbox Worker. Code in the sandbox controls its own
  * arguments and environment and must not inherit application credentials.
@@ -75,13 +75,13 @@ export const PythonCommand = <E, R, CommandError>(
     const { session, args, cwd, stdin, env, timeoutMs } = input.value;
     const box = yield* open(session, input.value.network);
     // Daytona v2 exec has no stdin option. Keep the script out of argv and R2.
-    if (stdin !== undefined) yield* box.files.write("/tmp/nanocode-stdin", stdin);
-    const { exitCode, stdout, stderr } = yield* box.exec(
-      stdin !== undefined
-        ? ["sh", "-c", 'exec python3 "$@" </tmp/nanocode-stdin', "python3", ...args]
-        : ["python3", ...args],
-      { cwd, env, timeout: timeoutMs },
-    );
+    const argv: [string, ...string[]] = ["python3", ...args];
+    if (stdin !== undefined) {
+      const file = "/tmp/nanocode-stdin-" + crypto.randomUUID();
+      yield* box.files.write(file, stdin);
+      argv.unshift("sh", "-c", 'exec 0<"$0" && /bin/rm -- "$0" && exec "$@"', file);
+    }
+    const { exitCode, stdout, stderr } = yield* box.exec(argv, { cwd, env, timeout: timeoutMs });
     return yield* Response.json({ exitCode, stdout, stderr });
   }).pipe(
     Effect.scoped,

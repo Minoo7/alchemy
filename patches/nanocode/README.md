@@ -40,6 +40,11 @@ then rebase the remaining patches and run their regression tests.
 | 13 | Cloudflare warm session tests and the simulator's memory reading |
 | 14 | Crash recovery progress and byte-bounded reads of completed reports |
 | 15 | Read the saved turn report if a cached runner holds another request’s I/O |
+| 16 | Persist a Stop until recovery consumes it |
+| 17 | Hand an admitted turn to the session alarm at once |
+| 18 | Bound a recovery slice so it yields before Cloudflare’s 15-minute limit |
+| 19 | Give the model each MCP server’s `initialize` instructions after the workspace’s own |
+| 20 | Settle a Stop that lands during a tool call instead of retrying it into a crash loop |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns
@@ -72,6 +77,8 @@ database to include the four gate storage tests. CI supplies PostgreSQL 17.
 
 - [Rust 07](nanocodex/07-code-output.patch) tracks [Nanocode #1603](https://github.com/nanocodexyz/nanocode/pull/1603). The reader reconstructs nested text from the structured result. An older reader still sees the structured value but cannot reconstruct the text. Keep reader support when rolling back a writer.
 - [TypeScript 14](nanocode-ts/14-recovery-and-reports.patch) tracks [Nanocode TS #343](https://github.com/nanocodexyz/nanocode-ts/pull/343). Model output alone cannot reset the crash counter. Report reads follow the existing byte budget.
+- [TypeScript 17](nanocode-ts/17-alarm-admission.patch) lets a trusted caller set `x-nanocode-drive: alarm` on a JSON turn. After durable admission, the session alarm runs the first step. This avoids interrupting a nested tool when the initial background request reaches its 24-second cap. The default path is unchanged.
+- [TypeScript 18](nanocode-ts/18-runner-deadline.patch) passes the recovery deadline into the split Worker. The default 14 minutes leaves one minute of the Cloudflare alarm budget for cancellation, eviction and handoff. A tool interrupted mid-call can still return an unknown outcome.
 
 At each repin, drop the hunks covered by upstream. Run the
 [synthetic replay](replay/README.md), the SDK crash-loop simulator and
