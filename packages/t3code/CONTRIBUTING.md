@@ -57,6 +57,13 @@ It names each edit whose anchor is gone or ambiguous there. It says nothing abou
        apps/web/src/hooks/useDefaultTheme.ts apps/server/src/environmentTheme.ts
      ```
 
+   - The page's address in the desktop app and how T3 Code signs a request, which `src/internal/Gateway.ts` and `upstream/overlay/src/alchemy/program.ts` rely on. In 0.1.17 the desktop app sends no `Origin`, so look at a real one:
+
+     ```sh
+     git diff v0.1.17 v0.1.18 -- apps/server/src/httpCors.ts apps/desktop/src/electron \
+       packages/client-runtime/src/state/environmentHttpAuth.ts packages/shared/src/devProxy.ts
+     ```
+
    - The icons, because a product's replaces them by name:
 
      ```sh

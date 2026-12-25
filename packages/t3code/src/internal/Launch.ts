@@ -54,6 +54,7 @@ import {
   type Ready,
 } from "./AppDirectory.ts";
 import { connect, type McpServer } from "./Connection.ts";
+import { serveFrontend } from "./Frontend.ts";
 import { serveGateway } from "./Gateway.ts";
 import { prepare, RuntimeError } from "./Runtime.ts";
 import { publishTheme } from "./Theme.ts";
@@ -477,7 +478,14 @@ const serve = Effect.fn(function* (app: string, releases: string) {
     // An agent gets its tools when its session starts, so the first one waits for them.
     yield* Deferred.await(synced).pipe(Effect.timeoutOption("10 seconds"));
     yield* publicPort.release;
-    yield* serveGateway({ host, port, t3Port, programPort: programPort.port, token });
+    yield* serveGateway({
+      name: brand?.name,
+      host,
+      port,
+      t3Port,
+      programPort: programPort.port,
+      token,
+    });
   } else {
     yield* syncTools(false);
   }
@@ -498,8 +506,24 @@ const serve = Effect.fn(function* (app: string, releases: string) {
   const { pairUrl } = JSON.parse(pairing) as { readonly pairUrl: string };
   yield* Console.log(`Projects, chats and sign-ins are in ${home}`);
   yield* Console.log(`Sign in within an hour: ${pairUrl}`);
-  yield* Console.log(`${READY}${JSON.stringify({ url, version } satisfies Ready)}`);
+  // Only for development, where the client is on the machine of whoever changes it.
   const attached = yield* Config.Boolean(LIFELINE_ENV).pipe(Config.withDefault(false));
+  if (attached && brand) {
+    const directory = path.join(runtime, "client");
+    const frontend = yield* stablePort(home, "frontend", host);
+    yield* frontend.release;
+    const { fingerprint } = yield* serveFrontend({
+      host,
+      port: frontend.port,
+      directory,
+      keyFile: path.join(state, "frontend-key.pem"),
+    });
+    yield* frontend.keep;
+    yield* Console.log(
+      `For View > Use Custom Frontend in T3 Code's desktop app: ${urlOf(host, frontend.port)} (fingerprint ${fingerprint}) or ${directory}`,
+    );
+  }
+  yield* Console.log(`${READY}${JSON.stringify({ url, version } satisfies Ready)}`);
   const detached = (yield* Stdio.Stdio).stdin.pipe(
     Stream.decodeText,
     Stream.splitLines,

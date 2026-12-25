@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as ChildProcess from "effect/process/ChildProcess";
 import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
@@ -28,6 +29,7 @@ import {
   RELEASES_ENV,
   RELOAD,
   UI_DIR,
+  UI_PATH,
   type Ready,
 } from "./AppDirectory.ts";
 import { programBundle, uiBundle, type BundleOptions } from "./Bundles.ts";
@@ -135,7 +137,7 @@ export const LocalAppProvider = () =>
           const watch = Effect.fnUntraced(function* (
             directory: string,
             bundle: BundleOptions,
-            onChange: Effect.Effect<unknown>,
+            onChange: Effect.Effect<unknown, PlatformError>,
           ) {
             const first = yield* Deferred.make<void>();
             yield* Bundle.watch(...outputTo(root, directory, bundle)).pipe(
@@ -163,7 +165,17 @@ export const LocalAppProvider = () =>
             yield* watch(
               UI_DIR,
               yield* uiBundle(product.ui),
-              Effect.logInfo("Rebuilt the UI. Reload the page to see it."),
+              Effect.gen(function* () {
+                const client = path.join(app, "runtime", "client");
+                yield* fs.copy(path.join(app, UI_DIR), path.join(client, UI_PATH), {
+                  overwrite: true,
+                });
+                // T3 Code's desktop app reloads a custom frontend when this file is written.
+                const index = path.join(client, "index.html");
+                yield* fs.writeFile(`${index}.next`, yield* fs.readFile(index));
+                yield* fs.rename(`${index}.next`, index);
+                yield* Effect.logInfo("Rebuilt the UI. Reload the page to see it.");
+              }),
             );
           }
           if (product.main) {

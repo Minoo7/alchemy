@@ -147,6 +147,21 @@ export interface Host {
   readonly navigate: (href: string) => Promise<HostResult>;
   readonly reconnect: (environmentId: string | undefined) => Promise<HostResult>;
   readonly openPanel: (ref: ThreadRef, id: string) => Promise<HostResult>;
+  /** The product's server that the page is connected to, once there is one. */
+  readonly program: () => Promise<HostResult<Program>>;
+}
+
+/** What reaches the product's server program from a page that another server gave. */
+export interface Program {
+  readonly origin: string;
+  /** Good for one request, because T3 Code may sign each. */
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+/** Where the product's server says its name, so a page can tell it from another T3 Code. */
+export const IDENTITY_PATH = "/_x/app";
+export interface Identity {
+  readonly name: string;
 }
 
 /** T3's own controls, so a product matches the release it runs on. */
@@ -208,6 +223,8 @@ export type ComponentName = keyof Components;
 export interface Bridge {
   readonly protocol: typeof PROTOCOL;
   readonly app: AppConfig;
+  /** Whether the page came from the app itself, and not from T3 Code's desktop app. */
+  readonly ownOrigin: boolean;
   /** T3's copy of React. A second copy would break hooks. */
   readonly react: typeof import("react");
   readonly jsxRuntime: typeof import("react/jsx-runtime");

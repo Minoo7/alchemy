@@ -267,6 +267,56 @@ describe.sequential("T3Code.App with a program", { tags: ["local", "provider:t3c
   );
 
   test(
+    "T3 Code's desktop app reaches the program with credentials of its own, and no other site does",
+    Effect.gen(function* () {
+      const identity = yield* send(HttpClientRequest.get("/_x/app"));
+      expect(yield* identity.json).toEqual({ name: "Probe" });
+
+      const token = yield* t3("auth", "session", "issue", "--token-only", "--ttl", "5m");
+      // What the desktop app sends, which has neither an `Origin` nor `Sec-Fetch-Site`.
+      const real = yield* send(HttpClientRequest.bearerToken(seen, token));
+      expect(real.status).toBe(200);
+      expect(real.headers["access-control-allow-origin"]).toBe("*");
+
+      // By the origin that T3 Code's own server expects of it.
+      const from = (origin: string, headers: Record<string, string>) =>
+        send(
+          seen.pipe(
+            HttpClientRequest.setHeaders({ origin, "sec-fetch-site": "cross-site", ...headers }),
+          ),
+        );
+      const authorization = `Bearer ${token}`;
+      const desktop = yield* from("t3code://app", { authorization });
+      expect(desktop.status).toBe(200);
+      expect(desktop.headers["access-control-allow-origin"]).toBe("t3code://app");
+      // A browser adds this one by itself, so it must not count.
+      expect((yield* from("t3code://app", { cookie: `t3_session=${token}` })).status).toBe(401);
+      const other = yield* from("https://example.com", { authorization });
+      expect(other.status).toBe(401);
+      expect(other.headers["access-control-allow-origin"]).toBeUndefined();
+
+      const preflight = (origin?: string) =>
+        send(
+          HttpClientRequest.options(seen.url).pipe(
+            HttpClientRequest.setHeaders({
+              ...(origin && { origin }),
+              "access-control-request-method": "PATCH",
+              "access-control-request-headers": "authorization,content-type",
+            }),
+          ),
+        );
+      for (const origin of [undefined, "t3code://app"]) {
+        const allowed = yield* preflight(origin);
+        expect(allowed.status).toBe(204);
+        expect(allowed.headers["access-control-allow-origin"]).toBe(origin ?? "*");
+        expect(allowed.headers["access-control-allow-headers"]).toBe("authorization,content-type");
+      }
+      expect((yield* preflight("https://example.com")).status).toBe(401);
+    }),
+    { timeout: 60_000 },
+  );
+
+  test(
     "the program sees who asks and none of their credentials",
     Effect.gen(function* () {
       const token = yield* t3(

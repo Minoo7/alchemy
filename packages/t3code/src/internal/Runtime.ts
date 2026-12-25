@@ -8,6 +8,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
@@ -124,6 +125,22 @@ const linkDirectory = (target: string, link: string) =>
     catch: (cause) => new RuntimeError({ message: `Could not link ${link}: ${String(cause)}` }),
   });
 
+/**
+ * Puts the product's UI in the client. T3 Code's desktop app serves a custom
+ * frontend only from inside its folder, so it is a copy. An image is assembled
+ * before the UI is there and can't change once it runs, so it gets a link.
+ */
+const placeUi = Effect.fn(function* (app: string, client: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const [from, to] = [path.join(app, UI_DIR), path.join(client, UI_PATH)];
+  if (Option.isSome(yield* Effect.option(fs.readLink(to)))) return;
+  yield* fs.makeDirectory(path.dirname(to), { recursive: true });
+  if (!(yield* fs.exists(from))) return yield* linkDirectory(from, to);
+  yield* fs.remove(to, { recursive: true, force: true });
+  yield* fs.copy(from, to);
+});
+
 /** What `client.json` says about the patched client beside it. */
 interface ClientRecord {
   readonly version: string;
@@ -184,7 +201,10 @@ export const prepare = Effect.fn(function* (app: string, releasesDir: string) {
   const launcher = yield* fs.readFile(path.join(app, LAUNCHER));
   const key = sha256(JSON.stringify([release, brand, ui, sha256(icon), record, sha256(launcher)]));
   const current = yield* fs.readFileString(stamp).pipe(Effect.orElseSucceed(() => ""));
-  if (current === key) return runtime;
+  if (current === key) {
+    if (ui) yield* placeUi(app, path.join(runtime, "client"));
+    return runtime;
+  }
 
   yield* fs.remove(runtime, { recursive: true, force: true });
   yield* fs.makeDirectory(runtime, { recursive: true });
@@ -213,12 +233,7 @@ export const prepare = Effect.fn(function* (app: string, releasesDir: string) {
     officialTexts: client.officialTexts,
   });
   yield* fs.remove(patched, { recursive: true });
-  if (ui) {
-    // A link, so a rebuilt UI is served without assembling the client again.
-    const [directory, target] = [path.join(runtime, "client", UI_PATH), path.join(app, UI_DIR)];
-    yield* fs.makeDirectory(path.dirname(directory), { recursive: true });
-    yield* linkDirectory(target, directory);
-  }
+  if (ui) yield* placeUi(app, path.join(runtime, "client"));
   yield* fs.writeFileString(stamp, key);
   return runtime;
 });

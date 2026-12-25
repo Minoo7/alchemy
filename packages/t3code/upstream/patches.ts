@@ -144,7 +144,7 @@ export const patches: ReadonlyArray<Patch> = [
       {
         file: "branding.ts",
         find: `return window.desktopBridge?.getAppBranding() ?? null;`,
-        replace: `return window.desktopBridge?.getAppBranding() ?? alchemy.branding;`,
+        replace: `return alchemy.branding ?? window.desktopBridge?.getAppBranding() ?? null;`,
       },
     ],
   },

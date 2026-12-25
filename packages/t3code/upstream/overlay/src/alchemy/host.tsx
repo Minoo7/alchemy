@@ -48,6 +48,7 @@ import { buildThreadRouteParams, resolveThreadRouteTarget } from "../threadRoute
 import { useUiStateStore } from "../uiStateStore";
 import { forgetAlchemyPanels, openAlchemyPanel } from "./chat";
 import { components } from "./components";
+import { findProgram } from "./program";
 import type {
   Host,
   HostErrorReason,
@@ -345,6 +346,18 @@ function makeHost(router: AppRouter): Host {
         if (!known) return fail("not-found", "There is no such thread");
         openAlchemyPanel(ref, panel);
         return ok(undefined);
+      }),
+    program: () =>
+      attempt(async () => {
+        const name = alchemy.app!.name;
+        const program = await findProgram(name, () =>
+          Array.from(appAtomRegistry.get(sourceAtom).presentations)
+            .filter(([, { connection }]) => connection.phase === "connected")
+            .map(([environmentId]) => environmentId),
+        );
+        return program
+          ? ok(program)
+          : fail("not-found", `Connect to a ${name} server under Settings > Environments first`);
       }),
   };
 }

@@ -32,6 +32,8 @@ const purposes: Record<string, string> = {
   "alchemy/components.tsx": "T3 Code's own controls, handed to the product's UI.",
   "alchemy/host.tsx": "Projects, chats, connection and actions, handed to the product's UI.",
   "alchemy/icons.tsx": "The product's own icons, whose errors stay theirs.",
+  "alchemy/program.ts":
+    "Finds the product's server among the desktop app's connections, and T3 Code's credentials for it.",
   "alchemy/react.ts": "T3 Code's React, so the product's bundle doesn't bring a second one.",
   "alchemy/runtime.ts": "Loads the product's UI and answers T3 Code's questions about it.",
   "alchemy/slots.tsx": "Draws the product's components and contains their errors.",

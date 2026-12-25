@@ -305,6 +305,22 @@ declare module "*.css" {}
 
 Prefix your class names, because the stylesheet shares the page with T3 Code's.
 
+## Use it in T3 Code's desktop app
+
+T3 Code's desktop app can run your client in its own window, as a [custom frontend](https://github.com/pingdotgg/t3code/blob/v0.1.17/docs/user/custom-frontends.md). `alchemy dev` prints an address and a folder for it:
+
+```
+For View > Use Custom Frontend in T3 Code's desktop app: http://127.0.0.1:35047 (fingerprint 08d9 …) or /…/runtime/client
+```
+
+Choose **View > Use Custom Frontend…** in the desktop app and paste one of them. The window reloads when you edit your UI. The folder works on the same machine only.
+
+The desktop app starts with the T3 Code server that comes with it. To work with your app's, open **Settings > Environments**, choose **Add environment** and paste the sign-in link that `alchemy dev` printed.
+
+Your UI then reaches [your server program](/t3code/server-program) there too, through the `HttpClient` that Effects in your UI get. The browser's own `fetch` and a WebSocket don't, because the page has another address in the desktop app. An environment that is connected through T3 Connect doesn't have your program either.
+
+In a browser there is nothing to choose, because your app's address is the custom frontend.
+
 ## When your UI fails
 
 T3 Code keeps working. A component that throws shows an error in its own place, T3 Code's icon replaces a settings icon that throws, and a module that doesn't load leaves T3 Code without your additions, with a notice at the top of the sidebar and the error in the browser's console.

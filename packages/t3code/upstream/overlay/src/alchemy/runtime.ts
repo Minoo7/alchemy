@@ -103,6 +103,7 @@ export async function loadAlchemyHost(): Promise<void> {
     (globalThis as Record<string, unknown>)[BRIDGE_GLOBAL] = {
       protocol: PROTOCOL,
       app,
+      ownOrigin: window.desktopBridge === undefined,
       react: React,
       jsxRuntime,
       reactDom: ReactDOM,

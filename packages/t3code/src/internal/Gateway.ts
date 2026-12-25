@@ -2,7 +2,7 @@
  * The HTTP server in front of T3 Code when a product has a server program.
  *
  * `/_x/api/*` goes to the program once T3 has confirmed the browser's session,
- * and everything else goes to T3 unchanged. It runs on Node: Bun's `node:http`
+ * `/_x/app` says the product's name, and everything else goes to T3 unchanged. It runs on Node: Bun's `node:http`
  * drops writes on an upgraded socket, which breaks T3's WebSocket.
  */
 
@@ -11,8 +11,11 @@ import * as net from "node:net";
 import type { Duplex } from "node:stream";
 import * as Effect from "effect/Effect";
 import { API_PATH, GATEWAY_TOKEN_HEADER, SESSION_HEADER } from "./AppDirectory.ts";
+import { IDENTITY_PATH, type Identity } from "./Protocol.ts";
 
 export interface GatewayOptions {
+  /** The product's name, if it has one of its own. */
+  readonly name: string | undefined;
   readonly host: string;
   readonly port: number;
   readonly t3Port: number;
@@ -24,6 +27,8 @@ export interface GatewayOptions {
 type Headers = Array<[name: string, value: string]>;
 
 const LOOPBACK = "127.0.0.1";
+/** The page's address in T3 Code's desktop app, and in a development build of it. */
+const DESKTOP_ORIGINS = ["t3code://app", "t3code-dev://app"];
 /** How long a request waits for the program to start, or to restart after a rebuild. */
 const PROGRAM_WAIT_MS = 10_000;
 
@@ -76,6 +81,42 @@ const forProgram = (request: http.IncomingMessage, session: string, token: strin
   return [...headers, [GATEWAY_TOKEN_HEADER, token], [SESSION_HEADER, session]];
 };
 
+const isDesktop = ({ headers }: http.IncomingMessage) =>
+  headers.origin !== undefined && DESKTOP_ORIGINS.includes(headers.origin);
+
+/**
+ * The desktop app sends no `Origin` as of T3 Code 0.1.17, where a browser names every other site
+ * that asks. So one without it may read the answer, and a site can't pretend to be the app.
+ */
+const mayRead = (request: http.IncomingMessage) =>
+  request.headers.origin === undefined || isDesktop(request);
+
+/** Nothing that this lets a page read depends on a cookie. */
+const cors = (request: http.IncomingMessage): Headers =>
+  mayRead(request)
+    ? [
+        ["Access-Control-Allow-Origin", request.headers.origin ?? "*"],
+        ["Access-Control-Expose-Headers", "*"],
+        ["Vary", "Origin"],
+      ]
+    : [];
+
+const isPreflight = (request: http.IncomingMessage) =>
+  request.method === "OPTIONS" &&
+  mayRead(request) &&
+  request.headers["access-control-request-method"] !== undefined;
+
+const allowRequest = (request: http.IncomingMessage, response: http.ServerResponse) => {
+  const headers: Headers = [
+    ...cors(request),
+    ["Access-Control-Allow-Methods", String(request.headers["access-control-request-method"])],
+    ["Access-Control-Allow-Headers", request.headers["access-control-request-headers"] ?? ""],
+    ["Access-Control-Max-Age", "600"],
+  ];
+  response.writeHead(204, headers.flat());
+  response.end();
+};
+
 const isApi = (url: string) =>
   url === API_PATH || url.startsWith(`${API_PATH}/`) || url.startsWith(`${API_PATH}?`);
 
@@ -107,14 +148,21 @@ const readSession = (request: http.IncomingMessage, t3Port: number) =>
   new Promise<string | null | undefined>((resolve) => {
     // T3 leaves requests without an `Origin` to the cookie's SameSite rule.
     const site = request.headers["sec-fetch-site"];
-    if (site !== undefined && site !== "same-origin" && site !== "none") return resolve(null);
+    const foreign = site !== undefined && site !== "same-origin" && site !== "none";
+    // Another site has to bring credentials of its own, and be the desktop app. A cookie never counts.
+    if (foreign && !(isDesktop(request) && request.headers.authorization)) return resolve(null);
     const headers = Object.fromEntries(
-      ["authorization", "cookie", "host", "origin", "sec-fetch-site", "x-forwarded-host"].flatMap(
-        (name) => {
-          const value = request.headers[name];
-          return value === undefined ? [] : [[name, value]];
-        },
-      ),
+      [
+        "authorization",
+        "dpop",
+        "host",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        ...(foreign ? [] : ["cookie", "origin", "sec-fetch-site"]),
+      ].flatMap((name) => {
+        const value = request.headers[name];
+        return value === undefined ? [] : [[name, value]];
+      }),
     );
     http
       .get({ host: LOOPBACK, port: t3Port, path: "/api/auth/session", headers }, (response) => {
@@ -177,11 +225,16 @@ const route = async (
   };
 };
 
-const refuse = (response: http.ServerResponse, { status, message }: Refusal) => {
+const refuse = (
+  response: http.ServerResponse,
+  { status, message }: Refusal,
+  extra: Headers = [],
+) => {
   if (response.headersSent) return void response.destroy();
   response.writeHead(status, {
     "Content-Type": "application/json",
     ...(status === 401 ? {} : { "Retry-After": "1" }),
+    ...Object.fromEntries(extra),
   });
   response.end(JSON.stringify({ error: message }));
 };
@@ -189,9 +242,19 @@ const refuse = (response: http.ServerResponse, { status, message }: Refusal) => 
 const onRequest =
   (options: GatewayOptions, agent: http.Agent) =>
   async (request: http.IncomingMessage, response: http.ServerResponse) => {
+    const url = request.url ?? "/";
+    if (url === IDENTITY_PATH && options.name !== undefined) {
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      });
+      return void response.end(JSON.stringify({ name: options.name } satisfies Identity));
+    }
+    const allowed = isApi(url) ? cors(request) : [];
+    if (isApi(url) && isPreflight(request)) return allowRequest(request, response);
     const target = await route(request, options);
     if (response.destroyed) return;
-    if ("status" in target) return refuse(response, target);
+    if ("status" in target) return refuse(response, target, allowed);
     // Without this, Node sends a chunked body of a GET or DELETE unframed, and
     // its bytes become the next request on the connection.
     const chunked = request.headers["transfer-encoding"] !== undefined;
@@ -210,14 +273,20 @@ const onRequest =
       },
       (answer) => {
         const headers = pairs(answer.rawHeaders).filter(
-          ([name]) => !HOP_BY_HOP.has(name.toLowerCase()),
+          ([name]) =>
+            !HOP_BY_HOP.has(name.toLowerCase()) &&
+            // The program doesn't know the desktop app, so its own answer would be another one.
+            !(allowed.length > 0 && /^access-control-/i.test(name)),
         );
+        headers.push(...allowed);
         response.writeHead(answer.statusCode ?? 502, answer.statusMessage, headers.flat());
         answer.on("error", () => response.destroy());
         answer.pipe(response);
       },
     );
-    upstream.on("error", () => refuse(response, { status: 502, message: "Lost the connection" }));
+    upstream.on("error", () =>
+      refuse(response, { status: 502, message: "Lost the connection" }, allowed),
+    );
     response.on("close", () => upstream.destroy());
     request.pipe(upstream);
   };

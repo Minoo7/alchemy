@@ -73,7 +73,12 @@ export type {
 const bridge = (): Bridge =>
   (globalThis as unknown as Record<typeof BRIDGE_GLOBAL, Bridge>)[BRIDGE_GLOBAL];
 
-/** Where the product's server program answers, on the page's own origin. */
+/**
+ * Where the product's server program answers. The `HttpClient` that components
+ * and actions get reaches it in T3 Code's desktop app too, over the connection
+ * to your app's server there. The browser's own `fetch` and a WebSocket only
+ * find it in a browser that opened your app's address.
+ */
 export const apiUrl = API_PATH;
 
 /** The address of a {@link page}, for `navigate`. */
@@ -143,6 +148,29 @@ const ask = <A>(run: (host: Host) => Promise<HostResult<A>>): Effect.Effect<A, T
         : Effect.fail(new T3Error({ reason: result.reason, message: result.message })),
     ),
   );
+
+/** Sends what is for the program to the server that T3 Code's desktop app is connected to. */
+const fetchFromDesktop = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input, location.href);
+  const own = url.protocol === location.protocol && url.host === location.host;
+  if (!own || !`${url.pathname}/`.startsWith(`${API_PATH}/`)) return fetch(input, init);
+  const { origin, headers } = await Effect.runPromise(ask((host) => host.program()));
+  const request = new Request(origin + url.pathname + url.search, init);
+  for (const [name, value] of Object.entries(headers)) request.headers.set(name, value);
+  return fetch(request);
+};
+
+const HttpClientLive = Layer.unwrap(
+  Effect.sync(() =>
+    bridge().ownOrigin
+      ? FetchHttpClient.layer
+      : FetchHttpClient.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FetchHttpClient.Fetch, fetchFromDesktop as typeof globalThis.fetch),
+          ),
+        ),
+  ),
+);
 
 const ClientLive = Layer.succeed(Client, {
   version: Effect.map(connectedHost, (host) => host.t3Version),
@@ -456,7 +484,7 @@ export const make: {
   return {
     protocol: PROTOCOL,
     start: async () => {
-      const services = Layer.merge(ClientLive, FetchHttpClient.layer);
+      const services = Layer.merge(ClientLive, HttpClientLive);
       runtime = ManagedRuntime.make(services);
       const product = ManagedRuntime.make(
         (options.layer ?? (Layer.empty as Layer.Layer<R>)).pipe(Layer.provideMerge(services)),
