@@ -21,6 +21,10 @@ Patch 08 makes the WebAssembly `Read` bound images with the code the native
 build uses. Upstream caps only the pixel size there, not the file size. The limits
 match Claude Code 2.1.341 as measured: a longest side of 2000 pixels and about 500 KB,
 keeping the source format when it already fits and JPEG otherwise.
+Patch 09 keeps Claude images as references to the session's blob store, as Nanocode
+does outside its gate log, and loads only the images a request sends. Without it a
+conversation held about 4 MB for each image and outgrew the isolate near 30.
+It also backports upstream's 2 MiB image cache for WebAssembly.
 PDF pages are unchanged. Images that need over 40 MiB to decode are refused.
 The workspace keeps the originals for downloads and detail crops.
 Longer histories can still grow beyond the tested workload.
@@ -47,6 +51,7 @@ then rebase the remaining patches and run their regression tests.
 | 21 | Expose Nanocode’s `message_threads`, so Claude requests carry only new messages. Off by default |
 | 22 | Move a long drive to a fresh runner between model calls from 9 minutes on, and resume at once instead of after 30 s |
 | 23 | Let a host describe its own shell, and check files outside the workspace in the sandbox |
+| 24 | Save every model reply, and hand a drive over when its memory passes the runtime budget |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns

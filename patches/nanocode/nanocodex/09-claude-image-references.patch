@@ -1,0 +1,99 @@
+diff --git a/crates/backends/claude/src/agent/assemble.rs b/crates/backends/claude/src/agent/assemble.rs
+index 98c07a9d80472099e3f3723c692a2f327784e50b..e3984afd6e67df9cc1648350c44477eeedef8698 100644
+--- a/crates/backends/claude/src/agent/assemble.rs
++++ b/crates/backends/claude/src/agent/assemble.rs
+@@ -694,6 +694,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
+             .as_deref()
+             .and_then(ClaudeExecutionPolicy::facts)
+             .is_some_and(crate::durability::ClaudeFacts::facts_only)
++            // A Wasm host keeps blobs in the session's own durable storage, and lacks
++            // the memory to hold every image of a long turn.
++            && !cfg!(target_family = "wasm")
+             && !crate::sim::mutated(crate::sim::Mutation::ImagesKeptAsBlobs)
+         {
+             true => builder.images.inlined(),
+diff --git a/crates/backends/claude/src/agent/request.rs b/crates/backends/claude/src/agent/request.rs
+index 7c415e64bc7d5b2a606977630514617391379bde..95391b4efb442f27e67a2db9ff6c83d479df7093 100644
+--- a/crates/backends/claude/src/agent/request.rs
++++ b/crates/backends/claude/src/agent/request.rs
+@@ -467,7 +467,13 @@ pub(super) fn request_response<'a>(
+             }
+         }
+ 
+-        let inlined = match imaged {
++        let thread = state.message_thread.as_ref().filter(|_| {
++            context.threaded
++                && !client.uses_subscription()
++                && !crate::openai_responses::is_openai_model(&request.model)
++        });
++        // A thread plans from the stored references, then loads only the images it sends.
++        let mut inlined = match imaged && thread.is_none() {
+             true => images::inline_images(&state.images, &sent).await?,
+             false => None,
+         };
+@@ -509,12 +515,6 @@ pub(super) fn request_response<'a>(
+         let request = Arc::new(request);
+         let sent = Arc::new(sent);
+         state.recycle_wire(&sent);
+-        let outgoing = inlined.as_deref().unwrap_or(&sent);
+-        let thread = state.message_thread.as_ref().filter(|_| {
+-            context.threaded
+-                && !client.uses_subscription()
+-                && !crate::openai_responses::is_openai_model(&request.model)
+-        });
+         let max_attempts = if context.disable_tools { 3 } else { 11 };
+         let mut attempt = 0;
+         let mut waited = Duration::ZERO;
+@@ -546,8 +546,25 @@ pub(super) fn request_response<'a>(
+             let turn = match thread {
+                 Some(thread) => {
+                     let turn = thread
+-                        .read(|thread| thread.plan(&request, outgoing, nanocode_platform::now()))
++                        .read(|thread| thread.plan(&request, &sent, nanocode_platform::now()))
+                         .map_err(provider_error)?;
++                    if imaged {
++                        let failure = |error| ResponseFailure {
++                            error,
++                            recovery: None,
++                        };
++                        let new = turn.new_messages(&sent);
++                        inlined = images::inline_images(&state.images, new)
++                            .await
++                            .map_err(failure)?
++                            .map(|new| [&sent[..sent.len() - new.len()], &new].concat());
++                        if turn.mode() != ThreadMode::Continue
++                            && let Some(inlined) = &inlined
++                        {
++                            wire = render.body_fresh(&request, inlined).map_err(failure)?;
++                        }
++                    }
++                    let outgoing = inlined.as_deref().unwrap_or(&sent);
+                     // A continuation writes its new messages whole, so the ones only indexed
+                     // are read for it; a creation plans the conversation from its records.
+                     let loaded = match turn.mode() {
+@@ -833,7 +850,7 @@ pub(super) fn request_response<'a>(
+                         turn.as_ref().map(ThreadTurn::mode),
+                         hedge,
+                         request.speed,
+-                        &intact_tool_results(outgoing),
++                        &intact_tool_results(inlined.as_deref().unwrap_or(&sent)),
+                     );
+                     let response_duration_ns = elapsed_ns();
+                     return Ok(ResponseOutcome {
+diff --git a/crates/core/image/src/lib.rs b/crates/core/image/src/lib.rs
+index 8e2feadc8e1e242988101fcc1edc5fcc0a441d9f..9e5242a6e9d586595a73ca18bb590bd9fe86dcd7 100644
+--- a/crates/core/image/src/lib.rs
++++ b/crates/core/image/src/lib.rs
+@@ -53,7 +53,11 @@ const MAX_PROMPT_IMAGE_DECODE_BYTES: u64 = 40 * 1024 * 1024;
+ #[cfg(not(target_family = "wasm"))]
+ const MAX_PROMPT_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+ const MAX_IMAGE_CACHE_ENTRIES: usize = 32;
+-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
++const MAX_IMAGE_CACHE_BYTES: usize = if cfg!(target_family = "wasm") {
++    2 * 1024 * 1024
++} else {
++    64 * 1024 * 1024
++};
+ 
+ const HIGH_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits {
+     max_dimension: 2048,

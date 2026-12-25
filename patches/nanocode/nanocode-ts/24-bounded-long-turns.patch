@@ -1,0 +1,52 @@
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index ef853c82e462b65b6c3fc83f8c7bda3abb246162..6dc859857ab62144c79ed4ad546df7a140b51075 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -39,6 +39,7 @@ import {
+   recoveryDelayMs,
+   remoteMaxFrameBytes,
+   remoteTimeoutMs,
++  handoffGrowthBytes,
+   runtimeMemoryBudgetBytes,
+   snapshotBytes,
+   snapshotGates,
+@@ -2380,6 +2381,9 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       live: (events) => ref.live(events),
+       log_retained_turns: app.retainedTurns,
+       memory_budget: memoryBudget,
++      // Save every model reply. Otherwise a turn that only reads files is saved when it ends,
++      // and a runner that dies or hands over starts it again.
++      log_at_risk: 1,
+       published: (events, bytes) => ref.published(events, bytes),
+       reads: runnerReads,
+       resume: true,
+@@ -5346,8 +5350,15 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+       }
+       if (resumeOptions.handoffAfterMs !== undefined) {
+         const due = Date.now() + resumeOptions.handoffAfterMs
++        const { runtime } = session
++        const opened = runtimeTotalBytes(runtime)
+         session.ref.handoff = () => {
+-          if (Date.now() >= due) onAbort()
++          const bytes = runtimeTotalBytes(runtime)
++          // WebAssembly memory never shrinks, and a restored session loads its history lazily.
++          const grown =
++            bytes - opened > handoffGrowthBytes &&
++            (bytes > runtimeMemoryBudgetBytes || IsolateMemory.totalBytes() > isolateSoftBudget)
++          if (grown || Date.now() >= due) onAbort()
+         }
+       }
+       const signal = resumeOptions.signal
+diff --git a/src/cloudflare/internal/SessionOptions.ts b/src/cloudflare/internal/SessionOptions.ts
+index 8075fd26479ea26821dacd317109d2cca98d16e7..2c3dcbe54f6e2c2e2219a575a95eb0f68297642c 100644
+--- a/src/cloudflare/internal/SessionOptions.ts
++++ b/src/cloudflare/internal/SessionOptions.ts
+@@ -110,6 +110,8 @@ export const waitUntilSliceMs = 20_000
+ 
+ export const waitUntilHardCapMs = 24_000
+ export const runtimeMemoryBudgetBytes = 48 * 1024 * 1024
++/** Memory a drive must have added before handing over frees enough to be worth it. */
++export const handoffGrowthBytes = 16 * 1024 * 1024
+ export const isolateMemoryBudgetBytes = 80 * 1024 * 1024
+ export const isolateReadCeilingBytes = 104 * 1024 * 1024
+ export const maxConcurrentActiveRuntimes = 12
