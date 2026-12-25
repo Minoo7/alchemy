@@ -1,0 +1,73 @@
+diff --git a/src/Contracts.ts b/src/Contracts.ts
+index acb652a4ea312e83ca9707b241832ed69b9413bb..03c7f2b759bc53e9ad02f6dda4118311892c6f20 100644
+--- a/src/Contracts.ts
++++ b/src/Contracts.ts
+@@ -181,6 +181,7 @@ export type AgentConfiguration = {
+   late_finish_check_ms?: number
+   lean_cells?: boolean
+   low_effort_rounds?: boolean
++  message_threads?: boolean
+   persist_finish?: boolean
+   omit_media_on_empty_cut?: boolean
+   result_effort?: Effort
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index 9e6570a1654e00894f01d32aeb6928516237afc1..e003252b2ba965b31e52124e88dbbfa55126d3fa 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -137,6 +137,7 @@ export type SessionDescriptor = SessionAuthority & {
+   lean_tool_arguments?: boolean
+   lenient_patches?: boolean
+   low_effort_rounds?: boolean
++  message_threads?: boolean
+   max_output_tokens?: number
+   min_wait_ms?: number
+   model?: string
+diff --git a/src/cloudflare/internal/SessionOptions.ts b/src/cloudflare/internal/SessionOptions.ts
+index 438d3e45b724b8815805d29cc1d00581adbb218c..c822d2dc85c6bb2309265f13351af4b1d7f277ca 100644
+--- a/src/cloudflare/internal/SessionOptions.ts
++++ b/src/cloudflare/internal/SessionOptions.ts
+@@ -84,6 +84,7 @@ export const finishLevers = [
+   'headless',
+   'lean_cells',
+   'low_effort_rounds',
++  'message_threads',
+   'omit_media_on_empty_cut',
+   'persist_finish',
+   'skip_finish_check',
+diff --git a/src/wasm.rs b/src/wasm.rs
+index 53ad6218a0bb02f76ae338c354cfbf63ffa03c14..f4693efa96b990e29e28e3e273145a544dc4bdee 100644
+--- a/src/wasm.rs
++++ b/src/wasm.rs
+@@ -199,6 +199,7 @@ struct FinishLevers {
+     lean_cells: bool,
+     late_finish_check: Option<Duration>,
+     low_effort_rounds: bool,
++    message_threads: bool,
+     persist_finish: bool,
+     omit_media_on_empty_cut: bool,
+     result_effort: Option<nanocode::claude::Effort>,
+@@ -400,6 +401,8 @@ struct Configuration {
+     #[serde(default)]
+     low_effort_rounds: bool,
+     #[serde(default)]
++    message_threads: bool,
++    #[serde(default)]
+     persist_finish: bool,
+     #[serde(default)]
+     omit_media_on_empty_cut: bool,
+@@ -1194,6 +1197,7 @@ fn claude_harness(
+         .headless(levers.headless)
+         .lean_cells(levers.lean_cells)
+         .low_effort_rounds(levers.low_effort_rounds)
++        .message_threads(levers.message_threads)
+         .persist_finish(levers.persist_finish)
+         .omit_media_on_empty_cut(levers.omit_media_on_empty_cut)
+         .skip_finish_check(levers.skip_finish_check)
+@@ -1835,6 +1839,7 @@ async fn open(mut config: Configuration) -> Result<Session, Opening> {
+                     .late_finish_check_ms
+                     .map(|ms| Duration::from_millis(ms.get())),
+                 low_effort_rounds: config.low_effort_rounds,
++                message_threads: config.message_threads,
+                 persist_finish: config.persist_finish,
+                 omit_media_on_empty_cut: config.omit_media_on_empty_cut,
+                 result_effort: config.result_effort,

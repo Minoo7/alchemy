@@ -15,12 +15,22 @@ function png(size: number) {
     const payload = Buffer.concat([Buffer.from(name), data]);
     return Buffer.concat([word(data.length), payload, word(crc32(payload))]);
   }
+  // Noise does not compress, so a large image has to become a JPEG.
+  const rows = Buffer.alloc((3 * size + 1) * size);
+  for (let at = 0, seed = 1; at < rows.length; at++)
+    if (at % (3 * size + 1)) rows[at] = (seed = (seed * 48271) % 2147483647) & 31;
   return Buffer.concat([
     Buffer.from("89504e470d0a1a0a", "hex"),
     chunk("IHDR", Buffer.concat([word(size), word(size), Buffer.from([8, 2, 0, 0, 0])])),
-    chunk("IDAT", deflateSync(Buffer.alloc((3 * size + 1) * size), { level: 0 })),
+    chunk("IDAT", deflateSync(rows, { level: 0 })),
     chunk("IEND", Buffer.alloc(0)),
   ]);
+}
+
+function jpegSize(data: Buffer) {
+  for (let at = 2; ; at += 2 + data.readUInt16BE(at + 2))
+    if ([0xc0, 0xc1, 0xc2].includes(data[at + 1]))
+      return [data.readUInt16BE(at + 7), data.readUInt16BE(at + 5)];
 }
 
 function answer(step: number) {
@@ -69,13 +79,13 @@ function answer(step: number) {
   );
 }
 
-test("Claude Read bounds images and PDF pages while preserving small inputs", async () => {
+test("Claude Read bounds images as Claude Code does and keeps small inputs", async () => {
   const module = await WebAssembly.compile(
     readFileSync(new URL("../dist/nanocode_wasm_front.wasm", import.meta.url)),
   );
   const sql = open(":memory:");
   const runtime = await AgentRuntime.instantiate(module, sql, { published() {} });
-  const large = png(180),
+  const large = png(2100),
     small = png(8);
   let step = 0;
   let images: { media_type: string; data: string }[] = [];
@@ -99,17 +109,7 @@ test("Claude Read bounds images and PDF pages while preserving small inputs", as
           read: async () => null,
           readBytes: async (path) => (path.endsWith("0.png") ? large : small),
           readPdf: async () => {
-            const first = Buffer.from(images[0].data, "base64");
-            const comment = Buffer.alloc(40_002);
-            comment.writeUInt16BE(0xfffe);
-            comment.writeUInt16BE(40_000, 2);
-            const largePage = Buffer.concat([
-              first.subarray(0, 2),
-              comment,
-              comment,
-              first.subarray(2),
-            ]);
-            return { pageCount: 2, images: [largePage.toString("base64"), images[0].data] };
+            return { pageCount: 2, images: [images[0].data, images[0].data] };
           },
           write: async () => assert.fail(),
           remove: async () => assert.fail(),
@@ -131,12 +131,13 @@ test("Claude Read bounds images and PDF pages while preserving small inputs", as
     assert.equal((await runtime.turn("s", "turn"))?.report.status, "completed");
     assert.equal(images.length, 4);
     assert.equal(images[0].media_type, "image/jpeg");
-    assert.ok(images[0].data.length <= 80 * 1024);
+    assert.ok(images[0].data.length <= (500_000 * 4) / 3 + 4);
+    assert.deepEqual(jpegSize(Buffer.from(images[0].data, "base64")), [1932, 1932]);
     assert.equal(images[1].data, small.toString("base64"));
     assert.equal(images[2].media_type, "image/jpeg");
-    assert.ok(images[2].data.length <= 80 * 1024);
+    assert.equal(images[2].data, images[0].data);
     assert.equal(images[3].data, images[0].data);
-    assert.deepEqual(large, png(180));
+    assert.deepEqual(large, png(2100));
   } finally {
     await runtime.dispose();
     sql.close();

@@ -1,0 +1,293 @@
+diff --git a/crates/backends/claude/src/host_tools.rs b/crates/backends/claude/src/host_tools.rs
+index 30447b4059495a66aaea1af4cd4e52c5b027ae45..8766487719503c47d4ad3a6691134ce709b5ac75 100644
+--- a/crates/backends/claude/src/host_tools.rs
++++ b/crates/backends/claude/src/host_tools.rs
+@@ -281,23 +281,21 @@ impl HostFileTool {
+             .read_bytes(path)
+             .await?
+             .ok_or_else(|| self.missing())?;
+-        let format = nanocode_image::guess_format(&bytes).ok_or_else(|| {
+-            format!(
+-                "invalid image: {}",
+-                nanocode_image::DecodeError::UnknownFormat
+-            )
+-        })?;
+-        let (media_type, encoded) = match crate::tools::image::media_type(format)? {
+-            Some(media_type) => (media_type, STANDARD.encode(&bytes)),
+-            #[cfg(nanocode_gates_only)]
+-            None => return Err("unsupported image format; use PNG, JPEG, GIF or WebP".into()),
+-            #[cfg(not(nanocode_gates_only))]
+-            None => (
+-                "image/png",
+-                STANDARD.encode(nanocode_image::encode_png(&crate::tools::image::decode(
+-                    &bytes, format,
+-                )?)),
+-            ),
++        #[cfg(not(nanocode_gates_only))]
++        let (media_type, encoded) = crate::tools::image::normalize(&bytes)?;
++        #[cfg(not(nanocode_gates_only))]
++        let encoded = STANDARD.encode(encoded);
++        #[cfg(nanocode_gates_only)]
++        let (media_type, encoded) = {
++            let format = nanocode_image::guess_format(&bytes).ok_or_else(|| {
++                format!(
++                    "invalid image: {}",
++                    nanocode_image::DecodeError::UnknownFormat
++                )
++            })?;
++            let media_type = crate::tools::image::media_type(format)?
++                .ok_or("unsupported image format; use PNG, JPEG, GIF or WebP")?;
++            (media_type, STANDARD.encode(&bytes))
+         };
+         Ok(
+             crate::claude_output::media(vec![ToolOutputContent::InputImage {
+diff --git a/crates/backends/claude/tools/src/tools/image.rs b/crates/backends/claude/tools/src/tools/image.rs
+index 8acceecd123cb4b8b8c171e10f8678c6dad4e5f1..73ac95b51d7fe348396cb04efbe44af9eb063c81 100644
+--- a/crates/backends/claude/tools/src/tools/image.rs
++++ b/crates/backends/claude/tools/src/tools/image.rs
+@@ -1,4 +1,13 @@
+-const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
++const MAX_SOURCE: usize = 16 * 1024 * 1024;
++const MAX_EDGE: u32 = 2000;
++const TARGET_BYTES: usize = 500_000;
++const PATCH: u32 = 28;
++const MAX_PATCHES: u32 = 4784;
++const MAX_DECODE_BYTES: u64 = if cfg!(target_family = "wasm") {
++    40 * 1024 * 1024
++} else {
++    256 * 1024 * 1024
++};
+ const MAX_DIMENSION: u32 = 32768;
+ 
+ pub fn media_type(format: nanocode_image::Format) -> Result<Option<&'static str>, String> {
+@@ -28,3 +37,125 @@ pub fn decode(
+         .map(|decoded| decoded.image)
+         .map_err(|e| format!("invalid or oversized image: {e}"))
+ }
++
++/// Bounds an image as Claude Code does before Claude reads it.
++#[cfg(not(nanocode_gates_only))]
++pub fn normalize(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), String> {
++    if bytes.len() > MAX_SOURCE {
++        return Err("image source exceeds 16 MiB limit".into());
++    }
++    let format = nanocode_image::guess_format(bytes).ok_or_else(|| {
++        format!(
++            "invalid image: {}",
++            nanocode_image::DecodeError::UnknownFormat
++        )
++    })?;
++    let source = media_type(format)?;
++    let image = decode(bytes, format)?;
++    let (width, height) = fit_within(image.width(), image.height());
++    let scaled = (width, height) != (image.width(), image.height());
++    let image = if scaled {
++        nanocode_image::lanczos3(&image, width, height)
++    } else {
++        image
++    };
++    let (mut media_type, mut encoded) = match source {
++        Some(media_type) if !scaled => (media_type, bytes.to_vec()),
++        _ => ("image/png", nanocode_image::encode_png(&image)),
++    };
++    if encoded.len() > TARGET_BYTES {
++        let rgb = image
++            .to_rgba8()
++            .as_chunks::<4>()
++            .0
++            .iter()
++            .flat_map(|p| {
++                let alpha = u16::from(p[3]);
++                [0, 1, 2]
++                    .map(|i| ((u16::from(p[i]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8)
++            })
++            .collect();
++        drop(image);
++        let flattened =
++            nanocode_image::Image::new(width, height, nanocode_image::Pixels::Rgb8(rgb))
++                .ok_or("image compression: inconsistent dimensions")?;
++        for quality in [90, 80, 60, 40, 20, 10] {
++            encoded = nanocode_image::encode(nanocode_image::Encoding {
++                exif: None,
++                format: nanocode_image::Format::Jpeg,
++                icc_profile: None,
++                image: &flattened,
++                quality,
++            })
++            .map_err(|e| format!("image compression: {e}"))?;
++            if encoded.len() <= TARGET_BYTES {
++                break;
++            }
++        }
++        media_type = "image/jpeg";
++    }
++    nanocode_image::remember(&encoded, width, height);
++    Ok((media_type, encoded))
++}
++
++/// Also keeps within the patches Claude reads, so no later step encodes the image again.
++#[cfg(not(nanocode_gates_only))]
++fn fit_within(width: u32, height: u32) -> (u32, u32) {
++    let scaled = |edge: u32| {
++        let side = |side: u32| {
++            (f64::from(side) * f64::from(edge) / f64::from(width.max(height)))
++                .round()
++                .max(1.0) as u32
++        };
++        (side(width), side(height))
++    };
++    let mut edge = width.max(height).min(MAX_EDGE);
++    loop {
++        let (width, height) = scaled(edge);
++        if width.div_ceil(PATCH) * height.div_ceil(PATCH) <= MAX_PATCHES {
++            return (width, height);
++        }
++        edge -= 1;
++    }
++}
++
++#[cfg(all(test, not(target_family = "wasm")))]
++mod tests {
++    use super::{MAX_EDGE, TARGET_BYTES, decode, normalize};
++
++    fn noise(width: u32, height: u32) -> Vec<u8> {
++        let mut state = 1_u32;
++        let pixels = (0..width * height)
++            .map(|_| {
++                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                (state >> 24) as u8
++            })
++            .collect();
++        nanocode_image::encode_png(
++            &nanocode_image::Image::new(width, height, nanocode_image::Pixels::Luma8(pixels))
++                .unwrap(),
++        )
++    }
++
++    #[test]
++    fn large_images_match_claude_code_limits() {
++        let (media_type, encoded) = normalize(&noise(2200, 1600)).unwrap();
++        let image = decode(&encoded, nanocode_image::Format::Jpeg).unwrap();
++        assert_eq!(media_type, "image/jpeg");
++        assert_eq!((image.width(), image.height()), (MAX_EDGE, 1455));
++        assert!(encoded.len() <= TARGET_BYTES);
++    }
++
++    #[test]
++    fn square_images_fit_the_patches_claude_reads() {
++        let (_, encoded) = normalize(&noise(2100, 2100)).unwrap();
++        let image = decode(&encoded, nanocode_image::Format::Jpeg).unwrap();
++        assert_eq!((image.width(), image.height()), (1932, 1932));
++    }
++
++    #[test]
++    fn small_images_pass_unchanged() {
++        let source = noise(300, 200);
++        assert_eq!(normalize(&source).unwrap(), ("image/png", source));
++    }
++}
+diff --git a/crates/backends/claude/tools/src/tools/media.rs b/crates/backends/claude/tools/src/tools/media.rs
+index fedea5047aacd371874f1d238c9514cfb6993df4..3b5e883e572257b9e09b2ca63c20d668f1fba96c 100644
+--- a/crates/backends/claude/tools/src/tools/media.rs
++++ b/crates/backends/claude/tools/src/tools/media.rs
+@@ -13,8 +13,6 @@ use std::{
+ 
+ const MAX_SOURCE: usize = 16 * 1024 * 1024;
+ const MAX_IMAGE: usize = 5 * 1024 * 1024;
+-const MAX_IMAGE_EDGE: u32 = 2576;
+-const TARGET_RAW_IMAGE: usize = MAX_IMAGE / 4 * 3;
+ const MAX_MEDIA: usize = 20 * 1024 * 1024;
+ const MAX_PDF_SOURCE: u64 = super::text_files::MAX_PDF_BYTES;
+ const MAX_TEXT: usize = 64 * 1024;
+@@ -96,89 +94,15 @@ fn read_bytes(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+ }
+ 
+ fn image_block(bytes: &[u8]) -> Result<ToolResultBlock, String> {
+-    if bytes.len() > MAX_SOURCE {
+-        return Err("image source exceeds 16 MiB limit".into());
+-    }
+-    let format = nanocode_image::guess_format(bytes).ok_or_else(|| {
+-        format!(
+-            "invalid image: {}",
+-            nanocode_image::DecodeError::UnknownFormat
+-        )
+-    })?;
+-    let source = super::image::media_type(format)?;
+-    let mut mime = source.unwrap_or("image/png");
+-    let decoded = super::image::decode(bytes, format)?;
+-
+-    let (width, height) = fit_within(decoded.width(), decoded.height());
+-    let scaled = (width, height) != (decoded.width(), decoded.height());
+-    let resized = if scaled {
+-        nanocode_image::lanczos3(&decoded, width, height)
+-    } else {
+-        decoded
+-    };
+-    let mut encoded = bytes.to_vec();
+-    if scaled || source.is_none() {
+-        encoded = nanocode_image::encode_png(&resized);
+-        mime = "image/png";
+-    }
+-    if encoded.len() > TARGET_RAW_IMAGE {
+-        let rgb: Vec<u8> = resized
+-            .to_rgba8()
+-            .as_chunks::<4>()
+-            .0
+-            .iter()
+-            .flat_map(|p| {
+-                let alpha = u16::from(p[3]);
+-                [0, 1, 2]
+-                    .map(|i| ((u16::from(p[i]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8)
+-            })
+-            .collect();
+-        let flattened = nanocode_image::Image::new(
+-            resized.width(),
+-            resized.height(),
+-            nanocode_image::Pixels::Rgb8(rgb),
+-        )
+-        .ok_or("image compression: inconsistent dimensions")?;
+-        for quality in [80, 60, 40, 20] {
+-            encoded = nanocode_image::encode(nanocode_image::Encoding {
+-                exif: None,
+-                format: nanocode_image::Format::Jpeg,
+-                icc_profile: None,
+-                image: &flattened,
+-                quality,
+-            })
+-            .map_err(|e| format!("image compression: {e}"))?;
+-            if encoded.len() <= TARGET_RAW_IMAGE {
+-                break;
+-            }
+-        }
+-        mime = "image/jpeg";
+-    }
+-    if encoded.len() > MAX_IMAGE {
+-        return Err("normalized image exceeds 5 MiB".into());
+-    }
+-    nanocode_image::remember(&encoded, resized.width(), resized.height());
++    let (media_type, encoded) = super::image::normalize(bytes)?;
+     Ok(ToolResultBlock::Image {
+         source: ImageSource::Base64 {
+-            media_type: mime.into(),
++            media_type: media_type.into(),
+             data: STANDARD.encode(&encoded),
+         },
+     })
+ }
+ 
+-fn fit_within(width: u32, height: u32) -> (u32, u32) {
+-    let (mut width, mut height) = (f64::from(width), f64::from(height));
+-    if width > f64::from(MAX_IMAGE_EDGE) {
+-        height = (height * f64::from(MAX_IMAGE_EDGE) / width).round();
+-        width = f64::from(MAX_IMAGE_EDGE);
+-    }
+-    if height > f64::from(MAX_IMAGE_EDGE) {
+-        width = (width * f64::from(MAX_IMAGE_EDGE) / height).round();
+-        height = f64::from(MAX_IMAGE_EDGE);
+-    }
+-    (width.max(1.0) as u32, height.max(1.0) as u32)
+-}
+-
+ fn read_pdf(
+     path: &Path,
+     prefix: &[u8],

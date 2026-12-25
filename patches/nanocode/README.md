@@ -17,12 +17,11 @@ full build, update the archive URL and digest before enabling reuse again.
 ## Ownership and removal
 
 The Rust patches add native PDF input, page reads and Code Mode replay.
-Patch 08 uses Nanocode’s JPEG encoder before Claude’s WebAssembly `Read`
-results enter Code Mode and saved history. It limits each base64 preview to
-80 KiB for PDF pages, PNGs and JPEGs. Claude often reads pages as separate
-PNG files after cropping them in Python. A higher single-image limit let
-those reads use twice the memory budget of the same pages in one PDF call.
-Forty previews now total at most 3.125 MiB. Smaller images pass through.
+Patch 08 makes the WebAssembly `Read` bound images with the code the native
+build uses. Upstream caps only the pixel size there, not the file size. The limits
+match Claude Code 2.1.341 as measured: a longest side of 2000 pixels and about 500 KB,
+keeping the source format when it already fits and JPEG otherwise.
+PDF pages are unchanged. Images that need over 40 MiB to decode are refused.
 The workspace keeps the originals for downloads and detail crops.
 Longer histories can still grow beyond the tested workload.
 
@@ -45,6 +44,7 @@ then rebase the remaining patches and run their regression tests.
 | 18 | Bound a recovery slice so it yields before Cloudflare’s 15-minute limit |
 | 19 | Give the model each MCP server’s `initialize` instructions after the workspace’s own |
 | 20 | Settle a Stop that lands during a tool call instead of retrying it into a crash loop |
+| 21 | Expose Nanocode’s `message_threads`, so Claude requests carry only new messages. Off by default |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns
