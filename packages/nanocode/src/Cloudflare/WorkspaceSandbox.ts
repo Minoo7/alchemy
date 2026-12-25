@@ -10,6 +10,7 @@ import {
   type RunnerResult,
   type ShellOptions,
 } from "./Workspace.ts";
+import { shrinkImage } from "./WorkspaceSync.ts";
 
 type Bindings = { FILES: R2Bucket; RUNNER: Fetcher; SHELL: string };
 const settings: ShellOptions & { pdf?: boolean; shell?: "runner" } = JSON.parse((env as Bindings).SHELL);
@@ -91,8 +92,14 @@ function runnerShell(
   };
   const outside = (path: string) => path.startsWith("/") && !(path + "/").startsWith(root + "/");
   const quote = (path: string) => "'" + path.replaceAll("'", "'\\''") + "'";
+  const image = /\.(png|jpe?g|gif|webp|bmp)$/i;
+  // Opening a large image takes more memory than a Worker has.
   const bytes = async (path: string) => {
-    const { stdout, stderr, exitCode } = await run("base64 -w0 " + quote(path));
+    const { stdout, stderr, exitCode } = await run(
+      image.test(path)
+        ? "python3 -c " + quote(shrinkImage) + " " + quote(path)
+        : "base64 -w0 " + quote(path),
+    );
     if (exitCode !== 0) throw new Error(stderr.trim());
     return Uint8Array.from(atob(stdout), (c) => c.charCodeAt(0));
   };
@@ -103,7 +110,8 @@ function runnerShell(
     if (!outside(path)) return read(path);
     return (await found(path)) ? new TextDecoder().decode(await bytes(path)) : null;
   };
-  host.readBytes = (path) => (outside(path) || !readBytes ? bytes(path) : readBytes(path));
+  host.readBytes = (path) => 
+    outside(path) || image.test(path) || !readBytes ? bytes(path) : readBytes(path);
   host.write = async (path, contents) => {
     if (!outside(path)) return write(path, contents);
     const { stderr, exitCode } = await run(

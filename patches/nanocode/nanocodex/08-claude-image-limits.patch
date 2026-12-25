@@ -42,7 +42,7 @@ index 30447b4059495a66aaea1af4cd4e52c5b027ae45..8766487719503c47d4ad3a6691134ce7
          Ok(
              crate::claude_output::media(vec![ToolOutputContent::InputImage {
 diff --git a/crates/backends/claude/tools/src/tools/image.rs b/crates/backends/claude/tools/src/tools/image.rs
-index 8acceecd123cb4b8b8c171e10f8678c6dad4e5f1..73ac95b51d7fe348396cb04efbe44af9eb063c81 100644
+index 8acceecd123cb4b8b8c171e10f8678c6dad4e5f1..bd26f9727c80e0b571778be2f3ee2b4413a7f794 100644
 --- a/crates/backends/claude/tools/src/tools/image.rs
 +++ b/crates/backends/claude/tools/src/tools/image.rs
 @@ -1,4 +1,13 @@
@@ -60,7 +60,7 @@ index 8acceecd123cb4b8b8c171e10f8678c6dad4e5f1..73ac95b51d7fe348396cb04efbe44af9
  const MAX_DIMENSION: u32 = 32768;
  
  pub fn media_type(format: nanocode_image::Format) -> Result<Option<&'static str>, String> {
-@@ -28,3 +37,125 @@ pub fn decode(
+@@ -28,3 +37,131 @@ pub fn decode(
          .map(|decoded| decoded.image)
          .map_err(|e| format!("invalid or oversized image: {e}"))
  }
@@ -78,6 +78,12 @@ index 8acceecd123cb4b8b8c171e10f8678c6dad4e5f1..73ac95b51d7fe348396cb04efbe44af9
 +        )
 +    })?;
 +    let source = media_type(format)?;
++    if let (Some(media_type), Some((width, height))) = (source, nanocode_image::dimensions(bytes))
++        && bytes.len() <= TARGET_BYTES
++        && fit_within(width, height) == (width, height)
++    {
++        return Ok((media_type, bytes.to_vec()));
++    }
 +    let image = decode(bytes, format)?;
 +    let (width, height) = fit_within(image.width(), image.height());
 +    let scaled = (width, height) != (image.width(), image.height());

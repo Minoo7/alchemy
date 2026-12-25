@@ -117,3 +117,56 @@ export const syncedShell = (command: string, cwd: string, timeoutMs: number) =>
     String(timeoutMs / 1000),
     command,
   ] as const;
+
+/** Prints an image as base64, within the size Claude Code sends. Needs Pillow. */
+export const shrinkImage = `# Bounds an image as Claude Code does, here because a Worker lacks the memory.
+import base64, io, sys
+from PIL import Image
+
+EDGE, BYTES, PATCH, PATCHES = 2000, 500_000, 28, 4784
+Image.MAX_IMAGE_PIXELS = None
+data = open(sys.argv[1], "rb").read()
+
+
+def fit(width, height):
+    edge = min(max(width, height), EDGE)
+    while True:
+        size = [max(1, round(side * edge / max(width, height))) for side in (width, height)]
+        if -(-size[0] // PATCH) * -(-size[1] // PATCH) <= PATCHES:
+            return tuple(size)
+        edge -= 1
+
+
+def encode(image, **options):
+    out = io.BytesIO()
+    image.save(out, **options)
+    return out.getvalue()
+
+
+def shrink(data):
+    image = Image.open(io.BytesIO(data))
+    size = fit(*image.size)
+    if size == image.size and len(data) <= BYTES:
+        return data
+    if size != image.size and image.format == "JPEG":
+        image.draft("RGB", size)
+    if image.mode not in ("L", "RGB"):
+        rgba = image.convert("RGBA")
+        image = Image.new("RGB", rgba.size, "white")
+        image.paste(rgba, mask=rgba.getchannel("A"))
+    if size != image.size:
+        image = image.resize(size, Image.LANCZOS)
+    result = encode(image, format="PNG")
+    for quality in (90, 80, 60, 40, 20, 10):
+        if len(result) <= BYTES:
+            break
+        result = encode(image, format="JPEG", quality=quality)
+    return result
+
+
+try:
+    data = shrink(data)
+except Image.UnidentifiedImageError:
+    pass
+print(base64.b64encode(data).decode(), end="")
+`;
