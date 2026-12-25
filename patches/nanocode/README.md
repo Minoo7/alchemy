@@ -26,6 +26,8 @@ does outside its gate log, and loads only the images a request sends. Without it
 conversation held about 4 MB for each image and outgrew the isolate near 30.
 It also backports upstream's 2 MiB image cache for WebAssembly.
 PDF pages are unchanged. Images that need over 40 MiB to decode are refused.
+A workspace with `shell` set shrinks images in its Linux sandbox first, where
+that limit does not apply.
 The workspace keeps the originals for downloads and detail crops.
 Longer histories can still grow beyond the tested workload.
 
