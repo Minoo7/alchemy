@@ -45,6 +45,7 @@ then rebase the remaining patches and run their regression tests.
 | 19 | Give the model each MCP server’s `initialize` instructions after the workspace’s own |
 | 20 | Settle a Stop that lands during a tool call instead of retrying it into a crash loop |
 | 21 | Expose Nanocode’s `message_threads`, so Claude requests carry only new messages. Off by default |
+| 22 | Move a long drive to a fresh runner between model calls from 9 minutes on, and resume at once instead of after 30 s |
 
 Alchemy binds Workers and buckets, scopes access to each session, manages
 sandbox lifetimes and supplies the durable journal. The application owns

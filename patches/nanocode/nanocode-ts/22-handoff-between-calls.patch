@@ -1,0 +1,189 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index e003252b2ba965b31e52124e88dbbfa55126d3fa..5e3b840838b74464a8ff3baf3c019d7b9de6b1f2 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -784,7 +784,9 @@ export function compose<E extends Env>(
+           if (this.deleted) return
+           if (state === 'busy') {
+             restoreFailures()
+-            await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
++            // A drive that handed over has already armed its own alarm.
++            if (this.metadata.get('recovery_handoff') !== '1')
++              await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+           } else if (state === 'failed') {
+             await this.writeAlarm(Date.now() + effectiveRecoveryDelayMs)
+           }
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 0bb9d97ba42ebee9583750a5cd60ce719ddf84f3..190e732aa938ff9747399ff5a23da8185dec4168 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -389,6 +389,8 @@ type RunnerRef<E extends App.Env> = {
+   finishingRequestId?: string | undefined
+   flushDeferredGate?: ((attach?: DeferredGateAttachment) => Promise<boolean>) | undefined
+   hadRecovery?: boolean | undefined
++  // Moves a long drive to a fresh runner between model calls.
++  handoff?: (() => void) | undefined
+   notifiedTurns?: Set<string> | undefined
+   abort: AbortController
+   attachedHands: Lease.AttachedHand[]
+@@ -2273,6 +2275,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         return {}
+       },
+       grant: () => ref.descriptor.grant,
++      handoff: () => ref.handoff?.(),
+       hand: {
+         active() {},
+         async allowed(connection: string) {
+@@ -5210,6 +5213,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+     params: SessionParams,
+     seedInput: Record<string, unknown> = {},
+     resumeOptions: {
++      handoffAfterMs?: number | undefined
+       ifIdle?: boolean | undefined
+       maxDurationMs?: number | undefined
+       reservation?: IsolateMemory.Reservation | undefined
+@@ -5339,6 +5343,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         }
+         triggerAbortWait?.()
+       }
++      if (resumeOptions.handoffAfterMs !== undefined) {
++        const due = Date.now() + resumeOptions.handoffAfterMs
++        session.ref.handoff = () => {
++          if (Date.now() >= due) onAbort()
++        }
++      }
+       const signal = resumeOptions.signal
+       if (signal) {
+         if (signal.aborted) onAbort()
+@@ -5393,7 +5403,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+             stopped = !stopKnown && session.ref.abort.signal.reason instanceof TurnCancelled
+             await evict(key)
+           })
+-        if (signal) {
++        if (signal || session.ref.handoff) {
+           const abortBound = new Promise<void>((resolve) => {
+             const arm = () => void settledWithin(work).then(resolve)
+             if (aborted) arm()
+@@ -5404,6 +5414,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+           await work
+         }
+       } finally {
++        session.ref.handoff = undefined
+         signal?.removeEventListener('abort', onAbort)
+       }
+       if (aborted) {
+@@ -6399,6 +6410,7 @@ export declare namespace create {
+       params: SessionParams,
+       seedInput?: Record<string, unknown>,
+       resumeOptions?: {
++        handoffAfterMs?: number | undefined
+         ifIdle?: boolean | undefined
+         maxDurationMs?: number | undefined
+         reservation?: IsolateMemory.Reservation | undefined
+diff --git a/src/cloudflare/internal/RunnerEntry.ts b/src/cloudflare/internal/RunnerEntry.ts
+index 1b3babe551cac52bbce2ea49a9e9f42c84151c25..5d2aab117fef3540bdcd4ffca102ed5331a5c03d 100644
+--- a/src/cloudflare/internal/RunnerEntry.ts
++++ b/src/cloudflare/internal/RunnerEntry.ts
+@@ -79,6 +79,7 @@ export function composeEntry<E extends App.Env>(
+ 
+     async resume(call: Objects.Call): Promise<'busy' | 'done' | 'failed'> {
+       let state: 'busy' | 'done' | 'failed' = 'done'
++      const hardCapMs = resolved.recoverHardCapMs ?? 840_000
+       try {
+         state = await runner.resumeSession(
+           withLocationHint(this.env, locationHint),
+@@ -86,7 +87,9 @@ export function composeEntry<E extends App.Env>(
+           {},
+           {
+             maxDurationMs: resolved.recoverSliceMs ?? 20_000,
+-            signal: AbortSignal.timeout(resolved.recoverHardCapMs ?? 840_000),
++            // The hard cap cuts off a running model call, so leave a long one time to finish.
++            handoffAfterMs: Math.max(hardCapMs / 2, hardCapMs - 300_000),
++            signal: AbortSignal.timeout(hardCapMs),
+           },
+         )
+       } catch (error) {
+diff --git a/src/cloudflare/internal/SessionOptions.ts b/src/cloudflare/internal/SessionOptions.ts
+index c822d2dc85c6bb2309265f13351af4b1d7f277ca..8075fd26479ea26821dacd317109d2cca98d16e7 100644
+--- a/src/cloudflare/internal/SessionOptions.ts
++++ b/src/cloudflare/internal/SessionOptions.ts
+@@ -39,6 +39,8 @@ export type Host = {
+   egress(): App.PrivateBinding
+   finishing(id: string): Record<string, unknown>
+   grant(): unknown
++  /** Ends a drive that is due to move to a fresh runner, before it starts another model call. */
++  handoff?(): void
+   hand: {
+     active(change: 1 | -1): void
+     allowed(connection: string): Promise<boolean>
+@@ -582,6 +584,8 @@ export function runtime<E extends App.Env>(
+     },
+     dispatch: async (request, signal, timing) => {
+       if (host.blocked()) throw new Error('request authority stopped')
++      host.handoff?.()
++      host.signal?.().throwIfAborted()
+       const combinedSignal = combineSignals(signal, host.signal?.())
+       host.dispatched()
+       host.count('model_dispatches')
+@@ -681,6 +685,8 @@ export function runtime<E extends App.Env>(
+     socket: {
+       open: async (request, signal, timing) => {
+         if (host.blocked()) throw new Error('request authority stopped')
++        host.handoff?.()
++        host.signal?.().throwIfAborted()
+         const combinedSignal = combineSignals(signal, host.signal?.())
+         host.dispatched()
+         const spare =
+diff --git a/test/cloudflare-objects.test.ts b/test/cloudflare-objects.test.ts
+index b841647e3063351fffd403e6f5bae10048568536..e4be11f251328d2e16d83ff9e7a13806e7e63fd8 100644
+--- a/test/cloudflare-objects.test.ts
++++ b/test/cloudflare-objects.test.ts
+@@ -369,6 +369,33 @@ describe('Cloudflare session objects in their own script', () => {
+     Assert.equal(result.body.status, 'completed', JSON.stringify(result.body))
+   })
+ 
++  test('A split runner hands over between model calls before its hard cap', async () => {
++    const session = 'split-handoff'
++    const response = await fetch(running.base + '/sessions/' + session + '/turns', {
++      method: 'POST',
++      headers: { ...authHeaders, 'x-nanocode-drive': 'alarm' },
++      body: JSON.stringify({
++        model: 'claude-haiku-5-5',
++        provider: 'claude',
++        request_id: 'handoff',
++        prompt: 'USE_EXEC text("step")',
++      }),
++    })
++    Assert.equal(response.status, 202, await response.text())
++    let status: unknown
++    for (const end = Date.now() + 12000; Date.now() < end && status !== 'completed'; ) {
++      await new Promise((resolve) => setTimeout(resolve, 200))
++      status = (await report(running.base, session, 'handoff')).body.status
++    }
++    Assert.equal(status, 'completed', running.log())
++    const read = await fetch(running.base + '/test/requests?session=' + session, {
++      headers: authHeaders,
++    })
++    const { requests } = (await read.json()) as { requests: { messages: unknown[] }[] }
++    // A hard cap during the second call would have sent it twice.
++    Assert.equal(requests.length, 2, running.log())
++  })
++
+   test('A turn killed with the Worker resumes on the object alarm through the binding', async () => {
+     const killDir = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'nc-cf-objects-kill-'))
+     const requests = async (base: string) =>
+diff --git a/test/cloudflare-worker-runner.worker.ts b/test/cloudflare-worker-runner.worker.ts
+index 441f455f413e890b92461da6e54aa35a6a2275b2..b1f2d5cde71afbc46bfea1551e3981b6359eda59 100644
+--- a/test/cloudflare-worker-runner.worker.ts
++++ b/test/cloudflare-worker-runner.worker.ts
+@@ -228,7 +228,9 @@ async function fakeModel(
+   const delay =
+     sessionName === 'split-deadline' && list.length === 1
+       ? 6000
+-      : Number(env.MODEL_DELAY_FIXED_MS ?? '0')
++      : sessionName === 'split-handoff'
++        ? 800
++        : Number(env.MODEL_DELAY_FIXED_MS ?? '0')
+   if (delay > 0) await sleep(delay)
+ 
+   const last = messages[messages.length - 1]
