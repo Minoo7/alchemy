@@ -1,0 +1,63 @@
+diff --git a/src/cloudflare/App.ts b/src/cloudflare/App.ts
+index 5e3b840838b74464a8ff3baf3c019d7b9de6b1f2..1e361329693ae09276aa08798d726e2eedc67bff 100644
+--- a/src/cloudflare/App.ts
++++ b/src/cloudflare/App.ts
+@@ -3962,6 +3962,8 @@ export declare namespace create {
+           ): Promise<Files.Storage>
+           /** Replace the split shell's RustPython guidance when another runner handles Python. */
+           pythonInstructions?: string
++          /** Describe the shell when the sandbox does not run the built-in one. */
++          shellInstructions?: string
+           blobs?(authority: SessionAuthority, env: E): SqlFileSystem.BlobStore | undefined
+           commands?:
+             | Record<string, Command.Handler>
+diff --git a/src/cloudflare/internal/AppRunner.ts b/src/cloudflare/internal/AppRunner.ts
+index 190e732aa938ff9747399ff5a23da8185dec4168..ef853c82e462b65b6c3fc83f8c7bda3abb246162 100644
+--- a/src/cloudflare/internal/AppRunner.ts
++++ b/src/cloudflare/internal/AppRunner.ts
+@@ -1805,6 +1805,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
+         {
+           knownReads,
+           pythonInstructions: workspace?.pythonInstructions,
++          shellInstructions: workspace?.shellInstructions,
+           exists: workspace?.storage
+             ? async (path) => {
+                 const fs = await workspace.storage!(
+diff --git a/src/cloudflare/internal/SandboxClient.ts b/src/cloudflare/internal/SandboxClient.ts
+index b2f011db83b582624f6af51e7d64deb29a62f248..71d4dfa5b1f627609b11fe7d9fce436ecbec0510 100644
+--- a/src/cloudflare/internal/SandboxClient.ts
++++ b/src/cloudflare/internal/SandboxClient.ts
+@@ -60,6 +60,8 @@ export function workspace(
+   options?: {
+     exists?: Contracts.WorkspaceHost['exists']
+     pythonInstructions?: string
++    /** Replaces the description of the built-in shell. */
++    shellInstructions?: string
+     knownReads?: Map<string, string | null> | undefined
+   },
+ ): Pick<Bash.Bash, 'cwd' | 'workspace'> {
+@@ -76,8 +78,22 @@ export function workspace(
+         }
+       : { ...stateCall }
+   const host: Contracts.WorkspaceHost = {
+-    ...(options?.exists ? { exists: options.exists } : {}),
+-    instructions: shellInstructions(options?.pythonInstructions),
++    ...(options?.exists
++      ? {
++          exists: async (path) => {
++            if (await options.exists!(path)) return true
++            // The storage holds /workspace only. Ask the sandbox about its other files.
++            if (FileSystem.resolvePath(cwd, path).startsWith('/workspace/')) return false
++            return current()
++              .readBytes(nextCall(false), path)
++              .then(
++                () => true,
++                () => false,
++              )
++          },
++        }
++      : {}),
++    instructions: options?.shellInstructions ?? shellInstructions(options?.pythonInstructions),
+     read: (path) => {
+       if (knownReads && knownReads.size > 0) {
+         const resolved = FileSystem.resolvePath(cwd, path)

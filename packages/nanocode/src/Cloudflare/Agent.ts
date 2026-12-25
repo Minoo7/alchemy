@@ -45,7 +45,7 @@ type Selection =
 type Shell = Pick<
   create.Options<import("nanocode-ts/cloudflare/sandbox").Env>,
   "limits" | "cwd" | "maxFileBytes" | "pythonCpuMs"
->;
+> & { instructions?: string };
 type RunnerOptions = Runner.create.Options<App.Env>;
 
 /**
@@ -64,6 +64,11 @@ export interface R2Workspace extends Pick<Shell, "cwd" | "limits" | "maxFileByte
    * `RunnerResult`, both from `@alchemy.run/nanocode/Cloudflare/Workspace`.
    */
   runner: Worker;
+  /**
+   * Run whole shell commands in `runner` instead of only Python, with
+   * `PythonCommand`. `instructions` tells the model what the sandbox offers.
+   */
+  shell?: { instructions: string };
   /** Enable Claude's paged Read with a PythonCommand runner that includes poppler-utils. */
   pdf?: boolean;
   /**
@@ -294,7 +299,12 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
     const { bucket, externalThresholdBytes, python, ...sqlShell } =
       typeof workspace === "object" && workspace.storage !== "r2" ? workspace : {};
     const shell: Shell = r2
-      ? { cwd: r2.cwd, limits: r2.limits, maxFileBytes: r2.maxFileBytes }
+      ? {
+          cwd: r2.cwd,
+          limits: r2.limits,
+          maxFileBytes: r2.maxFileBytes,
+          instructions: r2.shell?.instructions,
+        }
       : sqlShell;
     for (const [key, value] of Object.entries({
       autoCompactWindowTokens,
@@ -466,7 +476,12 @@ export const Agent = <As = never>(id: string, props: AgentProps) => {
           env: {
             FILES: r2.bucket,
             RUNNER: r2.runner,
-            SHELL: JSON.stringify({ ...shell, network: r2.network, pdf: r2.pdf }),
+            SHELL: JSON.stringify({
+              ...shell,
+              network: r2.network,
+              pdf: r2.pdf,
+              ...(r2.shell ? { shell: "runner" } : {}),
+            }),
           },
         })
       : workspace

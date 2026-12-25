@@ -6,6 +6,9 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import { Pdf } from "nanocode-ts/bash";
+import { syncedShell } from "./WorkspaceSync.ts";
+
+export { mountPath } from "./WorkspaceSync.ts";
 
 const PdfRange = Schema.Struct({ first: Schema.Int, last: Schema.Int });
 
@@ -26,6 +29,7 @@ const command = Schema.decodeUnknownOption(
       session: Session,
       network: Schema.Boolean,
       args: Schema.Array(Schema.String),
+      shell: Schema.optional(Schema.Boolean),
       cwd: Schema.String,
       env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
       stdin: Schema.optional(Schema.String),
@@ -39,8 +43,9 @@ type PythonSandbox<E> = SandboxExec<E> & {
 };
 
 /**
- * Serve the R2 workspace's python and python3 commands on a private Worker.
- * Mount the session at /workspace. PDF rendering requires a fresh offline sandbox.
+ * Serve the R2 workspace's python and python3 commands on a private Worker, and
+ * its whole shell when the workspace sets `shell`. Mount the session at
+ * `mountPath` for that shell, and at /workspace otherwise. PDF rendering requires a fresh offline sandbox.
  * Register cleanup with Effect.acquireRelease. The scope closes on failure too.
  * Bind only to a trusted sandbox Worker. Code in the sandbox controls its own
  * arguments and environment and must not inherit application credentials.
@@ -75,13 +80,20 @@ export const PythonCommand = <E, R, CommandError>(
     const { session, args, cwd, stdin, env, timeoutMs } = input.value;
     const box = yield* open(session, input.value.network);
     // Daytona v2 exec has no stdin option. Keep the script out of argv and R2.
-    const argv: [string, ...string[]] = ["python3", ...args];
+    const argv: [string, ...string[]] = input.value.shell
+      ? [...syncedShell(args[0] ?? "", cwd, timeoutMs ?? 120_000)]
+      : ["python3", ...args];
     if (stdin !== undefined) {
       const file = "/tmp/nanocode-stdin-" + crypto.randomUUID();
       yield* box.files.write(file, stdin);
       argv.unshift("sh", "-c", 'exec 0<"$0" && /bin/rm -- "$0" && exec "$@"', file);
     }
-    const { exitCode, stdout, stderr } = yield* box.exec(argv, { cwd, env, timeout: timeoutMs });
+    const { exitCode, stdout, stderr } = yield* box.exec(argv, {
+      cwd: input.value.shell ? "/" : cwd,
+      env,
+      // The script ends a slow command itself, which keeps the output so far and saves its files.
+      timeout: input.value.shell ? (timeoutMs ?? 120_000) + 60_000 : timeoutMs,
+    });
     return yield* Response.json({ exitCode, stdout, stderr });
   }).pipe(
     Effect.scoped,

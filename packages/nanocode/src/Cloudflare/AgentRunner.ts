@@ -169,6 +169,7 @@ function createRunner({ instructions, tools, limits }: Catalog): Runner {
           sandbox: (bindings) => bindings.SANDBOX,
           ...((env as Env).WORKSPACE
             ? {
+                shellInstructions: settings.workspace.instructions,
                 pythonInstructions:
                   "Python runs in a separate sandbox. Only /workspace persists between commands.",
                 storage: async ({ account, object, scope }, bindings) =>
