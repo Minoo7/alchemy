@@ -91,10 +91,16 @@ jobs:
         include:
           - system: Linux x64
             runner: depot-ubuntu-24.04-8
+            app: T3-Code-x86_64.AppImage
+            digest: 95b89aa63ab319dca5c8179750d07d23b8fbc1ee0d5069101e7a40997e9269c4
           - system: Linux arm64
             runner: depot-ubuntu-24.04-arm-8
+            app: T3-Code-arm64.AppImage
+            digest: 1fdafc664f8dc47089733c3b4675d2fddd19a0b0745d7a29fda8e1c681eea17d
           - system: macOS arm64
             runner: depot-macos-15
+            app: T3-Code-0.1.17-arm64.zip
+            digest: 2cf1599e22c948f8c1a75cb3776fbb6b9f08c648ab62803cba1afc6e503e80b1
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -124,6 +130,37 @@ jobs:
       - name: Test in a browser
         if: ${{ !cancelled() }}
         run: pnpm exec playwright test
+        working-directory: packages/integration-tests/test/T3Code
+
+      # The app that T3 Code releases, which keeps its connections in the system's keyring.
+      - name: Download T3 Code's desktop app
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir "$RUNNER_TEMP/desktop" && cd "$RUNNER_TEMP/desktop"
+          curl -fsSLO "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/$APP"
+          echo "$DIGEST  $APP" | shasum -a 256 -c
+          if [ "$RUNNER_OS" = Linux ]; then
+            chmod +x "$APP" && "./$APP" --appimage-extract > /dev/null
+            echo "T3CODE_DESKTOP_APP=$PWD/squashfs-root/t3code" >> "$GITHUB_ENV"
+            sudo apt-get update -q && sudo apt-get install -qy gnome-keyring xvfb
+          else
+            ditto -xk "$APP" .
+            echo "T3CODE_DESKTOP_APP=$(ls -d "$PWD"/*.app/Contents/MacOS/*)" >> "$GITHUB_ENV"
+          fi
+        env:
+          APP: ${{ matrix.app }}
+          DIGEST: ${{ matrix.digest }}
+
+      - name: Test in T3 Code's desktop app
+        if: ${{ !cancelled() }}
+        run: |
+          test -x "$T3CODE_DESKTOP_APP"
+          if [ "$RUNNER_OS" = Linux ]; then
+            dbus-run-session -- sh -c 'echo | gnome-keyring-daemon --unlock --components=secrets
+              exec xvfb-run -a pnpm exec playwright test Desktop.spec.ts'
+          else
+            pnpm exec playwright test Desktop.spec.ts
+          fi
         working-directory: packages/integration-tests/test/T3Code
 
       # A Mac here can't run Docker.

@@ -76,7 +76,7 @@ It names each edit whose anchor is gone or ambiguous there. It says nothing abou
    git diff v0.1.17 v0.1.18 -- apps/web/src/i18n/translations/en.json | grep '^+.*T3 Code'
    ```
 
-5. Add a `t3-0.1.18` alias to `packages/integration-tests/package.json`, point `OLD` and `NEW` in `test/T3Code/Products.spec.ts` and the lists of releases in `Chat.spec.ts`, `Theme.spec.ts`, `Container.test.ts` and `fixtures/Probe.ts` at the two latest, and set `RELEASE` in `fixtures/Probe.ts` to the latest. Then run the suite and look at its screenshots in `packages/integration-tests/.alchemy/t3code-evidence`:
+5. Add a `t3-0.1.18` alias to `packages/integration-tests/package.json`, point `OLD` and `NEW` in `test/T3Code/Products.spec.ts` and the lists of releases in `Chat.spec.ts`, `Theme.spec.ts`, `Container.test.ts` and `fixtures/Probe.ts` at the two latest, and set `RELEASE` in `fixtures/Probe.ts` and `VERSION` in `Desktop.spec.ts` to the latest. Then run the suite and look at its screenshots in `packages/integration-tests/.alchemy/t3code-evidence`:
 
    ```sh
    pnpm --filter @alchemy.run/integration-tests exec playwright install chromium
@@ -84,6 +84,14 @@ It names each edit whose anchor is gone or ambiguous there. It says nothing abou
    ```
 
    The suite compares an app without options to `npx t3`, file by file and picture by picture, and takes the product example through an upgrade, a lost connection and its removal.
+
+   One test runs the example in T3 Code's desktop app, and skips without it. Point the download in `.depot/workflows/check.yml` at the release, which takes the tag, the Mac file's name and the three digests from step 1. To run it yourself, unpack the app and name the program inside. On Linux this takes a display and an unlocked keyring, as that workflow sets up. On a Mac it takes an account that hasn't used T3 Code's desktop app, because the app keeps its profile in the real home:
+
+   ```sh
+   cd packages/integration-tests/test/T3Code
+   T3CODE_DESKTOP_APP="$HOME/Downloads/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)" \
+     pnpm exec playwright test Desktop.spec.ts
+   ```
 
 6. Write the record again. Name the release in `README.md`, `THIRD_PARTY_LICENSES.md` and `website/src/content/docs/t3code/`, whose install commands pin the newest one:
 
