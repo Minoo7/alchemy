@@ -237,7 +237,13 @@ const InProcess = (platform: ReturnType<typeof held>["layer"]) =>
 /** The Api's `fetch` on a Bun server. */
 const served = (platform: ReturnType<typeof held>["layer"]) =>
   Layer.unwrap(Effect.map(CounterApi, (api) => HttpServer.serve()(api.fetch))).pipe(
-    Layer.provideMerge(BunHttpServer.layer({ port: 0, gracefulShutdownTimeout: "200 millis" })),
+    Layer.provideMerge(
+      BunHttpServer.layer({
+        hostname: "127.0.0.1",
+        port: 0,
+        gracefulShutdownTimeout: "200 millis",
+      }),
+    ),
     Layer.provideMerge(platform),
   );
 
