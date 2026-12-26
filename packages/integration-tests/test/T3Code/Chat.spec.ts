@@ -29,7 +29,8 @@ const row = (page: Page, label: string) =>
 
 const search = Effect.fn(function* (page: Page, text: string) {
   yield* play(() => page.keyboard.press("ControlOrMeta+k"));
-  yield* play(() => palette(page).waitFor());
+  // The palette is on screen a moment before its search box takes the keys.
+  yield* play(() => palette(page).locator("input:focus").waitFor());
   yield* play(() => page.keyboard.type(text));
 });
 

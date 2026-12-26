@@ -392,7 +392,7 @@ test("a product keeps its UI, chats and sign-in across a T3 Code upgrade, and le
         yield* play(() => report.getByText("Echo: Where are you with this?").waitFor());
         yield* screenshot(page, `${version}/product-report`);
         yield* play(() => page.keyboard.press("ControlOrMeta+k"));
-        yield* play(() => page.getByTestId("command-palette").waitFor());
+        yield* play(() => page.getByTestId("command-palette").locator("input:focus").waitFor());
         yield* play(() => page.keyboard.type("all work"));
         yield* play(() => page.getByRole("option", { name: "Open the board" }).click());
         yield* play(() => page.waitForURL("**/x/board"));
