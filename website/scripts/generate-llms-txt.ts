@@ -806,6 +806,22 @@ const SECTIONS: Section[] = [
     },
   },
   {
+    heading: "T3 Code",
+    intro:
+      "Your own product on T3 Code, the web app for running coding agents: its name, settings, navigation, pages and server program in your repository, on the official T3 Code release.",
+    pages: {
+      slugs: [
+        "t3code/index",
+        "t3code/how-it-works",
+        "t3code/setup",
+        "t3code/ui",
+        "t3code/server-program",
+        "t3code/deploy",
+        "t3code/upgrade",
+      ],
+    },
+  },
+  {
     heading: "Boat",
     intro:
       "Boat sandboxes: what Boat is, accounts and scoped API keys, sandboxes from any Worker and their lifecycle, programs served from a sandbox, snapshots and forks, environments, ports, and webhooks.",

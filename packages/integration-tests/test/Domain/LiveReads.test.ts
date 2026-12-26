@@ -167,7 +167,13 @@ const SocketWire = Layer.unwrap(
   Layer.provideMerge(
     Layer.unwrap(Effect.map(CounterApi, (api) => HttpServer.serve()(api.fetch))).pipe(
       // Bun's graceful stop stalls when it starts as a socket closes.
-      Layer.provideMerge(BunHttpServer.layer({ port: 0, gracefulShutdownTimeout: "200 millis" })),
+      Layer.provideMerge(
+        BunHttpServer.layer({
+          hostname: "127.0.0.1",
+          port: 0,
+          gracefulShutdownTimeout: "200 millis",
+        }),
+      ),
     ),
   ),
   Layer.provideMerge(Hosted),
@@ -528,7 +534,13 @@ const GatedSocketWire = Layer.unwrap(
 ).pipe(
   Layer.provideMerge(
     Layer.unwrap(Effect.map(GatedApi, (api) => HttpServer.serve()(api.fetch))).pipe(
-      Layer.provideMerge(BunHttpServer.layer({ port: 0, gracefulShutdownTimeout: "200 millis" })),
+      Layer.provideMerge(
+        BunHttpServer.layer({
+          hostname: "127.0.0.1",
+          port: 0,
+          gracefulShutdownTimeout: "200 millis",
+        }),
+      ),
     ),
   ),
   Layer.provideMerge(

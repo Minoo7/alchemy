@@ -17,6 +17,8 @@ export default defineConfig({
     "demos/**",
     "**/fixtures/**",
     "**/*.test.ts",
+    // T3 Code's source tree owns these: they import its modules and follow its style.
+    "packages/t3code/upstream/overlay/**",
   ],
   rules: {
     "no-irregular-whitespace": "off",

@@ -48,6 +48,7 @@ const packages = [
   "domain",
   "kubernetes",
   "docker",
+  "t3code",
   "redis",
   "sql",
 ];

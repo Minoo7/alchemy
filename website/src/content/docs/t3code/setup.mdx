@@ -1,0 +1,73 @@
+---
+title: Setup
+description: Install @alchemy.run/t3code, run T3 Code from an Alchemy Stack, and sign in from your browser.
+---
+
+import PackageManagers from "../../../components/PackageManagers.astro";
+
+You need:
+
+- Linux with glibc on x64 or arm64, macOS on Apple silicon, or Windows on x64. T3 Code has no release for Intel Macs, and this package is untested on Windows on arm64
+- [Node.js](https://nodejs.org) 24.11.1 or newer, even when you use [Bun](https://bun.sh): T3 Code's launcher runs on Node
+- `git` and `tar`
+- An agent T3 Code supports, such as [Claude Code](https://claude.com/product/claude-code) or [Codex](https://openai.com/codex/), installed and signed in
+
+## Install
+
+<PackageManagers add="alchemy @alchemy.run/t3code effect @effect/platform-bun @effect/platform-node" />
+
+<PackageManagers add="-E t3@0.1.17" />
+
+The version of `t3` is the T3 Code release your app runs. `-E` keeps an update of other packages from [moving it](/t3code/upgrade). This version of `@alchemy.run/t3code` supports 0.1.16 and 0.1.17.
+
+## Run T3 Code
+
+`T3Code.App` with no options is T3 Code exactly as released:
+
+```typescript title="alchemy.run.ts"
+import * as T3Code from "@alchemy.run/t3code";
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
+
+export default Alchemy.Stack(
+  "MyApp",
+  { providers: T3Code.providers(), state: Alchemy.localState() },
+  Effect.gen(function* () {
+    const app = yield* T3Code.App("T3", {});
+    return { url: app.url };
+  }),
+);
+```
+
+<PackageManagers run="alchemy dev" />
+
+The first run downloads the release from GitHub and checks it against the checksum this package pins.
+
+## Sign in
+
+The log prints where the app keeps its data, and a link:
+
+```text
+Projects, chats and sign-ins are in /home/you/.alchemy/t3code/MyApp-dev_you-T3-1f0c9b2e
+Sign in within an hour: http://localhost:41873/pair#token=…
+```
+
+Open it to sign that browser in. The browser stays signed in when you restart `alchemy dev`. To sign in another device, make a link in T3 Code under **Settings → Connections**, or restart for a new one.
+
+## Where your data lives
+
+Projects, chats and sign-ins are kept in a directory of the app's own under `~/.alchemy/t3code`. It is separate from any T3 Code you already use, and `alchemy destroy` leaves it in place.
+
+The directory belongs to one Stack, stage, logical ID and project folder. If you rename one of those or move the project, the app starts empty and the old directory stays where it was. Set `home` to choose a directory that doesn't depend on them:
+
+```typescript
+const app = yield* T3Code.App("T3", { home: "/home/you/t3-data" });
+```
+
+:::caution
+Keep `home` outside any Git repository. It holds your chats and sign-ins, and T3 Code turns off chats without a project when its data is inside one.
+
+Don't point it at the directory of a T3 Code that is running either. Two servers can't share one.
+:::
+
+Next, [make it yours](/t3code/ui).

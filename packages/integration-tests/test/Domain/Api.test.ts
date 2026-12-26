@@ -444,7 +444,13 @@ const CrashingWorld = Layer.mergeAll(Notes.layer(NoteViewLive), CrashingSession)
 
 /** The Api served over HTTP (RPC and live reads) on a real port, with a client for each protocol. */
 const Served = Layer.unwrap(Effect.map(NotesApi, (api) => HttpServer.serve()(api.fetch))).pipe(
-  Layer.provideMerge(BunHttpServer.layer({ port: 0, gracefulShutdownTimeout: "200 millis" })),
+  Layer.provideMerge(
+    BunHttpServer.layer({
+      hostname: "127.0.0.1",
+      port: 0,
+      gracefulShutdownTimeout: "200 millis",
+    }),
+  ),
   Layer.provideMerge(CrashingWorld),
 );
 const clientOver = (protocol: "http" | "webSocket") =>

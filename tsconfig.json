@@ -235,6 +235,9 @@
       "path": "./packages/docker/tsconfig.json"
     },
     {
+      "path": "./packages/t3code/tsconfig.json"
+    },
+    {
       "path": "./packages/kubernetes/tsconfig.json"
     },
     {
@@ -267,6 +270,12 @@
     // },
     {
       "path": "./examples/cloudflare-git-service/tsconfig.json"
+    },
+    {
+      "path": "./examples/t3code-product/tsconfig.json"
+    },
+    {
+      "path": "./examples/t3code-stock/tsconfig.json"
     },
     {
       "path": "./examples/cloudflare-better-auth/tsconfig.json"

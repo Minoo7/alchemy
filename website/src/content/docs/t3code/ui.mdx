@@ -1,0 +1,328 @@
+---
+title: Your own UI
+description: Give T3 Code your product's name and colors, and add settings, sidebar navigation, pages, commands and parts of a chat that use its projects and chats.
+---
+
+import PackageManagers from "../../../components/PackageManagers.astro";
+
+Your UI runs inside T3 Code's own page. It is one module that default-exports `UI.make(...)`, and `T3Code.App` bundles it. Your components share T3 Code's React, so hooks and React 19 libraries work.
+
+<PackageManagers add="react" dev="@types/react" />
+
+`T3Code.App` needs no TypeScript settings. Your editor needs these two to check JSX:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "lib": ["ESNext", "DOM"]
+  }
+}
+```
+
+## Name the product
+
+```typescript title="alchemy.run.ts"
+const app = yield* T3Code.App("Studio", {
+  brand: { name: "Acme Studio", icon: "./icon.png" },
+});
+```
+
+The name replaces T3 Code's in page titles, the sidebar, settings and notifications. T3 Code stays named where a sentence is about T3 Code itself, such as its phone app or the usage data it collects. The icon is a square PNG, ideally 512 pixels wide. An app with a `ui` must have a `brand`, because [T3 Code's trademark policy](https://github.com/pingdotgg/t3code/blob/main/TRADEMARK.md) asks modified builds to use their own name and icon.
+
+## Choose its colors
+
+```typescript title="alchemy.run.ts"
+const app = yield* T3Code.App("Studio", {
+  brand: { name: "Acme Studio", icon: "./icon.png", theme: "./theme.json" },
+});
+```
+
+To make the file, open **Settings → Appearance**, duplicate a theme, change its colors and export it. It needs a light and a dark palette, and a name other than your product's, because Appearance gives that name to T3 Code's own colors.
+
+People see your colors from the first page on, sign-in included, in light or dark as their system is set. Someone who has already chosen a theme keeps it, and finds yours beside the others in Appearance.
+
+T3 Code fills in a color the file leaves out from its pink T3 Chat theme, so set them all. It doesn't use the colors a theme has for highlighted code.
+
+Without `theme`, the next start takes the colors away again. A browser that saw them shows them until it signs in or connects again.
+
+## Add a page
+
+```tsx title="src/ui.tsx"
+import * as UI from "@alchemy.run/t3code/UI";
+
+function Reports({ path }: { readonly path: string }) {
+  return <UI.Page title="Reports">You are at {path || "the start"}</UI.Page>;
+}
+
+export default UI.make({
+  pages: [UI.page("reports", Reports)],
+});
+```
+
+```diff lang="typescript" title="alchemy.run.ts"
+  const app = yield* T3Code.App("Studio", {
+    brand: { name: "Acme Studio", icon: "./icon.png" },
++   ui: "./src/ui.tsx",
+  });
+```
+
+The page is at `/x/reports`. Whatever follows in the address arrives as `path`, so `/x/reports/2026` renders the same component with `path` set to `2026`.
+
+## Add navigation
+
+A sidebar section sits above or below T3 Code's list of chats:
+
+```tsx
+import * as Effect from "effect/Effect";
+
+function Navigation() {
+  const { pathname } = UI.useSnapshot();
+  const navigate = UI.useAction((href: string) =>
+    Effect.flatMap(UI.Client, (t3) => t3.navigate(href)),
+  );
+  return (
+    <UI.SidebarSection title="Studio">
+      <UI.SidebarItem
+        active={pathname === UI.pagePath("reports")}
+        onClick={() => navigate.run(UI.pagePath("reports"))}
+      >
+        Reports
+      </UI.SidebarItem>
+    </UI.SidebarSection>
+  );
+}
+
+export default UI.make({
+  sidebar: [UI.sidebarSection("studio", { placement: "top" }, Navigation)],
+  pages: [UI.page("reports", Reports)],
+});
+```
+
+## Add settings
+
+```tsx
+import { useState } from "react";
+
+function StudioSettings() {
+  const [weekly, setWeekly] = useState(false);
+  return (
+    <UI.SettingsSection title="Reports">
+      <UI.SettingsRow
+        title="Weekly summary"
+        description="Write one every Monday."
+        control={
+          <UI.Switch aria-label="Weekly summary" checked={weekly} onCheckedChange={setWeekly} />
+        }
+      />
+    </UI.SettingsSection>
+  );
+}
+
+export default UI.make({
+  settings: [UI.settingsPage("studio", { label: "Studio" }, StudioSettings)],
+});
+```
+
+The page is at `/settings/x/studio`, listed in the settings navigation and found by settings search. This one forgets its value on reload. Keep it in [your server program](/t3code/server-program), as the [product example](https://github.com/alchemy-run/alchemy/tree/main/examples/t3code-product) does.
+
+## Read projects and chats
+
+`UI.useSnapshot()` returns what T3 Code's own sidebar shows and re-renders when it changes:
+
+```tsx
+function Waiting() {
+  const { projects, threads, connections } = UI.useSnapshot();
+  const waiting = threads.filter((thread) => thread.status === "needs-input");
+  return <p>{waiting.length} chats need you</p>;
+}
+```
+
+When T3 Code loses the server, a chat whose agent was at work becomes `reconnecting`, and `offline` once T3 Code can't get through. Other chats keep their status. Read `connections` to tell whether the server is reachable.
+
+## Act on them
+
+`UI.useAction` runs an Effect from an event handler. `pending` and `error` track the run, and a component that goes away interrupts it:
+
+```tsx
+function NewChat({ project }: { project: UI.Project }) {
+  const start = UI.useAction(() =>
+    Effect.flatMap(UI.Client, (t3) => t3.newThread(project, { prompt: "Review the last commit" })),
+  );
+  return (
+    <>
+      <UI.Button disabled={start.pending} onClick={() => start.run()}>
+        Review
+      </UI.Button>
+      {start.error && <p role="alert">{start.error.message}</p>}
+    </>
+  );
+}
+```
+
+`UI.Client` can open a chat, start a new one, send a message, navigate, reconnect and open [a panel of yours](#add-a-panel-beside-a-chat).
+
+## Add a command
+
+A command is an Effect in T3 Code's command palette, which `Cmd+K` or `Ctrl+K` opens:
+
+```tsx
+export default UI.make({
+  commands: [
+    UI.command("reports", {
+      label: "Open the reports",
+      keywords: ["numbers", "weekly"],
+      run: Effect.flatMap(UI.Client, (t3) => t3.navigate(UI.pagePath("reports"))),
+    }),
+  ],
+});
+```
+
+A search finds it by its label and its keywords. It has your product's icon, unless you give it an `icon`. When chats match the same search, T3 Code shows only the three best commands, its own included, so choose words people type.
+
+The palette closes before `run` starts, and nothing shows that it is running. For slow work, open a page of yours that does.
+
+## Tell people why a command failed
+
+An error becomes a notification with the error's `message`, so write that for the person who picked the command:
+
+```tsx
+import * as Data from "effect/Data";
+
+class NoOpenChat extends Data.TaggedError("NoOpenChat")<{ readonly message: string }> {}
+
+const summarize = UI.command("summarize", {
+  label: "Summarize this chat",
+  run: Effect.gen(function* () {
+    const t3 = yield* UI.Client;
+    const { activeThread } = yield* t3.snapshot;
+    if (!activeThread) return yield* new NoOpenChat({ message: "Open a chat first." });
+    yield* t3.sendMessage(activeThread, "Summarize this chat in three sentences.");
+  }),
+});
+```
+
+## Add to a chat
+
+`UI.chatHeader` puts a component at the end of a chat's title bar:
+
+```tsx
+function Review({ thread, draft }: UI.ChatProps) {
+  const review = UI.useAction(() =>
+    Effect.flatMap(UI.Client, (t3) => t3.sendMessage(thread, "Review your changes.")),
+  );
+  return (
+    <UI.Button size="sm" variant="ghost" disabled={draft} onClick={() => review.run()}>
+      Review
+    </UI.Button>
+  );
+}
+
+export default UI.make({
+  chat: [UI.chatHeader("review", Review)],
+});
+```
+
+Keep it to an icon or a short word. On a phone it shares the bar with the chat's title.
+
+The component's props say which chat it is in: `thread`, `project` and `draft`. Use them, not the `activeThread` of a snapshot, which doesn't know a chat that hasn't started yet. `draft` is `true` until the person sends the first message. Your component stays when the draft becomes a chat, and starts over in another chat.
+
+## Add a panel beside a chat
+
+A panel is a tab next to T3 Code's Files and Terminal, with the same props. `openPanel` shows it:
+
+```tsx
+function NotesPanel({ thread }: UI.ChatProps) {
+  return <p>Notes on {thread.threadId}</p>;
+}
+
+function NotesButton({ thread }: UI.ChatProps) {
+  const open = UI.useAction(() =>
+    Effect.flatMap(UI.Client, (t3) => t3.openPanel(thread, "notes")),
+  );
+  return (
+    <UI.Button size="sm" variant="ghost" onClick={() => open.run()}>
+      Notes
+    </UI.Button>
+  );
+}
+
+export default UI.make({
+  chat: [
+    UI.chatHeader("notes", NotesButton),
+    UI.chatPanel("notes", { label: "Notes" }, NotesPanel),
+  ],
+});
+```
+
+T3 Code doesn't list your panel under **+**, so give people a button or a command that opens it. On a phone it covers the chat until it is closed. It comes without padding, so a list or a table can fill it.
+
+The tab closes when the page reloads, and its component goes away while another tab is selected. Keep what must last in [a service](#share-services-between-components) or your server program.
+
+## Share services between components
+
+Pass a `layer`, and make a component inside an Effect to use its services:
+
+```tsx
+export default UI.make({
+  layer: Notes.layer,
+  pages: [
+    UI.page(
+      "notes",
+      Effect.gen(function* () {
+        const notes = yield* Notes;
+        return function NotesPage() {
+          const all = UI.useStream(notes.all);
+          return <UI.Page title="Notes">{all?.length ?? 0} notes</UI.Page>;
+        };
+      }),
+    ),
+  ],
+});
+```
+
+The Effect runs once as the page loads, and T3 Code starts after it. Take `UI.Client` there if your component needs it, but call it later: from the component, an action or a forked fiber. An Effect that waits for its answer holds T3 Code back, and after 15 seconds the page opens without your UI.
+
+A command's `run` can use the layer's services too.
+
+## Style it
+
+Import a stylesheet from any component. T3 Code's theme is available as CSS variables, so your UI follows the person's theme:
+
+```css title="src/reports.css"
+.studio-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--card-foreground);
+}
+```
+
+If your editor doesn't know the import, declare it:
+
+```typescript title="src/css.d.ts"
+declare module "*.css" {}
+```
+
+Prefix your class names, because the stylesheet shares the page with T3 Code's.
+
+## Use it in T3 Code's desktop app
+
+T3 Code's desktop app can run your client in its own window, as a [custom frontend](https://github.com/pingdotgg/t3code/blob/v0.1.17/docs/user/custom-frontends.md). `alchemy dev` prints an address and a folder for it:
+
+```
+For View > Use Custom Frontend in T3 Code's desktop app: http://127.0.0.1:35047 (fingerprint 08d9 …) or /…/runtime/client
+```
+
+Choose **View > Use Custom Frontend…** in the desktop app and paste one of them. The window reloads when you edit your UI. The folder works on the same machine only. **View > Restore Bundled Frontend** brings T3 Code's own client back. If your colors stay, choose T3 Code's in **Settings > Appearance**.
+
+The desktop app starts with the T3 Code server that comes with it. To work with your app's, open **Settings > Environments**, choose **Add environment** and paste the sign-in link that `alchemy dev` printed.
+
+Your UI then reaches [your server program](/t3code/server-program) there too, through the `HttpClient` that Effects in your UI get. The browser's own `fetch` and a WebSocket don't, because the page has another address in the desktop app. An environment that is connected through T3 Connect doesn't have your program either.
+
+In a browser there is nothing to choose, because your app's address is the custom frontend.
+
+## When your UI fails
+
+T3 Code keeps working. A component that throws shows an error in its own place, T3 Code's icon replaces a settings icon that throws, and a module that doesn't load leaves T3 Code without your additions, with a notice at the top of the sidebar and the error in the browser's console.
+
+Next, give your UI [a server program](/t3code/server-program).

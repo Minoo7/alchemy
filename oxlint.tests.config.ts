@@ -6,7 +6,8 @@ export default defineConfig({
   plugins: [],
   categories: { correctness: "off" },
   jsPlugins: ["./scripts/oxlint/test-tags.ts"],
-  ignorePatterns: ["**/fixtures/**"],
+  // Playwright runs `*.spec.ts`, from an alchemy test that carries the tags.
+  ignorePatterns: ["**/fixtures/**", "**/*.spec.ts"],
   rules: {
     "alchemy-test/require-kind-tag": "error",
   },

@@ -1,0 +1,73 @@
+---
+title: T3 Code
+description: Build your own product on T3 Code with Alchemy. Add your name, settings, navigation, pages and server program to the official release, and upgrade it like any dependency.
+---
+
+import HubMap from "../../../components/HubMap.astro";
+
+[T3 Code](https://github.com/pingdotgg/t3code) is an open-source web app for running coding agents such as Claude Code and Codex on your own machine or server. It keeps the projects, runs the agents, and shows their chats to every browser that signs in. `T3Code.App` runs it from your Stack and lets you turn it into a product of your own: your name, icon and colors, settings pages, navigation, full pages, commands, panels beside a chat, and a server program that can give agents tools of your own. All of it lives in your repository.
+
+T3 Code's server stays the official release. There is no fork to maintain, and leaving an option out gives you T3 Code's own behavior.
+
+**New here?** Start with [How it works](/t3code/how-it-works).
+
+## A quick example
+
+A product with its own name and one page that lists every chat:
+
+```tsx title="src/ui.tsx"
+import * as UI from "@alchemy.run/t3code/UI";
+import * as Effect from "effect/Effect";
+
+function AllChats() {
+  const { threads } = UI.useSnapshot();
+  const open = UI.useAction((thread: UI.Thread) =>
+    Effect.flatMap(UI.Client, (t3) => t3.openThread(thread)),
+  );
+  return (
+    <UI.Page title="All chats">
+      {threads.map((thread) => (
+        <UI.Button key={thread.key} variant="ghost" onClick={() => open.run(thread)}>
+          {thread.title}
+        </UI.Button>
+      ))}
+    </UI.Page>
+  );
+}
+
+export default UI.make({ pages: [UI.page("chats", AllChats)] });
+```
+
+```typescript title="alchemy.run.ts"
+import * as T3Code from "@alchemy.run/t3code";
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
+
+export default Alchemy.Stack(
+  "Studio",
+  { providers: T3Code.providers(), state: Alchemy.localState() },
+  Effect.gen(function* () {
+    const app = yield* T3Code.App("Studio", {
+      brand: { name: "Acme Studio", icon: "./icon.png" },
+      ui: "./src/ui.tsx",
+    });
+    return { url: app.url };
+  }),
+);
+```
+
+`alchemy dev` runs it on your machine, with the new page at `/x/chats`.
+
+## Where to start
+
+**Want to build?** [Setup](/t3code/setup) runs T3 Code as released. Then [add your own UI](/t3code/ui) and [a server program](/t3code/server-program).
+
+**Looking for something specific?** Every section of these docs is listed below, and `T3Code.App` is in the generated [API reference](/providers/t3code/reference/app).
+
+:::note
+`@alchemy.run/t3code` is unofficial. T3 Tools does not make, endorse or support it.
+:::
+
+## The docs
+
+<HubMap />

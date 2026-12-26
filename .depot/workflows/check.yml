@@ -1,0 +1,169 @@
+name: Check
+
+# Depot CI runs this on pull requests to this fork, which has none of the runners
+# that `.github/workflows` asks for. The `check` job has the steps of the one in
+# `.github/workflows/check.yml`; `t3code` runs T3 Code on each system it supports.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: depot-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    # The repository is public, and a fork's pull request would run at our cost.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout distilled
+        run: git submodule update --init --depth=1 --checkout -- submodules/distilled
+
+      - name: Setup pnpm, Node.js, Bun and install dependencies
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          cache: true
+          install: true
+          require-lockfile: true
+
+      - name: Check formatting
+        run: pnpm format:check
+
+      - name: Check package versions
+        run: pnpm validate:publish-packages
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # Reads the declarations that the type check writes.
+      - name: Lint providers
+        run: pnpm lint:providers
+
+      - name: Run Lint
+        run: pnpm lint
+
+      - name: Check T3 Code patches
+        run: node packages/t3code/scripts/patch-record.ts --check
+
+      - name: Run Node Utils tests
+        run: pnpm -C packages/node-utils test
+
+      - name: Run pkg tests
+        run: pnpm -C packages/pkg test
+
+      - name: Run core engine tests
+        run: timeout 300 pnpm test test/plan.test.ts test/apply.test.ts --retry 0 --concurrency unbounded
+
+      - name: Run Domain tests
+        run: timeout 240 pnpm test:integration test/Domain --retry 0
+
+      - name: Test CLI launcher
+        run: |
+          timeout 240 pnpm test test/Cli/launcher.test.ts test/Cli/exitCodes.test.ts --retry 0 --concurrency 1
+          timeout 120 pnpm test:integration test/Cli/ProviderCheckEnv.test.ts --retry 0 --concurrency 1
+
+      - name: Check API JSDocs
+        run: pnpm docs:check-jsdoc
+
+      - name: Check package exports
+        run: pnpm exports:check
+
+      - name: Check website docs
+        run: pnpm docs:check
+
+  t3code:
+    name: T3 Code (${{ matrix.system }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Linux x64
+            runner: depot-ubuntu-24.04-8
+            app: T3-Code-x86_64.AppImage
+            digest: 95b89aa63ab319dca5c8179750d07d23b8fbc1ee0d5069101e7a40997e9269c4
+          - system: Linux arm64
+            runner: depot-ubuntu-24.04-arm-8
+            app: T3-Code-arm64.AppImage
+            digest: 1fdafc664f8dc47089733c3b4675d2fddd19a0b0745d7a29fda8e1c681eea17d
+          - system: macOS arm64
+            runner: depot-macos-15
+            app: T3-Code-0.1.17-arm64.zip
+            digest: 2cf1599e22c948f8c1a75cb3776fbb6b9f08c648ab62803cba1afc6e503e80b1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - name: Show the system
+        run: uname -sm
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout distilled
+        run: git submodule update --init --depth=1 --checkout -- submodules/distilled
+
+      - name: Setup pnpm, Node.js, Bun and install dependencies
+        uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+        with:
+          cache: true
+          install: true
+          require-lockfile: true
+
+      - name: Install a browser
+        working-directory: packages/integration-tests
+        run: pnpm exec playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
+
+      - name: Test the app
+        run: pnpm test:integration test/T3Code/App.local.test.ts test/T3Code/Theme.test.ts --retry 0 --sequential
+
+      - name: Test in a browser
+        if: ${{ !cancelled() }}
+        run: pnpm exec playwright test
+        working-directory: packages/integration-tests/test/T3Code
+
+      # The app that T3 Code releases, which keeps its connections in the system's keyring.
+      - name: Download T3 Code's desktop app
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir "$RUNNER_TEMP/desktop" && cd "$RUNNER_TEMP/desktop"
+          curl -fsSLO "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/$APP"
+          echo "$DIGEST  $APP" | shasum -a 256 -c
+          if [ "$RUNNER_OS" = Linux ]; then
+            chmod +x "$APP" && "./$APP" --appimage-extract > /dev/null
+            echo "T3CODE_DESKTOP_APP=$PWD/squashfs-root/t3code" >> "$GITHUB_ENV"
+            sudo apt-get update -q && sudo apt-get install -qy gnome-keyring xvfb
+          else
+            ditto -xk "$APP" .
+            echo "T3CODE_DESKTOP_APP=$(ls -d "$PWD"/*.app/Contents/MacOS/*)" >> "$GITHUB_ENV"
+          fi
+        env:
+          APP: ${{ matrix.app }}
+          DIGEST: ${{ matrix.digest }}
+
+      - name: Test in T3 Code's desktop app
+        if: ${{ !cancelled() }}
+        run: |
+          test -x "$T3CODE_DESKTOP_APP"
+          if [ "$RUNNER_OS" = Linux ]; then
+            dbus-run-session -- sh -c 'echo | gnome-keyring-daemon --unlock --components=secrets
+              exec xvfb-run -a pnpm exec playwright test Desktop.spec.ts'
+          else
+            pnpm exec playwright test Desktop.spec.ts
+          fi
+        working-directory: packages/integration-tests/test/T3Code
+
+      # A Mac here can't run Docker.
+      - name: Test the container
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: pnpm test:integration test/T3Code/Container.test.ts --retry 0 --sequential

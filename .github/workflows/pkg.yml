@@ -92,7 +92,7 @@ jobs:
           ${{ contains(github.event.pull_request.labels.*.name, 'force-ci') && '--all' || '' }}
           --rebuild-all-path 'scripts/package-build.ts'
           --group 'alchemy=./packages/alchemy'
-          --group '@alchemy.run[Collapsed]=./packages/{better-auth,git,drizzle,sqlite,acme,archil,boat,axiom,doppler,infisical,1password,turso,convex,e2b,daytona,modal,planetscale,neon,prisma,hetzner,digitalocean,railway,fly,github,stripe,polar,cloudflare,gcp,azure,aws,domain,kubernetes,docker,redis,sql,cloudflare-runtime,frontend-frameworks,node-utils,pkg,ai,pi,opencode,alchemy-test}'
+          --group '@alchemy.run[Collapsed]=./packages/{better-auth,git,drizzle,sqlite,acme,archil,boat,axiom,doppler,infisical,1password,turso,convex,e2b,daytona,modal,planetscale,neon,prisma,hetzner,digitalocean,railway,fly,github,stripe,polar,cloudflare,gcp,azure,aws,domain,kubernetes,docker,t3code,redis,sql,cloudflare-runtime,frontend-frameworks,node-utils,pkg,ai,pi,opencode,alchemy-test}'
 
       - name: Vouch for the manifest
         if: steps.pack.outputs.package-count != '0'
@@ -115,3 +115,10 @@ jobs:
       - name: Verify a model as a consumer of @alchemy.run/domain
         if: steps.pack.outputs.package-count != '0'
         run: node scripts/test-domain-consumer.ts
+
+      # The same for a product built on T3 Code, from its first supported
+      # release to its last. It does nothing when @alchemy.run/t3code was not
+      # packed.
+      - name: Run a product as a consumer of @alchemy.run/t3code
+        if: steps.pack.outputs.package-count != '0'
+        run: node scripts/test-t3code-consumer.ts

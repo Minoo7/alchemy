@@ -62,6 +62,7 @@ function providersSidebarEntry() {
       { label: "Rivet", link: "/rivet" },
       { label: "workerd", link: "/workerd" },
       { label: "Effect Cluster", link: "/cluster" },
+      { label: "T3 Code", link: "/t3code" },
       { label: "SQL", link: "/sql" },
       { label: "Command", link: "/command" },
       { label: "ACME", link: "/acme" },
@@ -1712,6 +1713,29 @@ export default defineConfig({
               ],
             },
             providerResourcesEntry("Archil"),
+          ],
+        },
+        {
+          label: "T3 Code",
+          items: [
+            { label: "Overview", link: "/t3code" },
+            { label: "How it works", link: "/t3code/how-it-works" },
+            { label: "Setup", link: "/t3code/setup" },
+            {
+              label: "Build a product",
+              items: [
+                { label: "Your own UI", link: "/t3code/ui" },
+                { label: "A server program", link: "/t3code/server-program" },
+              ],
+            },
+            {
+              label: "Run it",
+              items: [
+                { label: "Deploy", link: "/t3code/deploy" },
+                { label: "Upgrade", link: "/t3code/upgrade" },
+              ],
+            },
+            providerResourcesEntry("T3Code"),
           ],
         },
         {
