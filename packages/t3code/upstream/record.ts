@@ -37,6 +37,7 @@ const purposes: Record<string, string> = {
   "alchemy/react.ts": "T3 Code's React, so the product's bundle doesn't bring a second one.",
   "alchemy/runtime.ts": "Loads the product's UI and answers T3 Code's questions about it.",
   "alchemy/slots.tsx": "Draws the product's components and contains their errors.",
+  "alchemy/theme.ts": "Keeps the product's colors in the desktop app.",
   "routes/_chat.settings.x.$.tsx": "The product's settings pages, at `/settings/x/<id>`.",
   "routes/_chat.x.$.tsx": "The product's pages, at `/x/<id>`.",
 };

@@ -164,7 +164,7 @@ for (const version of ["0.1.16", RELEASE] as const) {
         expect(page.status).toBe(200);
         const html = yield* page.text;
         expect(html).toContain("<title>Probe</title>");
-        expect(html).toContain('"label":"Job site"');
+        expect(html).toContain('"name":"Job site"');
         expect((yield* http.get(`${url}/_x/api/seen`)).status).toBe(401);
 
         const inside = (...command: Array<string>) =>

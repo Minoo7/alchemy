@@ -6,7 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { UI_PATH, UI_ENTRY } from "./AppDirectory.ts";
 import { APP_GLOBAL, PROTOCOL, type AppConfig } from "./Protocol.ts";
-import { themeScript, type Theme } from "./Theme.ts";
+import { publishedTheme, themeScript, type Theme } from "./Theme.ts";
 
 export class BrandError extends Data.TaggedError("T3Code.BrandError")<{
   readonly message: string;
@@ -78,10 +78,11 @@ const indexHtml = (html: string, name: string, ui: boolean, theme: Theme | undef
     icon: "/icon-192x192.png",
     notice: notice(name),
     ui: ui ? `${UI_PATH}/${UI_ENTRY}` : null,
+    theme: theme ? publishedTheme(theme) : null,
   };
   const scripts = [
     `globalThis.${APP_GLOBAL}=${JSON.stringify(config).replaceAll("<", "\\u003c")}`,
-    ...(theme ? [themeScript(theme)] : []),
+    ...(theme ? [themeScript] : []),
   ].map((script) => `\n    <script>${script}</script>`);
   return renamer(escapeHtml(name))(html)
     .replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(name)}</title>`)

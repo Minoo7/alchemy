@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { APP_GLOBAL, type PublishedTheme } from "./Protocol.ts";
 
 /** The same for every product, so a new name keeps what people chose and leaves no file behind. */
 const THEME_ID = "alchemy-brand";
@@ -55,15 +56,18 @@ export const Theme = Schema.Union([
 ]);
 export type Theme = typeof Theme.Type;
 
+export const publishedTheme = (theme: Theme): PublishedTheme => ({ id: THEME_ID, ...theme });
+
 /**
  * Selects the theme in a browser that has made no choice of its own. It runs
  * before T3's own script, which paints the first frame from these keys: the
  * themes it last got from the server, the chosen one, one per appearance, and
  * light, dark or system. Without the last, a theme ignores the system's.
  */
-export const themeScript = ({ name, ...theme }: Theme) => `(() => {
+export const themeScript = `(() => {
   try {
-    const theme = ${JSON.stringify({ id: THEME_ID, label: name, ...theme }).replaceAll("<", "\\u003c")};
+    const { name: label, ...rest } = globalThis.${APP_GLOBAL}.theme;
+    const theme = { ...rest, label };
     const published = "t3code:environment-themes:v1";
     let others = [];
     try {

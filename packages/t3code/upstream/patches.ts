@@ -335,4 +335,20 @@ export const patches: ReadonlyArray<Patch> = [
       ),
     ],
   },
+  {
+    id: "desktop-theme",
+    why: "In the desktop app, T3 takes its themes from the app's own server, which would replace the product's colors with T3's.",
+    edits: [
+      before(
+        "state/server.ts",
+        `import { isConnectedWithConfig } from "../components/settings/scopedSettings";`,
+        `import { withAlchemyTheme } from "../alchemy/theme";\n`,
+      ),
+      {
+        file: "state/server.ts",
+        find: `    if (config.environmentThemes !== undefined) return config.environmentThemes;`,
+        replace: `    if (config.environmentThemes !== undefined) return withAlchemyTheme(config.environmentThemes);`,
+      },
+    ],
+  },
 ];

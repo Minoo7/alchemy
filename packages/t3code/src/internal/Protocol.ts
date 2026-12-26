@@ -21,6 +21,18 @@ export interface AppConfig {
   readonly notice: string;
   /** URL of the product's UI module, or `null` when it only changes the brand. */
   readonly ui: string | null;
+  /** The product's colors, or `null` when it keeps T3 Code's. */
+  readonly theme: PublishedTheme | null;
+}
+
+/** A theme as T3 Code's server sends it to a client. */
+export interface PublishedTheme {
+  readonly id: string;
+  readonly name: string;
+  readonly appearance: "light" | "dark";
+  readonly colors: Readonly<Record<string, string>>;
+  readonly variants: Partial<Readonly<Record<"light" | "dark", Readonly<Record<string, string>>>>>;
+  readonly css?: string;
 }
 
 export interface ProjectRef {

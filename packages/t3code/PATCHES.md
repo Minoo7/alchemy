@@ -302,6 +302,22 @@ T3 draws the panel beside a chat with a switch over its own kinds of tabs. Openi
 +  }
 ```
 
+### desktop-theme
+
+In the desktop app, T3 takes its themes from the app's own server, which would replace the product's colors with T3's.
+
+`state/server.ts`
+
+```diff
++import { withAlchemyTheme } from "../alchemy/theme";
+ import { isConnectedWithConfig } from "../components/settings/scopedSettings";
+```
+
+```diff
+-    if (config.environmentThemes !== undefined) return config.environmentThemes;
++    if (config.environmentThemes !== undefined) return withAlchemyTheme(config.environmentThemes);
+```
+
 ## Files we add
 
 | File | What it is for |
@@ -317,6 +333,7 @@ T3 draws the panel beside a chat with a switch over its own kinds of tabs. Openi
 | `alchemy/react.ts` | T3 Code's React, so the product's bundle doesn't bring a second one. |
 | `alchemy/runtime.ts` | Loads the product's UI and answers T3 Code's questions about it. |
 | `alchemy/slots.tsx` | Draws the product's components and contains their errors. |
+| `alchemy/theme.ts` | Keeps the product's colors in the desktop app. |
 | `routes/_chat.settings.x.$.tsx` | The product's settings pages, at `/settings/x/<id>`. |
 | `routes/_chat.x.$.tsx` | The product's pages, at `/x/<id>`. |
 | `alchemy/protocol.ts` | A copy of `src/internal/Protocol.ts`, the contract between T3 Code's page and the product's UI. |
