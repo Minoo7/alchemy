@@ -61,7 +61,7 @@ The `t3` dependency is the T3 Code release your app runs. Bump it to one that is
 | --- | --- |
 | T3 Code | 0.1.16, 0.1.17 |
 | Node.js | 24.11.1 or newer |
-| Systems | Linux with glibc on x64 or arm64, macOS on Apple silicon, Windows on x64. Untested on Windows on arm64. T3 Code has no release for Intel Macs. |
+| Systems | Tested on Linux with glibc and on Windows, both on x64. T3 Code also has releases for macOS on Apple silicon and for Linux and Windows on arm64, which this package downloads but is untested on. T3 Code has no release for Intel Macs. |
 
 ## Learn more
 
